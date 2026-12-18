@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: bida-3d-multiplayer
+    runtime: node
+    region: singapore
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: node server/index.mjs
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production

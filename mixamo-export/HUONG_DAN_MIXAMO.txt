@@ -1,0 +1,40 @@
+HUONG DAN AUTO-RIG TREN ADOBE MIXAMO (CHUAN 100%, KHONG LOI TAY CHAN)
+=======================================================================
+
+1. Upload tung file .zip sau len https://www.mixamo.com/ (nut "Upload Character"):
+   - braum_mixamo_ready.zip
+   - ekko_mixamo_ready.zip
+   - masteryi_mixamo_ready.zip
+   - nasus_mixamo_ready.zip
+   (Hoac keo ca thu muc vao Reallusion AccuRIG neu dung ban offline)
+
+2. Tren Mixamo Auto-Rigger:
+   - Dat 6 diem khop theo huong dan (Chin, Wrists, Elbows, Knees, Groin).
+   - Chon Skeleton LOD: Standard Skeleton (65).
+   - Bam Next -> T-Pose -> Download:
+     * Format: FBX Binary (.fbx)
+     * Pose: T-Pose
+     * Skin: With Skin (chon mac dinh)
+   - Doi ten 4 file tai ve thanh:
+     public/assets/mixamo-champions/braum.fbx
+     public/assets/mixamo-champions/ekko.fbx
+     public/assets/mixamo-champions/masteryi.fbx
+     public/assets/mixamo-champions/nasus.fbx
+
+3. Tai bo Animation dung chung (chi can tai 1 LAN cho TAT CA tuong):
+   - Chon tim tren Mixamo cac hanh dong:
+     * idle.fbx  (VD: "Idle" / "Standing Idle")
+     * walk.fbx  (VD: "Walking" — nho tick "In Place")
+     * aim.fbx   (tu chon, VD: tu the cui nguoi ngam bi)
+     * shoot.fbx (tu chon)
+     * Emote tuy chon: laugh.fbx, clap.fbx, jump.fbx, wave.fbx, flex.fbx, shrug.fbx
+   - Khi Download Animation chon:
+     * Format: FBX Binary (.fbx)
+     * Skin: Without Skin (nhe, dung chung cho moi tuong!)
+     * Frames per Second: 30
+   - Chep tat ca vao thu muc:
+     public/assets/mixamo-anims/
+
+4. Chay lenh cap nhat va build:
+   npm run sync-mixamo
+   npm run build

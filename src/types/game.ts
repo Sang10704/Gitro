@@ -1,0 +1,334 @@
+export type GameMode = 'pool8' | 'pool9' | 'carom3c' | 'libre';
+export type MatchMode = 'ai' | 'online' | 'practice';
+export type AIDifficulty = 'easy' | 'medium' | 'pro';
+export type AssistLevel = 'full' | 'short' | 'realistic';
+export type StrokeStyle = 'pullRelease' | 'realStroke';
+export type CameraMode = 'walk' | 'aim';
+export type ChampionId = 'braum' | 'ekko' | 'masteryi' | 'nasus';
+export type EmoteId = 'laugh' | 'clap' | 'jump' | 'wave' | 'flex' | 'shrug';
+
+export interface EmoteDef {
+  id: EmoteId;
+  label: string;
+}
+
+export const EMOTES: EmoteDef[] = [
+  { id: 'laugh', label: 'Cười bể bụng' },
+  { id: 'clap', label: 'Vỗ tay' },
+  { id: 'jump', label: 'Nhảy' },
+  { id: 'wave', label: 'Vẫy tay' },
+  { id: 'flex', label: 'Gồng cơ' },
+  { id: 'shrug', label: 'Bó tay' },
+];
+
+export interface ChampionInfo {
+  id: ChampionId;
+  name: string;
+  title: string;
+  region: string;
+  accentColor: string;
+  badgeText: string;
+  tagline: string;
+  heightMeters: number;
+  eyeHeight: number;
+  modelPath: string;
+  cueHandOffset: { x: number; y: number; z: number };
+  scaleFactor: number;
+  facingYawOffset: number;
+  hasSkeleton: boolean;
+  isNativeMixamo?: boolean;
+}
+
+export const CHAMPIONS: Record<ChampionId, ChampionInfo> = {
+  braum: {
+    id: 'braum',
+    name: 'Braum',
+    title: 'Trái Tim Của Freljord',
+    region: 'Freljord',
+    accentColor: '#38bdf8',
+    badgeText: 'Lực phá bi cực đại',
+    tagline: 'Tay cơ lực sĩ với cú phá bi uy lực và phong thái điềm tĩnh.',
+    heightMeters: 1.60,
+    eyeHeight: 1.44,
+    modelPath: './assets/champions/Braum/Braum_Base.dae',
+    cueHandOffset: { x: 0.28, y: 0.90, z: 0.20 },
+    scaleFactor: 0.01,
+    facingYawOffset: Math.PI,
+    hasSkeleton: true,
+  },
+  ekko: {
+    id: 'ekko',
+    name: 'Ekko',
+    title: 'Cậu Bé Đảo Lộn Thời Gian',
+    region: 'Zaun',
+    accentColor: '#34d399',
+    badgeText: 'Ép-phê & Xoáy 3 Băng',
+    tagline: 'Nhanh nhẹn, đọc đường bi 3 băng và tính toán góc chạm siêu chuẩn.',
+    heightMeters: 1.48,
+    eyeHeight: 1.34,
+    modelPath: './assets/champions/Ekko/Ekko.dae',
+    cueHandOffset: { x: 0.22, y: 0.86, z: 0.20 },
+    scaleFactor: 0.0088,
+    facingYawOffset: Math.PI,
+    hasSkeleton: true,
+  },
+  masteryi: {
+    id: 'masteryi',
+    name: 'Master Yi',
+    title: 'Kiếm Sư Wuju',
+    region: 'Ionia',
+    accentColor: '#facc15',
+    badgeText: 'Đường cơ chuẩn xác',
+    tagline: 'Tập trung tuyệt đối với những cú đánh Líp gom bi mượt mà.',
+    heightMeters: 1.54,
+    eyeHeight: 1.40,
+    modelPath: './assets/champions/Master Yi/MasterYi.dae',
+    cueHandOffset: { x: 0.24, y: 0.88, z: 0.20 },
+    scaleFactor: 0.0128,
+    facingYawOffset: Math.PI,
+    hasSkeleton: true,
+  },
+  nasus: {
+    id: 'nasus',
+    name: 'Nasus',
+    title: 'Nhà Thông Thái Sa Mạc',
+    region: 'Shurima',
+    accentColor: '#c084fc',
+    badgeText: 'Chiến thuật & Phòng thủ',
+    tagline: 'Uy nghiêm và điềm đạm, bậc thầy gài bi an toàn và thế khó.',
+    heightMeters: 1.62,
+    eyeHeight: 1.46,
+    modelPath: './assets/champions/Nasus/Nasus.dae',
+    cueHandOffset: { x: 0.26, y: 0.92, z: 0.22 },
+    scaleFactor: 0.0096,
+    facingYawOffset: Math.PI,
+    hasSkeleton: true,
+  },
+};
+
+export type BallKind = 'cue' | 'solid' | 'stripe' | 'eight' | 'caromWhite' | 'caromYellow' | 'caromRed';
+
+export interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface Quat {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+}
+
+export interface BallState {
+  id: number; // 0 = cue/white, 1..15 = pool balls, 101 = yellow carom, 102 = red carom
+  label: string;
+  kind: BallKind;
+  pos: Vec3;
+  vel: Vec3;
+  omega: Vec3; // angular velocity rad/s (x, y, z)
+  quat: Quat;
+  radius: number;
+  mass: number;
+  pocketed: boolean;
+  pocketIndex: number; // -1 if on table
+  inAir: boolean;
+}
+
+export interface PocketDef {
+  id: number;
+  x: number;
+  z: number;
+  radius: number;
+  isCorner: boolean;
+}
+
+export interface TableSpec {
+  mode: GameMode;
+  isCarom: boolean;
+  halfLength: number; // X half-extent of playing surface (meters)
+  halfWidth: number;  // Z half-extent of playing surface (meters)
+  bedY: number;       // Y surface height (meters)
+  ballRadius: number; // meters
+  ballMass: number;   // kg
+  cushionHeight: number;
+  slideFriction: number;
+  rollFriction: number;
+  spinFriction: number;
+  railRestitution: number;
+  ballRestitution: number;
+  pockets: PocketDef[];
+  headStringX: number;
+  footSpotX: number;
+}
+
+export interface ShotParams {
+  cueBallId: number;
+  aimAngle: number;      // radians in XZ plane (0 = +X, PI/2 = +Z)
+  elevationDeg: number;  // 4..65 deg
+  tipOffsetX: number;    // -0.85..0.85 (left/right english)
+  tipOffsetY: number;    // -0.85..0.85 (bottom=draw, top=follow)
+  power: number;         // 0.02..1.0 (maps to cue speed m/s)
+  chalked: boolean;
+  autoChalk: boolean;
+}
+
+export interface CushionEvent {
+  ballId: number;
+  rail: 'left' | 'right' | 'top' | 'bottom';
+  x: number;
+  z: number;
+  time: number;
+}
+
+export interface ShotOutcome {
+  cueBallId: number;
+  firstHitBallId: number | null;
+  hitOrder: number[]; // distinct object ball IDs touched by cue ball in order
+  cushionsBeforeSecondBall: number; // critical for 3-cushion
+  cushionsAfterFirstHit: number;
+  totalCueCushions: number;
+  allCushionEvents: CushionEvent[];
+  pottedBallIds: number[];
+  cueScratched: boolean;
+  miscued: boolean;
+  anyRailAfterContact: boolean;
+  duration: number;
+}
+
+export interface PlayerProfile {
+  index: 0 | 1;
+  name: string;
+  champion: ChampionId;
+  isAI: boolean;
+  isRemote: boolean;
+  score: number;
+  highRun: number;
+  currentRun: number;
+  poolGroup: 'none' | 'solid' | 'stripe';
+  fouls: number;
+}
+
+export interface BalklineZoneState {
+  // For Libre carom: tracks consecutive shots with both object balls inside same corner zone
+  zoneId: string | null; // 'TL' | 'TR' | 'BL' | 'BR' | null
+  consecutiveShotsInZone: number;
+}
+
+export interface MatchState {
+  gameMode: GameMode;
+  matchMode: MatchMode;
+  aiDifficulty: AIDifficulty;
+  assistLevel: AssistLevel;
+  strokeStyle: StrokeStyle;
+  autoChalk: boolean;
+  targetScore: number; // for carom3c (e.g. 12) and libre (e.g. 25)
+  players: [PlayerProfile, PlayerProfile];
+  activePlayerIndex: 0 | 1;
+  turnNumber: number;
+  shotCount: number;
+  isBreakShot: boolean;
+  ballInHand: boolean;
+  ballInHandBehindHeadString: boolean;
+  gameOver: boolean;
+  winnerIndex: 0 | 1 | null;
+  winReason: string;
+  statusBanner: string;
+  lastOutcome: ShotOutcome | null;
+  liveCueCushions: number;
+  liveHitBalls: number[];
+  chalkRemaining: number; // 0..10 shots before chalk wears low
+  balkline: BalklineZoneState;
+  phase: 'aiming' | 'simulating' | 'aiThinking' | 'ballPlacement' | 'gameOver';
+}
+
+export interface RemoteAvatarState {
+  x: number;
+  z: number;
+  yaw: number;
+  mode: 'idle' | 'walk' | 'aim';
+  speed?: number;
+  aimAngle: number;
+  tipX: number;
+  tipY: number;
+  elevationDeg: number;
+  pullback: number;
+}
+
+export interface RoomCreateOptions {
+  roomName: string;
+  hostName: string;
+  hostChampion: ChampionId;
+  gameMode: GameMode;
+  assistLevel: AssistLevel;
+  targetScore: number;
+  isPublic: boolean;
+  password?: string;
+}
+
+export interface RoomListing {
+  code: string;
+  name: string;
+  hostName: string;
+  hostChampion: ChampionId;
+  guestName?: string;
+  guestChampion?: ChampionId;
+  gameMode: GameMode;
+  assistLevel: AssistLevel;
+  targetScore: number;
+  isPublic: boolean;
+  hasPassword: boolean;
+  status: 'waiting' | 'playing';
+  players: number;
+  maxPlayers: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MatchConfig {
+  gameMode: GameMode;
+  matchMode: MatchMode;
+  aiDifficulty: AIDifficulty;
+  assistLevel: AssistLevel;
+  strokeStyle: StrokeStyle;
+  autoChalk: boolean;
+  p1Champion: ChampionId;
+  p2Champion: ChampionId;
+  p1Name: string;
+  p2Name: string;
+  targetScore: number;
+  roomName?: string;
+  isPublic?: boolean;
+  hasPassword?: boolean;
+}
+
+export type LiveBallTuple = [
+  id: number,
+  x: number,
+  y: number,
+  z: number,
+  vx: number,
+  vz: number,
+  qx: number,
+  qy: number,
+  qz: number,
+  qw: number,
+  pocketed: 0 | 1,
+];
+
+export type NetPacket =
+  | { type: 'lobby_sync'; config: MatchConfig; guestReady: boolean; guestChampion: ChampionId; guestName: string; roomName?: string }
+  | { type: 'guest_join'; champion: ChampionId; name: string; password?: string }
+  | { type: 'guest_pick'; champion: ChampionId; name: string; ready: boolean }
+  | { type: 'room_rejected'; reason: string }
+  | { type: 'start_match'; config: MatchConfig; balls: BallState[] }
+  | { type: 'avatar_state'; state: RemoteAvatarState }
+  | { type: 'take_shot'; params: ShotParams; ballsBefore: BallState[] }
+  | { type: 'live_balls'; seq: number; balls: LiveBallTuple[]; liveCueCushions: number; liveHitBalls: number[] }
+  | { type: 'place_cue_ball'; x: number; z: number }
+  | { type: 'sync_after_shot'; balls: BallState[]; match: MatchState }
+  | { type: 'match_resync'; config: MatchConfig; balls: BallState[]; match: MatchState }
+  | { type: 'rematch'; config: MatchConfig; balls: BallState[] }
+  | { type: 'chat_ping'; text: string; sender?: string }
+  | { type: 'emote'; emoteId: EmoteId };

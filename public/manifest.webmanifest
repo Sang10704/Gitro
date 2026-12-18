@@ -1,0 +1,19 @@
+{
+  "name": "BIDA 3D",
+  "short_name": "BIDA 3D",
+  "description": "Game bida 3D chân thực — 6 Lỗ, 3 Băng, Líp (Multiplayer & AI)",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#09090b",
+  "theme_color": "#09090b",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

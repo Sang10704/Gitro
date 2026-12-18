@@ -1,0 +1,515 @@
+import {
+  CHAMPIONS,
+  type BallState,
+  type GameMode,
+  type MatchConfig,
+  type MatchState,
+  type ShotOutcome,
+  type TableSpec,
+} from '../types/game';
+
+export function getActiveCueBallId(state: MatchState): number {
+  if (state.gameMode === 'carom3c' || state.gameMode === 'libre') {
+    return state.activePlayerIndex === 0 ? 0 : 101;
+  }
+  return 0;
+}
+
+export function createInitialMatchState(config: MatchConfig): MatchState {
+  const p1Champ = CHAMPIONS[config.p1Champion];
+  const p2Champ = CHAMPIONS[config.p2Champion];
+  const isPractice = config.matchMode === 'practice';
+  const p2Name =
+    config.matchMode === 'ai'
+      ? `${p2Champ.name} (AI)`
+      : config.p2Name || p2Champ.name;
+
+  const modeLabel =
+    config.gameMode === 'pool8'
+      ? 'Bida 6 Lỗ (8-Ball)'
+      : config.gameMode === 'pool9'
+      ? 'Bida 6 Lỗ (9-Ball)'
+      : config.gameMode === 'carom3c'
+      ? 'Bida 3 Băng (3-Cushion)'
+      : 'Bida Phăng / Líp (Libre)';
+
+  return {
+    gameMode: config.gameMode,
+    matchMode: config.matchMode,
+    aiDifficulty: config.aiDifficulty,
+    assistLevel: config.assistLevel,
+    strokeStyle: config.strokeStyle,
+    autoChalk: config.autoChalk,
+    targetScore: config.targetScore,
+    players: [
+      {
+        index: 0,
+        name: config.p1Name || p1Champ.name,
+        champion: config.p1Champion,
+        isAI: false,
+        isRemote: false,
+        score: 0,
+        highRun: 0,
+        currentRun: 0,
+        poolGroup: 'none',
+        fouls: 0,
+      },
+      {
+        index: 1,
+        name: isPractice ? `${p1Champ.name} (Tập luyện)` : p2Name,
+        champion: config.p2Champion,
+        isAI: config.matchMode === 'ai',
+        isRemote: config.matchMode === 'online',
+        score: 0,
+        highRun: 0,
+        currentRun: 0,
+        poolGroup: 'none',
+        fouls: 0,
+      },
+    ],
+    activePlayerIndex: 0,
+    turnNumber: 1,
+    shotCount: 0,
+    isBreakShot: true,
+    ballInHand: false,
+    ballInHandBehindHeadString: false,
+    gameOver: false,
+    winnerIndex: null,
+    winReason: '',
+    statusBanner: `${modeLabel} — ${config.p1Name || p1Champ.name} khai cuộc!`,
+    lastOutcome: null,
+    liveCueCushions: 0,
+    liveHitBalls: [],
+    chalkRemaining: 10,
+    balkline: { zoneId: null, consecutiveShotsInZone: 0 },
+    phase: 'aiming',
+  };
+}
+
+export function isValidBallPlacement(
+  x: number,
+  z: number,
+  cueBallId: number,
+  balls: BallState[],
+  spec: TableSpec,
+  behindHeadString: boolean
+): boolean {
+  const margin = spec.ballRadius + 0.004;
+  if (x < -spec.halfLength + margin || x > spec.halfLength - margin) return false;
+  if (z < -spec.halfWidth + margin || z > spec.halfWidth - margin) return false;
+  if (behindHeadString && x > spec.headStringX) return false;
+
+  for (const b of balls) {
+    if (b.id === cueBallId || b.pocketed) continue;
+    const minDist = b.radius * 2 + 0.004;
+    if (Math.hypot(b.pos.x - x, b.pos.z - z) < minDist) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function findSafeBallSpot(
+  preferredX: number,
+  preferredZ: number,
+  cueBallId: number,
+  balls: BallState[],
+  spec: TableSpec,
+  behindHeadString = false
+): { x: number; z: number } {
+  if (isValidBallPlacement(preferredX, preferredZ, cueBallId, balls, spec, behindHeadString)) {
+    return { x: preferredX, z: preferredZ };
+  }
+  const r = spec.ballRadius;
+  for (let rad = r * 2.2; rad < 1.2; rad += r * 1.2) {
+    for (let a = 0; a < 16; a++) {
+      const ang = (a / 16) * Math.PI * 2;
+      const cx = preferredX + Math.cos(ang) * rad;
+      const cz = preferredZ + Math.sin(ang) * rad;
+      if (isValidBallPlacement(cx, cz, cueBallId, balls, spec, behindHeadString)) {
+        return { x: cx, z: cz };
+      }
+    }
+  }
+  return { x: spec.headStringX, z: 0 };
+}
+
+function respotBall(ball: BallState, preferredX: number, preferredZ: number, balls: BallState[], spec: TableSpec) {
+  const spot = findSafeBallSpot(preferredX, preferredZ, ball.id, balls, spec, false);
+  ball.pocketed = false;
+  ball.pocketIndex = -1;
+  ball.inAir = false;
+  ball.pos.x = spot.x;
+  ball.pos.y = spec.bedY + ball.radius;
+  ball.pos.z = spot.z;
+  ball.vel.x = 0;
+  ball.vel.y = 0;
+  ball.vel.z = 0;
+  ball.omega.x = 0;
+  ball.omega.y = 0;
+  ball.omega.z = 0;
+}
+
+export function getLowestRemainingBallId(balls: BallState[], excludeIds: number[] = [0]): number | null {
+  let minId = Infinity;
+  for (const b of balls) {
+    if (b.pocketed || excludeIds.includes(b.id)) continue;
+    if (b.id < minId) minId = b.id;
+  }
+  return minId === Infinity ? null : minId;
+}
+
+export function getCornerZoneId(x: number, z: number, spec: TableSpec): string | null {
+  // Authentic Libre / Balkline corner triangle zones (~0.35m from corners)
+  const cornerSize = 0.35;
+  const dx = spec.halfLength - Math.abs(x);
+  const dz = spec.halfWidth - Math.abs(z);
+  if (dx <= cornerSize && dz <= cornerSize) {
+    const lr = x < 0 ? 'L' : 'R';
+    const tb = z < 0 ? 'T' : 'B';
+    return `${tb}${lr}`;
+  }
+  return null;
+}
+
+export function getLegalTargetBallIds(
+  state: MatchState,
+  balls: BallState[],
+  playerIndex: 0 | 1 = state.activePlayerIndex
+): number[] {
+  const cueId = playerIndex === 0 ? 0 : state.gameMode === 'carom3c' || state.gameMode === 'libre' ? 101 : 0;
+
+  if (state.gameMode === 'carom3c' || state.gameMode === 'libre') {
+    return balls.filter((b) => !b.pocketed && b.id !== cueId).map((b) => b.id);
+  }
+
+  if (state.gameMode === 'pool9') {
+    const low = getLowestRemainingBallId(balls, [0]);
+    return low !== null ? [low] : [];
+  }
+
+  // pool8
+  const p = state.players[playerIndex];
+  const remaining = balls.filter((b) => !b.pocketed && b.id !== 0);
+  if (p.poolGroup === 'none') {
+    // Open table: any non-8 ball is legal first target
+    const nonEight = remaining.filter((b) => b.id !== 8).map((b) => b.id);
+    return nonEight.length > 0 ? nonEight : [8];
+  }
+  const groupBalls = remaining.filter((b) =>
+    p.poolGroup === 'solid' ? b.id >= 1 && b.id <= 7 : b.id >= 9 && b.id <= 15
+  );
+  if (groupBalls.length === 0) {
+    return remaining.some((b) => b.id === 8) ? [8] : [];
+  }
+  return groupBalls.map((b) => b.id);
+}
+
+/**
+ * Evaluates shot outcome against official Pool 8-Ball, 9-Ball, 3-Cushion, or Libre rules.
+ */
+export function evaluateShotRules(
+  state: MatchState,
+  balls: BallState[],
+  outcome: ShotOutcome,
+  spec: TableSpec,
+  ballsBefore: BallState[]
+): void {
+  const active = state.players[state.activePlayerIndex];
+  const opponentIndex: 0 | 1 = state.activePlayerIndex === 0 ? 1 : 0;
+  const opponent = state.players[opponentIndex];
+  const isPractice = state.matchMode === 'practice';
+
+  state.lastOutcome = outcome;
+  state.shotCount++;
+
+  if (!state.autoChalk) {
+    state.chalkRemaining = Math.max(0, state.chalkRemaining - 1);
+  }
+
+  const switchTurn = (nextBallInHand: boolean, behindHead: boolean, banner: string) => {
+    active.currentRun = 0;
+    if (!isPractice) {
+      state.activePlayerIndex = opponentIndex;
+      state.turnNumber++;
+    }
+    state.ballInHand = nextBallInHand;
+    state.ballInHandBehindHeadString = behindHead;
+    state.statusBanner = banner;
+    state.phase = nextBallInHand ? 'ballPlacement' : 'aiming';
+  };
+
+  // ======================== CAROM 3-CUSHION & LIBRE ========================
+  if (state.gameMode === 'carom3c' || state.gameMode === 'libre') {
+    const cueId = getActiveCueBallId(state);
+    const otherBalls = balls.filter((b) => b.id !== cueId);
+    const hitBoth = outcome.hitOrder.length >= 2;
+
+    if (state.gameMode === 'carom3c') {
+      const valid3C = hitBoth && outcome.cushionsBeforeSecondBall >= 3;
+      if (valid3C) {
+        active.score++;
+        active.currentRun++;
+        if (active.currentRun > active.highRun) active.highRun = active.currentRun;
+        if (active.score >= state.targetScore && !isPractice) {
+          state.gameOver = true;
+          state.winnerIndex = active.index;
+          state.winReason = `Đạt ${state.targetScore} điểm Carom 3 Băng!`;
+          state.statusBanner = `${active.name} chiến thắng (${active.score} điểm)!`;
+          state.phase = 'gameOver';
+          return;
+        }
+        state.ballInHand = false;
+        state.phase = 'aiming';
+        state.statusBanner = `+1 điểm 3 Băng (${outcome.cushionsBeforeSecondBall} băng)! Cơ liên tiếp: ${active.currentRun}`;
+      } else {
+        const reason = !hitBoth
+          ? outcome.hitOrder.length === 0
+            ? 'Trượt bi mục tiêu'
+            : `Mới chạm 1 bi (${outcome.totalCueCushions} băng)`
+          : `Chạm đủ 2 bi nhưng mới qua ${outcome.cushionsBeforeSecondBall}/3 băng`;
+        switchTurn(false, false, `${reason} — Tới lượt ${isPractice ? active.name : opponent.name}`);
+      }
+      return;
+    }
+
+    // Libre (Phăng / Líp) with Corner Balkline check
+    const objA = otherBalls[0];
+    const objB = otherBalls[1];
+    const zoneA = objA ? getCornerZoneId(objA.pos.x, objA.pos.z, spec) : null;
+    const zoneB = objB ? getCornerZoneId(objB.pos.x, objB.pos.z, spec) : null;
+    const bothInSameCorner = zoneA !== null && zoneA === zoneB;
+
+    let balklineFoul = false;
+    if (hitBoth && state.balkline.zoneId && state.balkline.consecutiveShotsInZone >= 1 && bothInSameCorner && zoneA === state.balkline.zoneId) {
+      // Must drive at least one object ball out of the corner zone on the 2nd consecutive shot!
+      balklineFoul = true;
+    }
+
+    if (bothInSameCorner) {
+      if (state.balkline.zoneId === zoneA) {
+        state.balkline.consecutiveShotsInZone += hitBoth ? 1 : 0;
+      } else {
+        state.balkline.zoneId = zoneA;
+        state.balkline.consecutiveShotsInZone = 1;
+      }
+    } else {
+      state.balkline.zoneId = null;
+      state.balkline.consecutiveShotsInZone = 0;
+    }
+
+    if (hitBoth && !balklineFoul) {
+      active.score++;
+      active.currentRun++;
+      if (active.currentRun > active.highRun) active.highRun = active.currentRun;
+      if (active.score >= state.targetScore && !isPractice) {
+        state.gameOver = true;
+        state.winnerIndex = active.index;
+        state.winReason = `Đạt ${state.targetScore} điểm Bida Líp!`;
+        state.statusBanner = `${active.name} chiến thắng (${active.score} điểm)!`;
+        state.phase = 'gameOver';
+        return;
+      }
+      state.ballInHand = false;
+      state.phase = 'aiming';
+      const cornerNote = bothInSameCorner ? ' [Cảnh báo Vùng Góc: lượt sau phải đưa bi ra ngoài!]' : '';
+      state.statusBanner = `+1 điểm Líp! Chuỗi: ${active.currentRun}${cornerNote}`;
+    } else if (balklineFoul) {
+      state.balkline.zoneId = null;
+      state.balkline.consecutiveShotsInZone = 0;
+      switchTurn(false, false, `Phạm luật Vùng Góc (không đưa bi ra ngoài) — Đổi lượt!`);
+    } else {
+      const msg = outcome.hitOrder.length === 0 ? 'Trượt bi' : 'Chưa chạm đủ 2 bi mục tiêu';
+      switchTurn(false, false, `${msg} — Tới lượt ${isPractice ? active.name : opponent.name}`);
+    }
+    return;
+  }
+
+  // ======================== 9-BALL POOL ========================
+  if (state.gameMode === 'pool9') {
+    const cueBall = balls.find((b) => b.id === 0)!;
+    const nineBall = balls.find((b) => b.id === 9)!;
+    const lowestBefore = getLowestRemainingBallId(ballsBefore, [0]);
+
+    const hitWrongFirst =
+      outcome.firstHitBallId === null ||
+      (lowestBefore !== null && outcome.firstHitBallId !== lowestBefore);
+    const noRailOrPot =
+      !state.isBreakShot &&
+      outcome.pottedBallIds.length === 0 &&
+      !outcome.anyRailAfterContact;
+    const foul = outcome.cueScratched || hitWrongFirst || noRailOrPot;
+
+    if (outcome.cueScratched) {
+      respotBall(cueBall, spec.headStringX, 0, balls, spec);
+    }
+
+    const ninePotted = outcome.pottedBallIds.includes(9);
+    if (ninePotted) {
+      if (foul) {
+        // Respot 9-ball on foot spot and give ball in hand
+        respotBall(nineBall, spec.footSpotX, 0, balls, spec);
+        active.fouls++;
+        switchTurn(true, false, `Lỗi khi bi 9 rơi lỗ — Đặt lại bi 9, ${opponent.name} được đặt bi cái!`);
+        state.isBreakShot = false;
+        return;
+      } else {
+        active.score++;
+        if (isPractice) {
+          state.statusBanner = 'Xuất sắc! Bi 9 đã vào lỗ — Bấm Xếp lại để đánh ván mới.';
+          state.phase = 'aiming';
+          state.gameOver = true;
+          state.winnerIndex = active.index;
+          state.winReason = 'Đưa bi 9 vào lỗ hợp lệ!';
+        } else {
+          state.gameOver = true;
+          state.winnerIndex = active.index;
+          state.winReason = 'Đưa bi số 9 vào lỗ hợp lệ!';
+          state.statusBanner = `${active.name} thắng ván 9-Ball!`;
+          state.phase = 'gameOver';
+        }
+        state.isBreakShot = false;
+        return;
+      }
+    }
+
+    state.isBreakShot = false;
+    if (foul) {
+      active.fouls++;
+      const reason = outcome.cueScratched
+        ? 'Bi cái rơi lỗ'
+        : outcome.firstHitBallId === null
+        ? 'Đánh trượt bi'
+        : hitWrongFirst
+        ? `Chạm sai bi thấp nhất (phải đánh bi ${lowestBefore})`
+        : 'Không có bi chạm băng/vào lỗ';
+      switchTurn(true, false, `Lỗi (${reason}) — ${isPractice ? 'Đặt lại bi cái' : `${opponent.name} đặt bi tự do`}`);
+      return;
+    }
+
+    if (outcome.pottedBallIds.length > 0) {
+      active.score += outcome.pottedBallIds.length;
+      active.currentRun += outcome.pottedBallIds.length;
+      if (active.currentRun > active.highRun) active.highRun = active.currentRun;
+      state.ballInHand = false;
+      state.phase = 'aiming';
+      state.statusBanner = `${active.name} ăn bi ${outcome.pottedBallIds.join(', ')} — Tiếp tục lượt!`;
+    } else {
+      switchTurn(false, false, `Không có bi rơi lỗ — Tới lượt ${isPractice ? active.name : opponent.name}`);
+    }
+    return;
+  }
+
+  // ======================== 8-BALL POOL ========================
+  const cueBall = balls.find((b) => b.id === 0)!;
+  const eightPotted = outcome.pottedBallIds.includes(8);
+  const legalTargetsBefore = getLegalTargetBallIds(state, ballsBefore, state.activePlayerIndex);
+
+  const hitWrongFirst =
+    outcome.firstHitBallId === null ||
+    !legalTargetsBefore.includes(outcome.firstHitBallId);
+  const noRailOrPot =
+    !state.isBreakShot &&
+    outcome.pottedBallIds.length === 0 &&
+    !outcome.anyRailAfterContact;
+  const foul = outcome.cueScratched || hitWrongFirst || noRailOrPot;
+
+  if (outcome.cueScratched) {
+    respotBall(cueBall, spec.headStringX, 0, balls, spec);
+  }
+
+  // Check 8-ball potted
+  if (eightPotted) {
+    const wasShootingForEight =
+      legalTargetsBefore.length === 1 && legalTargetsBefore[0] === 8;
+
+    if (state.isBreakShot && !outcome.cueScratched) {
+      // Friendly rule: respot 8-ball if sunk on break without scratch
+      const eightBall = balls.find((b) => b.id === 8)!;
+      respotBall(eightBall, spec.footSpotX, 0, balls, spec);
+    } else if (foul || !wasShootingForEight) {
+      // Loss on 8-ball foul / early 8-ball!
+      if (isPractice) {
+        const eightBall = balls.find((b) => b.id === 8)!;
+        respotBall(eightBall, spec.footSpotX, 0, balls, spec);
+        switchTurn(true, false, 'Bi 8 vào lỗ sớm trong chế độ tập — Đã đặt lại bi 8.');
+      } else {
+        state.gameOver = true;
+        state.winnerIndex = opponentIndex;
+        state.winReason = !wasShootingForEight
+          ? `${active.name} đánh bi 8 vào lỗ khi chưa hết nhóm bi!`
+          : `${active.name} phạm lỗi khi đánh bi 8!`;
+        state.statusBanner = `${opponent.name} thắng! (${state.winReason})`;
+        state.phase = 'gameOver';
+      }
+      state.isBreakShot = false;
+      return;
+    } else {
+      // Clean legal 8-ball win!
+      active.score++;
+      state.gameOver = true;
+      state.winnerIndex = active.index;
+      state.winReason = 'Đưa bi số 8 vào lỗ hợp lệ!';
+      state.statusBanner = `${active.name} chiến thắng ván 8-Ball!`;
+      state.phase = 'gameOver';
+      state.isBreakShot = false;
+      return;
+    }
+  }
+
+  const wasBreak = state.isBreakShot;
+  state.isBreakShot = false;
+
+  if (foul) {
+    active.fouls++;
+    const reason = outcome.cueScratched
+      ? 'Bi cái rơi lỗ'
+      : outcome.firstHitBallId === null
+      ? 'Đánh trượt bi'
+      : hitWrongFirst
+      ? 'Chạm sai nhóm bi đầu tiên'
+      : 'Không chạm băng sau va chạm';
+    switchTurn(
+      true,
+      wasBreak,
+      `Lỗi (${reason}) — ${isPractice ? 'Đặt lại bi cái' : `${opponent.name} đặt bi tự do`}`
+    );
+    return;
+  }
+
+  // Group assignment (Open table -> Solids / Stripes after first legal post-break pot)
+  const nonEightPotted = outcome.pottedBallIds.filter((id) => id !== 8);
+  if (!wasBreak && active.poolGroup === 'none' && nonEightPotted.length > 0) {
+    const firstPot = nonEightPotted[0];
+    if (firstPot >= 1 && firstPot <= 7) {
+      active.poolGroup = 'solid';
+      opponent.poolGroup = 'stripe';
+    } else if (firstPot >= 9 && firstPot <= 15) {
+      active.poolGroup = 'stripe';
+      opponent.poolGroup = 'solid';
+    }
+  }
+
+  // Check if player potted at least one of their own group (or any non-8 on break / open)
+  const pottedOwn = nonEightPotted.some((id) => {
+    if (wasBreak || active.poolGroup === 'none') return true;
+    return active.poolGroup === 'solid' ? id >= 1 && id <= 7 : id >= 9 && id <= 15;
+  });
+
+  if (pottedOwn && nonEightPotted.length > 0) {
+    active.score += nonEightPotted.length;
+    active.currentRun += nonEightPotted.length;
+    if (active.currentRun > active.highRun) active.highRun = active.currentRun;
+    state.ballInHand = false;
+    state.phase = 'aiming';
+    const grpTxt =
+      active.poolGroup === 'solid'
+        ? ' [Bi Trơn 1–7]'
+        : active.poolGroup === 'stripe'
+        ? ' [Bi Sọc 9–15]'
+        : '';
+    state.statusBanner = `${active.name} ăn bi ${nonEightPotted.join(', ')}${grpTxt} — Tiếp tục đánh!`;
+  } else {
+    switchTurn(false, false, `Đổi lượt — Tới ${isPractice ? active.name : opponent.name}`);
+  }
+}

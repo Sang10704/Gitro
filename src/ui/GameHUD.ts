@@ -2,6 +2,7 @@ import {
   ArrowDownToLine,
   ArrowUp,
   Camera,
+  Clock,
   Crosshair,
   Eye,
   EyeOff,
@@ -11,14 +12,17 @@ import {
   Laugh,
   Meh,
   Menu,
+  MessageSquare,
   Play,
   RefreshCw,
+  RotateCcw,
   Smile,
   Target,
   Trophy,
   Undo2,
   Volume2,
   VolumeX,
+  X,
   createIcons,
 } from 'lucide';
 import type { PlayerController } from '../controls/PlayerController';
@@ -51,6 +55,25 @@ const POOL_BALL_COLORS: Record<number, string> = {
   15: '#7f1d1d',
 };
 
+export const QUICK_CHAT_PHRASES: readonly string[] = [
+  'Đường cơ đẹp',
+  'Pha cứu bi hay',
+  'Xin lỗi, bi rùa',
+  'Chờ mình tính góc',
+  'Ván quyết định',
+  'Đấu tốt lắm',
+];
+
+export interface HudTelemetryState {
+  pingMs: number;
+  isOnline: boolean;
+  shotClockSec: number | null;
+  canExtendClock: boolean;
+  canReplay: boolean;
+  isReplaying: boolean;
+  replaySpeed: 0.5 | 1;
+}
+
 export interface GameHUDCallbacks {
   onShoot: (power: number) => void;
   onChalk: () => void;
@@ -63,6 +86,10 @@ export interface GameHUDCallbacks {
   onOpenMenu: () => void;
   onRefreshApp: () => void;
   onEmote: (emoteId: EmoteId) => void;
+  onQuickChat: (text: string) => void;
+  onExtendShotClock: () => void;
+  onToggleReplay: () => void;
+  onSetReplaySpeed: (speed: 0.5 | 1) => void;
   onConfirmBallPlacement: () => void;
   onRematch: () => void;
 }
@@ -77,6 +104,19 @@ export class GameHUD {
   private emoteNotice = '';
   private emoteNoticeTimer: number | null = null;
   private lastBalls: BallState[] = [];
+  private lastCanLocalAct = false;
+  private lastState: MatchState | null = null;
+  private emoteMenuOpen = false;
+  private quickChatOpen = false;
+  private telemetry: HudTelemetryState = {
+    pingMs: 0,
+    isOnline: false,
+    shotClockSec: null,
+    canExtendClock: false,
+    canReplay: false,
+    isReplaying: false,
+    replaySpeed: 1,
+  };
 
   private tipDragging = false;
   private tipPointerId: number | null = null;
@@ -84,25 +124,18 @@ export class GameHUD {
   private joyPointerId: number | null = null;
   private powerDragging = false;
 
-  // Radial hold-and-drag emote wheel state
-  private emoteDragging = false;
-  private emotePointerId: number | null = null;
-  private emoteCenterX = 0;
-  private emoteCenterY = 0;
-  private emoteDownAt = 0;
-  private emoteHoveredIdx: number | null = null;
-  private emoteDidDrag = false;
-
   constructor(root: HTMLElement, ctrl: PlayerController, cb: GameHUDCallbacks) {
     this.root = root;
     this.ctrl = ctrl;
     this.cb = cb;
+    window.addEventListener('pointerdown', this.onGlobalPointerDown);
     window.addEventListener('pointermove', this.onGlobalPointerMove);
     window.addEventListener('pointerup', this.onGlobalPointerUp);
     window.addEventListener('pointercancel', this.onGlobalPointerUp);
   }
 
   dispose() {
+    window.removeEventListener('pointerdown', this.onGlobalPointerDown);
     window.removeEventListener('pointermove', this.onGlobalPointerMove);
     window.removeEventListener('pointerup', this.onGlobalPointerUp);
     window.removeEventListener('pointercancel', this.onGlobalPointerUp);
@@ -120,9 +153,8 @@ export class GameHUD {
     this.netWarning = msg;
   }
 
-  showEmoteToast(senderName: string, emoteId: EmoteId) {
-    const def = EMOTES.find((e) => e.id === emoteId);
-    this.emoteNotice = `${senderName}: ${def?.label || emoteId}`;
+  showNoticeToast(message: string, durationMs = 2400) {
+    this.emoteNotice = message;
     if (this.emoteNoticeTimer !== null) {
       window.clearTimeout(this.emoteNoticeTimer);
     }
@@ -136,7 +168,52 @@ export class GameHUD {
       this.emoteNoticeTimer = null;
       const el = this.root.querySelector('#hud-emote-toast') as HTMLElement | null;
       if (el) el.hidden = true;
-    }, 2200);
+    }, durationMs);
+  }
+
+  showEmoteToast(senderName: string, emoteId: EmoteId) {
+    const def = EMOTES.find((e) => e.id === emoteId);
+    this.showNoticeToast(`${senderName}: ${def?.label || emoteId}`, 2200);
+  }
+
+  updateTelemetry(next: HudTelemetryState) {
+    const prev = this.telemetry;
+    this.telemetry = next;
+
+    const pingEl = this.root.querySelector('#hud-ping-badge') as HTMLElement | null;
+    if (pingEl) {
+      if (next.isOnline && next.pingMs > 0) {
+        pingEl.hidden = false;
+        pingEl.textContent = `${next.pingMs} ms`;
+        pingEl.classList.toggle('is-warn', next.pingMs >= 140);
+      } else {
+        pingEl.hidden = true;
+      }
+    }
+
+    const clockEl = this.root.querySelector('#hud-shot-clock') as HTMLElement | null;
+    if (clockEl) {
+      if (next.shotClockSec !== null) {
+        clockEl.hidden = false;
+        const valEl = clockEl.querySelector('#hud-shot-clock-val');
+        if (valEl) valEl.textContent = `${Math.max(0, Math.ceil(next.shotClockSec))}s`;
+        clockEl.classList.toggle('is-urgent', next.shotClockSec <= 10);
+      } else {
+        clockEl.hidden = true;
+      }
+    }
+
+    const extBtn = this.root.querySelector('#hud-extend-clock') as HTMLButtonElement | null;
+    if (extBtn) {
+      const showExt =
+        next.shotClockSec !== null && next.canExtendClock && next.shotClockSec <= 25 && !next.isReplaying;
+      extBtn.hidden = !showExt;
+    }
+
+    const replayBtn = this.root.querySelector('#hud-replay-btn') as HTMLButtonElement | null;
+    if (replayBtn && prev.canReplay !== next.canReplay) {
+      replayBtn.hidden = !next.canReplay;
+    }
   }
 
   private renderPocketedTrayHTML(state: MatchState, balls: BallState[]): string {
@@ -178,10 +255,13 @@ export class GameHUD {
   }
 
   render(state: MatchState, canLocalAct: boolean, balls: BallState[] = this.lastBalls) {
+    this.lastState = state;
     this.lastBalls = balls;
-    this.emoteDragging = false;
-    this.emotePointerId = null;
-    this.emoteHoveredIdx = null;
+    this.lastCanLocalAct = canLocalAct;
+    if (state.gameOver) {
+      this.emoteMenuOpen = false;
+      this.quickChatOpen = false;
+    }
     const p1 = state.players[0];
     const p2 = state.players[1];
     const isPractice = state.matchMode === 'practice';
@@ -203,26 +283,63 @@ export class GameHUD {
       <header class="hud-top">
         ${this.renderPocketedTrayHTML(state, balls)}
 
-        <section class="hud-scorebar hud-interactive ${isPractice ? 'is-practice' : ''}" aria-label="Bảng điểm">
-          <div class="hud-side is-left ${state.activePlayerIndex === 0 ? 'is-active' : ''}">
-            <span class="hud-name">${p1.name}</span>
-            <span class="hud-ball-dot ${p1Dot}" aria-hidden="true"></span>
-            <span class="hud-score">${p1.score}</span>
-          </div>
+        <div class="hud-center-stack">
+          <section class="hud-scorebar hud-interactive ${isPractice ? 'is-practice' : ''}" aria-label="Bảng điểm">
+            ${state.players.length > 2 ? state.players.map(p =>
+              `<div class="hud-side ${state.activePlayerIndex === p.index ? 'is-active' : ''}">
+                <span class="hud-name" style="max-width:11vw;overflow:hidden;text-overflow:ellipsis">${p.name}</span>
+                <span class="hud-score">${p.score}</span></div>`).join('') : `
+            <div class="hud-side is-left ${state.activePlayerIndex === 0 ? 'is-active' : ''}">
+              <span class="hud-name">${p1.name}</span>
+              <span class="hud-ball-dot ${p1Dot}" aria-hidden="true"></span>
+              <span class="hud-score">${p1.score}</span>
+            </div>
 
+            ${
+              !isPractice
+                ? `<span class="hud-score-div" aria-hidden="true"></span>
+                   <div class="hud-side is-right ${state.activePlayerIndex === 1 ? 'is-active' : ''}">
+                     <span class="hud-score">${p2.score}</span>
+                     <span class="hud-ball-dot ${p2Dot}" aria-hidden="true"></span>
+                     <span class="hud-name">${p2.name}</span>
+                   </div>`
+                : ''
+            }
+            `}
+          </section>
           ${
-            !isPractice
-              ? `<span class="hud-score-div" aria-hidden="true"></span>
-                 <div class="hud-side is-right ${state.activePlayerIndex === 1 ? 'is-active' : ''}">
-                   <span class="hud-score">${p2.score}</span>
-                   <span class="hud-ball-dot ${p2Dot}" aria-hidden="true"></span>
-                   <span class="hud-name">${p2.name}</span>
+            !isPractice && !state.gameOver
+              ? `<div class="hud-clock-row hud-interactive">
+                   <span id="hud-shot-clock" class="hud-clock-pill ${
+                     this.telemetry.shotClockSec !== null && this.telemetry.shotClockSec <= 10 ? 'is-urgent' : ''
+                   }" ${this.telemetry.shotClockSec === null ? 'hidden' : ''} title="Thời gian ra cơ">
+                     <i data-lucide="clock" aria-hidden="true"></i>
+                     <span id="hud-shot-clock-val">${
+                       this.telemetry.shotClockSec !== null ? `${Math.max(0, Math.ceil(this.telemetry.shotClockSec))}s` : '45s'
+                     }</span>
+                   </span>
+                   <button type="button" id="hud-extend-clock" class="hud-clock-ext" ${
+                     this.telemetry.shotClockSec !== null &&
+                     this.telemetry.canExtendClock &&
+                     this.telemetry.shotClockSec <= 25 &&
+                     !this.telemetry.isReplaying
+                       ? ''
+                       : 'hidden'
+                   } title="Xin thêm 15 giây (1 lần mỗi ván)">+15s</button>
                  </div>`
               : ''
           }
-        </section>
+        </div>
 
         <div class="hud-tools hud-interactive" role="toolbar" aria-label="Tiện ích">
+          <span id="hud-ping-badge" class="hud-ping-pill ${this.telemetry.pingMs >= 140 ? 'is-warn' : ''}" ${
+            this.telemetry.isOnline && this.telemetry.pingMs > 0 ? '' : 'hidden'
+          } title="Độ trễ mạng khứ hồi">${this.telemetry.pingMs} ms</span>
+          <button type="button" id="hud-replay-btn" class="hud-icon-btn ${this.telemetry.isReplaying ? 'is-on' : ''}" ${
+            this.telemetry.canReplay || this.telemetry.isReplaying ? '' : 'hidden'
+          } title="Xem lại đường cơ vừa đánh" aria-label="Xem lại đường cơ vừa đánh">
+            <i data-lucide="rotate-ccw" aria-hidden="true"></i>
+          </button>
           ${
             canLocalAct && !state.gameOver
               ? `<button type="button" id="hud-toggle-walk" class="hud-icon-btn ${isWalk ? 'is-on' : ''}" title="${isWalk ? 'Quay lại ngắm cơ (F)' : 'Xem bi quanh bàn (F)'}" aria-label="${isWalk ? 'Quay lại ngắm cơ' : 'Xem bi quanh bàn'}">
@@ -257,6 +374,19 @@ export class GameHUD {
 
       <div class="hud-floating-banners" aria-live="polite">
         ${
+          this.telemetry.isReplaying
+            ? `<div class="hud-replay-bar hud-interactive" role="region" aria-label="Điều khiển xem lại cơ">
+                 <span class="hud-replay-tag">XEM LẠI CƠ</span>
+                 <button type="button" id="hud-replay-half" class="hud-replay-chip ${this.telemetry.replaySpeed === 0.5 ? 'is-on' : ''}">0.5x</button>
+                 <button type="button" id="hud-replay-norm" class="hud-replay-chip ${this.telemetry.replaySpeed === 1 ? 'is-on' : ''}">1x</button>
+                 <button type="button" id="hud-replay-exit" class="hud-replay-chip" title="Thoát xem lại">
+                   <i data-lucide="x" aria-hidden="true"></i>
+                   <span>Thoát</span>
+                 </button>
+               </div>`
+            : ''
+        }
+        ${
           this.netWarning
             ? `<div class="hud-net-pill" role="status">${this.netWarning}</div>`
             : ''
@@ -266,12 +396,48 @@ export class GameHUD {
 
       <div class="hud-bottom">
         <div class="hud-dock-left hud-interactive">
+          ${
+            this.emoteMenuOpen && !state.gameOver
+              ? `<div class="hud-emote-menu" role="menu" aria-label="Hành động biểu cảm">
+                   ${EMOTES.map(
+                     (em) => `
+                       <button
+                         type="button"
+                         class="hud-emote-item"
+                         data-emote-id="${em.id}"
+                         role="menuitem"
+                       >
+                         <i data-lucide="${EMOTE_ICONS[em.id]}" aria-hidden="true"></i>
+                         <span>${em.label}</span>
+                       </button>
+                     `
+                   ).join('')}
+                 </div>`
+              : ''
+          }
+          ${
+            this.quickChatOpen && !state.gameOver
+              ? `<div class="hud-quickchat-menu" role="menu" aria-label="Tin nhắn nhanh">
+                   ${QUICK_CHAT_PHRASES.map(
+                     (phrase, idx) =>
+                       `<button type="button" class="hud-quickchat-item" data-qchat-idx="${idx}" role="menuitem">${phrase}</button>`
+                   ).join('')}
+                 </div>`
+              : ''
+          }
           <div class="hud-left-actions">
             ${
               !state.gameOver
-                ? `<button type="button" id="hud-emote-btn" class="hud-emote-btn" title="Giữ để chọn biểu cảm" aria-label="Biểu cảm nhân vật">
+                ? `<button type="button" id="hud-emote-btn" class="hud-emote-btn ${this.emoteMenuOpen ? 'is-on' : ''}" title="${this.emoteMenuOpen ? 'Đóng hành động' : 'Chọn hành động biểu cảm'}" aria-expanded="${this.emoteMenuOpen}" aria-label="Biểu cảm nhân vật">
                      <i data-lucide="smile" aria-hidden="true"></i>
-                   </button>`
+                   </button>
+                   ${
+                     !isPractice
+                       ? `<button type="button" id="hud-quickchat-btn" class="hud-emote-btn ${this.quickChatOpen ? 'is-on' : ''}" title="Chat chiến thuật nhanh" aria-expanded="${this.quickChatOpen}" aria-label="Chat nhanh">
+                            <i data-lucide="message-square" aria-hidden="true"></i>
+                          </button>`
+                       : ''
+                   }`
                 : ''
             }
             ${
@@ -384,8 +550,16 @@ export class GameHUD {
                  </h2>
                  <p class="gameover-reason">${state.winReason}</p>
                  <div class="gameover-scores">
-                   <span>${p1.name} <strong>${p1.score}</strong></span>
-                   ${!isPractice ? `<span class="hud-score-div" aria-hidden="true"></span><span><strong>${p2.score}</strong> ${p2.name}</span>` : ''}
+                   ${
+                     isPractice
+                       ? `<span>${p1.name} <strong>${p1.score}</strong></span>`
+                       : state.players
+                           .map(
+                             (pl, idx) =>
+                               `${idx > 0 ? '<span class="hud-score-div" aria-hidden="true"></span>' : ''}<span>${pl.name} <strong>${pl.score}</strong></span>`
+                           )
+                           .join('')
+                   }
                  </div>
                  <div class="gameover-actions">
                    <button type="button" id="hud-rematch" class="hud-shoot-btn">Đánh ván mới</button>
@@ -402,6 +576,7 @@ export class GameHUD {
         ArrowDownToLine,
         ArrowUp,
         Camera,
+        Clock,
         Crosshair,
         Eye,
         EyeOff,
@@ -411,14 +586,17 @@ export class GameHUD {
         Laugh,
         Meh,
         Menu,
+        MessageSquare,
         Play,
         RefreshCw,
+        RotateCcw,
         Smile,
         Target,
         Trophy,
         Undo2,
         Volume2,
         VolumeX,
+        X,
       },
     });
 
@@ -447,6 +625,43 @@ export class GameHUD {
     this.root.querySelector('#hud-confirm-place')?.addEventListener('click', () => this.cb.onConfirmBallPlacement());
     this.root.querySelector('#hud-rematch')?.addEventListener('click', () => this.cb.onRematch());
     this.root.querySelector('#hud-gameover-menu')?.addEventListener('click', () => this.cb.onOpenMenu());
+    this.root.querySelector('#hud-extend-clock')?.addEventListener('click', () => this.cb.onExtendShotClock());
+    this.root.querySelector('#hud-replay-btn')?.addEventListener('click', () => this.cb.onToggleReplay());
+    this.root.querySelector('#hud-replay-exit')?.addEventListener('click', () => this.cb.onToggleReplay());
+    this.root.querySelector('#hud-replay-half')?.addEventListener('click', () => this.cb.onSetReplaySpeed(0.5));
+    this.root.querySelector('#hud-replay-norm')?.addEventListener('click', () => this.cb.onSetReplaySpeed(1));
+
+    this.root.querySelector('#hud-emote-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.emoteMenuOpen = !this.emoteMenuOpen;
+      if (this.emoteMenuOpen) this.quickChatOpen = false;
+      this.render(state, this.lastCanLocalAct, this.lastBalls);
+    });
+    this.root.querySelectorAll('[data-emote-id]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const eid = btn.getAttribute('data-emote-id') as EmoteId | null;
+        this.emoteMenuOpen = false;
+        this.render(state, this.lastCanLocalAct, this.lastBalls);
+        if (eid) this.cb.onEmote(eid);
+      });
+    });
+
+    this.root.querySelector('#hud-quickchat-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.quickChatOpen = !this.quickChatOpen;
+      if (this.quickChatOpen) this.emoteMenuOpen = false;
+      this.render(state, this.lastCanLocalAct, this.lastBalls);
+    });
+    this.root.querySelectorAll('[data-qchat-idx]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.getAttribute('data-qchat-idx'));
+        const phrase = QUICK_CHAT_PHRASES[idx];
+        this.quickChatOpen = false;
+        if (phrase) this.cb.onQuickChat(phrase);
+      });
+    });
 
     this.root.querySelector('#hud-crouch')?.addEventListener('click', () => {
       this.ctrl.crouchedLow = !this.ctrl.crouchedLow;
@@ -536,120 +751,27 @@ export class GameHUD {
       this.joyPointerId = e.pointerId;
       this.applyJoyFromPointer(joy, e.clientX, e.clientY);
     });
-
-    // Hold-and-drag Radial Emote Wheel
-    const emoteBtn = this.root.querySelector('#hud-emote-btn') as HTMLElement | null;
-    emoteBtn?.addEventListener('pointerdown', (e) => {
-      if (e.pointerType === 'mouse' && e.button !== 0) return;
-      e.preventDefault();
-      e.stopPropagation();
-      this.openEmoteWheel(emoteBtn, e.pointerId);
-    });
   }
 
-  private closeEmoteWheel() {
-    this.emoteDragging = false;
-    this.emotePointerId = null;
-    this.emoteHoveredIdx = null;
-    this.emoteDidDrag = false;
-    this.root.querySelector('#emote-wheel-backdrop')?.remove();
-  }
-
-  private openEmoteWheel(anchorEl: HTMLElement, pointerId: number) {
-    this.closeEmoteWheel();
-    const rect = anchorEl.getBoundingClientRect();
-    const pad = 114;
-    const cx = Math.max(pad, Math.min(window.innerWidth - pad, rect.left + rect.width * 0.5));
-    const cy = Math.max(pad, Math.min(window.innerHeight - pad, rect.top + rect.height * 0.5));
-
-    this.emoteCenterX = cx;
-    this.emoteCenterY = cy;
-    this.emoteDragging = true;
-    this.emotePointerId = pointerId;
-    this.emoteDownAt = performance.now();
-    this.emoteHoveredIdx = null;
-    this.emoteDidDrag = false;
-
-    const radius = 78;
-    const backdrop = document.createElement('div');
-    backdrop.id = 'emote-wheel-backdrop';
-    backdrop.className = 'emote-wheel-backdrop hud-interactive';
-    backdrop.innerHTML = `
-      <div class="emote-wheel" style="left:${cx}px;top:${cy}px;">
-        <div class="emote-wheel-hub" id="emote-wheel-label">Chọn</div>
-        ${EMOTES.map((em, idx) => {
-          const ang = -Math.PI / 2 + (idx * Math.PI * 2) / EMOTES.length;
-          const dx = Math.round(Math.cos(ang) * radius);
-          const dy = Math.round(Math.sin(ang) * radius);
-          return `
-            <button
-              type="button"
-              class="emote-wheel-item"
-              data-emote-idx="${idx}"
-              data-emote-id="${em.id}"
-              style="transform:translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px));"
-              title="${em.label}"
-              aria-label="${em.label}"
-            >
-              <i data-lucide="${EMOTE_ICONS[em.id]}" aria-hidden="true"></i>
-              <span>${em.label}</span>
-            </button>
-          `;
-        }).join('')}
-      </div>
-    `;
-    this.root.appendChild(backdrop);
-
-    createIcons({
-      icons: { ArrowUp, Flame, Hand, Laugh, Meh, Smile },
-    });
-
-    backdrop.addEventListener('pointerdown', (ev) => {
-      const item = (ev.target as HTMLElement | null)?.closest('[data-emote-id]') as HTMLElement | null;
-      if (item) {
-        ev.stopPropagation();
-        const eid = item.getAttribute('data-emote-id') as EmoteId;
-        this.closeEmoteWheel();
-        this.cb.onEmote(eid);
-        return;
-      }
-      this.closeEmoteWheel();
-    });
-  }
-
-  private updateEmoteWheelHover(clientX: number, clientY: number) {
-    const dx = clientX - this.emoteCenterX;
-    const dy = clientY - this.emoteCenterY;
-    const dist = Math.hypot(dx, dy);
-    if (dist > 14) {
-      this.emoteDidDrag = true;
+  private onGlobalPointerDown = (e: PointerEvent) => {
+    if (!this.emoteMenuOpen && !this.quickChatOpen) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest('.hud-emote-menu') ||
+      target?.closest('.hud-quickchat-menu') ||
+      target?.closest('#hud-emote-btn') ||
+      target?.closest('#hud-quickchat-btn')
+    ) {
+      return;
     }
-
-    let nextIdx: number | null = null;
-    if (dist >= 24) {
-      const ang = Math.atan2(dy, dx);
-      nextIdx = ((Math.round((ang + Math.PI / 2) / (Math.PI / 3)) % 6) + 6) % 6;
+    this.emoteMenuOpen = false;
+    this.quickChatOpen = false;
+    if (this.lastState) {
+      this.render(this.lastState, this.lastCanLocalAct, this.lastBalls);
     }
-    if (nextIdx === this.emoteHoveredIdx) return;
-    this.emoteHoveredIdx = nextIdx;
-
-    const backdrop = this.root.querySelector('#emote-wheel-backdrop');
-    if (!backdrop) return;
-    backdrop.querySelectorAll('.emote-wheel-item').forEach((el) => {
-      const idx = Number(el.getAttribute('data-emote-idx'));
-      el.classList.toggle('is-hot', nextIdx !== null && idx === nextIdx);
-    });
-    const hub = backdrop.querySelector('#emote-wheel-label');
-    if (hub) {
-      hub.textContent = nextIdx !== null ? EMOTES[nextIdx].label : 'Chọn';
-    }
-  }
+  };
 
   private onGlobalPointerMove = (e: PointerEvent) => {
-    if (this.emoteDragging && e.pointerId === this.emotePointerId) {
-      this.updateEmoteWheelHover(e.clientX, e.clientY);
-    }
-
     if (this.tipDragging && e.pointerId === this.tipPointerId) {
       const face = this.root.querySelector('#cue-ball-face') as HTMLElement | null;
       if (face) this.applyTipFromPointer(face, e.clientX, e.clientY);
@@ -662,25 +784,6 @@ export class GameHUD {
   };
 
   private onGlobalPointerUp = (e: PointerEvent) => {
-    if (this.emoteDragging && e.pointerId === this.emotePointerId) {
-      this.updateEmoteWheelHover(e.clientX, e.clientY);
-      const picked = this.emoteHoveredIdx;
-      const elapsed = performance.now() - this.emoteDownAt;
-      const dragged = this.emoteDidDrag;
-      this.emoteDragging = false;
-      this.emotePointerId = null;
-
-      if (picked !== null && (dragged || elapsed > 180)) {
-        const eid = EMOTES[picked].id;
-        this.closeEmoteWheel();
-        this.cb.onEmote(eid);
-      } else if (!dragged && elapsed <= 320) {
-        // Quick tap opens wheel cleanly so user can tap any of the 6 surrounding emotes
-        this.emoteHoveredIdx = null;
-      } else {
-        this.closeEmoteWheel();
-      }
-    }
     if (this.powerDragging) {
       this.powerDragging = false;
       this.ctrl.pullbackNorm = 0;

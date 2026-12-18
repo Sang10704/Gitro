@@ -1,17 +1,22 @@
 {
   "name": "bida-3d-web",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "dev:worker": "npm run build && wrangler dev --port 8788",
+    "build": "tsc --noEmit && tsc --noEmit -p tsconfig.worker.json && vite build",
+    "test": "node tests/verify-realtime.mjs",
     "preview": "vite preview",
     "start": "node server/index.mjs",
+    "deploy": "npm run build && wrangler deploy",
     "sync-mixamo": "node scripts/sync-mixamo.mjs",
     "export-mixamo-meshes": "node scripts/export-mixamo-meshes.mjs"
   },
   "dependencies": {
+    "@fontsource-variable/noto-sans": "^5.3.1",
+    "@fontsource-variable/noto-serif": "^5.3.1",
     "lucide": "^0.511.0",
     "peerjs": "^1.5.4",
     "three": "^0.175.0"

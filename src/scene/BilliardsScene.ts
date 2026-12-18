@@ -1,3 +1,4 @@
+import { cueLine, type WorldCueLine } from './CueStroke';
 import * as THREE from 'three';
 import {
   AssetLoader,
@@ -8,6 +9,7 @@ import {
 import type { ActiveEmotePose } from '../assets/MixamoRetargeter';
 import { computeAimPreview } from '../physics/BilliardsPhysics';
 import {
+  PLAYER_AIM_CLEARANCE,
   clampAvatarPosition,
   computeStandingPosBehindCueBall,
 } from '../physics/TableCollision';
@@ -42,6 +44,7 @@ export class BilliardsScene {
   private chalkPropsGroup = new THREE.Group();
 
   // First-person / Aiming Cue Stick Rig
+  private aimLine: WorldCueLine | null = null;
   private aimCueGroup = new THREE.Group();
   private aimCueMesh: THREE.Group | null = null;
   private aimTipGlow!: THREE.Mesh;
@@ -70,28 +73,39 @@ export class BilliardsScene {
   private camTargetLook = new THREE.Vector3(0, 0.85, 0);
   private camInitialized = false;
 
-  // Preallocated raycasting helpers (0 heap allocations)
+  // Preallocated raycasting & interpolation helpers (0 heap allocations)
   private raycaster = new THREE.Raycaster();
   private rayNdc = new THREE.Vector2();
   private bedPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -0.8);
   private rayHit = new THREE.Vector3();
+  private interpQuatA = new THREE.Quaternion();
+  private interpQuatB = new THREE.Quaternion();
 
   // Viewport tracking for reliable Mobile portrait <-> landscape resizing
   private lastViewportW = 0;
   private lastViewportH = 0;
   private resizeObserver: ResizeObserver | null = null;
+  private baseDpr = 1;
+  private qualityScale = 1.0;
+  private frameDtAccum = 0;
+  private frameSampleCount = 0;
+  private qualityCooldownSec = 0;
+  private rollingFps = 60;
 
   constructor(canvas: HTMLCanvasElement) {
     const rawDpr = window.devicePixelRatio || 1;
     const maxDpr = window.innerWidth > 1280 ? 1.15 : 1.25;
+    this.baseDpr = Math.min(rawDpr, maxDpr);
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: rawDpr <= 1.25,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(rawDpr, maxDpr));
+    this.renderer.setPixelRatio(this.baseDpr);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = true;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.15;
@@ -260,6 +274,28 @@ export class BilliardsScene {
     return this.assets;
   }
 
+  private matchRigs: ChampionRig[] = [];
+
+  async setMatchPlayers(ids: ChampionId[], local: number) {
+    await Promise.all([...new Set(ids)].map(id=>this.loader.ensureChampionLoaded(id,this.assets)));
+    for (const rig of this.matchRigs) this.scene.remove(rig.root);
+    this.setChampions(ids[0], ids[1] ?? ids[0]);
+    this.matchRigs = [this.p1Rig!,this.p2Rig!];
+    for (const id of ids.slice(2)) {
+      const a=this.assets;
+      const rig=this.loader.createChampionRig(id,a.championTemplates,a.cueTemplate,a.mixamoData,a.nativeMixamoChampions);
+      this.scene.add(rig.root);
+      this.matchRigs.push(rig);
+    }
+    this.matchRigs[local].root.visible=false;
+  }
+
+  hideMatchPlayers() {
+    if(this.p1Rig) this.p1Rig.root.visible=false;
+    if(this.p2Rig) this.p2Rig.root.visible=false;
+    for(const rig of this.matchRigs) rig.root.visible=false;
+  }
+
   async setChampionsAsync(p1: ChampionId, p2: ChampionId) {
     await Promise.all([
       this.loader.ensureChampionLoaded(p1, this.assets),
@@ -299,6 +335,7 @@ export class BilliardsScene {
       ch.rotation.y = rot;
       this.chalkPropsGroup.add(ch);
     }
+    this.renderer.shadowMap.needsUpdate = true;
   }
 
   private p1SkelHelper: THREE.SkeletonHelper | null = null;
@@ -333,6 +370,7 @@ export class BilliardsScene {
     );
     this.scene.add(this.p1Rig.root);
     this.scene.add(this.p2Rig.root);
+    this.renderer.shadowMap.needsUpdate = true;
 
     const debugRig =
       typeof window !== 'undefined' &&
@@ -344,16 +382,28 @@ export class BilliardsScene {
     }
   }
 
-  syncBalls(balls: BallState[], spec: TableSpec) {
+  syncBalls(
+    balls: BallState[],
+    spec: TableSpec,
+    prevBalls?: BallState[] | null,
+    interpAlpha = 1,
+    visualOffsets?: Map<number, { x: number; z: number }> | null
+  ) {
     const aliveIds = new Set(balls.map((b) => b.id));
+    let shadowDirty = false;
     for (const [id, mesh] of this.ballMeshes.entries()) {
       if (!aliveIds.has(id)) {
         this.ballsGroup.remove(mesh);
         this.ballMeshes.delete(id);
+        shadowDirty = true;
       }
     }
 
-    for (const b of balls) {
+    const useInterp = Boolean(prevBalls && prevBalls.length === balls.length && interpAlpha < 0.999);
+    const alpha = Math.max(0, Math.min(1, interpAlpha));
+
+    for (let idx = 0; idx < balls.length; idx++) {
+      const b = balls[idx];
       const matKey = b.kind === 'caromWhite' ? 100 : b.id;
       const mat = this.assets.ballMaterials.get(matKey) || this.assets.ballMaterials.get(0)!;
       let mesh = this.ballMeshes.get(b.id);
@@ -363,13 +413,47 @@ export class BilliardsScene {
         mesh.receiveShadow = false;
         this.ballsGroup.add(mesh);
         this.ballMeshes.set(b.id, mesh);
+        shadowDirty = true;
       } else if (mesh.material !== mat) {
         mesh.material = mat;
       }
       mesh.scale.setScalar(b.radius);
-      mesh.visible = !(b.pocketed && b.pos.y <= spec.bedY - 0.11);
-      mesh.position.set(b.pos.x, b.pos.y, b.pos.z);
-      mesh.quaternion.set(b.quat.x, b.quat.y, b.quat.z, b.quat.w);
+
+      let px = b.pos.x;
+      let py = b.pos.y;
+      let pz = b.pos.z;
+      const pb = useInterp ? prevBalls![idx] : null;
+
+      if (pb && pb.id === b.id && pb.pocketed === b.pocketed) {
+        px = pb.pos.x + (b.pos.x - pb.pos.x) * alpha;
+        py = pb.pos.y + (b.pos.y - pb.pos.y) * alpha;
+        pz = pb.pos.z + (b.pos.z - pb.pos.z) * alpha;
+        this.interpQuatA.set(pb.quat.x, pb.quat.y, pb.quat.z, pb.quat.w);
+        this.interpQuatB.set(b.quat.x, b.quat.y, b.quat.z, b.quat.w);
+        mesh.quaternion.slerpQuaternions(this.interpQuatA, this.interpQuatB, alpha);
+      } else {
+        mesh.quaternion.set(b.quat.x, b.quat.y, b.quat.z, b.quat.w);
+      }
+
+      const off = visualOffsets?.get(b.id);
+      if (off) {
+        px += off.x;
+        pz += off.z;
+      }
+
+      const nextVisible = !(b.pocketed && py <= spec.bedY - 0.11);
+      if (
+        mesh.visible !== nextVisible ||
+        Math.abs(px - mesh.position.x) + Math.abs(py - mesh.position.y) + Math.abs(pz - mesh.position.z) > 1e-4
+      ) {
+        shadowDirty = true;
+      }
+      mesh.visible = nextVisible;
+      mesh.position.set(px, py, pz);
+    }
+
+    if (shadowDirty) {
+      this.renderer.shadowMap.needsUpdate = true;
     }
   }
 
@@ -494,40 +578,39 @@ export class BilliardsScene {
     params: ShotParams,
     pullbackDistance: number
   ) {
+    if (this.aimCueMesh) this.aimCueMesh.visible = true;
     this.aimCueGroup.visible = visible && !!cueBall && !cueBall.pocketed;
-    if (!this.aimCueGroup.visible || !cueBall) return;
-
-    const dirX = Math.cos(params.aimAngle);
-    const dirZ = Math.sin(params.aimAngle);
-    const rightX = -dirZ;
-    const rightZ = dirX;
-
-    // Offset tip contact point on cue ball surface
-    const R = cueBall.radius;
-    const contactLat = params.tipOffsetX * R * 0.72;
-    const contactVert = params.tipOffsetY * R * 0.72;
-    const gap = 0.022 + pullbackDistance;
-
-    const tipX = cueBall.pos.x - dirX * (R + gap) + rightX * contactLat;
-    const tipY = cueBall.pos.y + contactVert;
-    const tipZ = cueBall.pos.z - dirZ * (R + gap) + rightZ * contactLat;
-
-    this.aimCueGroup.position.set(tipX, tipY, tipZ);
-    // Cue mesh extends along local +Z from tip (0,0,0) to butt (+1.47)
-    // Point -Z along (dirX, 0, dirZ) => yaw = atan2(-dirX, -dirZ)
-    const yaw = Math.atan2(-dirX, -dirZ);
-    const elevRad = (params.elevationDeg * Math.PI) / 180;
-    this.aimCueGroup.rotation.order = 'YXZ';
-    this.aimCueGroup.rotation.set(-elevRad, yaw, 0);
+    this.aimLine = this.aimCueGroup.visible && cueBall ? cueLine(cueBall, params, pullbackDistance) : null;
+    if (!this.aimLine) return;
+    this.aimCueGroup.position.copy(this.aimLine.tipWorld);
+    this.aimCueGroup.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), this.aimLine.buttDirWorld);
 
     (this.aimTipGlow.material as THREE.MeshBasicMaterial).color.set('#38bdf8');
   }
 
+  private leaveStance(rig: ChampionRig, position: { x: number; z: number }, yaw: number, dt: number) {
+    // Walking uses a wider clearance than aiming. Ease back from the rail
+    // while the mixer fades out the shot pose instead of jumping sideways.
+    const aim = rig.nativeMixamoAnim?.actions.aim;
+    const leaving = aim?.enabled && aim.isScheduled() && aim.getEffectiveWeight() > 0;
+    const t = leaving ? 1 - Math.exp(-22 * dt) : 1;
+    rig.root.position.x += (position.x - rig.root.position.x) * t;
+    rig.root.position.z += (position.z - rig.root.position.z) * t;
+    const delta = yaw - rig.root.rotation.y;
+    rig.root.rotation.y += Math.atan2(Math.sin(delta), Math.cos(delta)) * t;
+  }
+
+  emotePending(id: ActiveEmotePose['id']) {
+    return this.assets.mixamoData.pendingEmotes.has(id);
+  }
+
   updateChampions(opts: {
-    activeIndex: 0 | 1;
-    localPlayerIndex: 0 | 1;
+    activeIndex: number;
+    remotePoses: Map<number,RemoteAvatarState>;
+    localPlayerIndex: number;
     cameraMode: CameraMode;
     thirdPerson: boolean;
+    localApproaching?: boolean;
     spec: TableSpec;
     localWalkPos: { x: number; z: number; yaw: number; speed: number };
     localAim: {
@@ -540,6 +623,8 @@ export class BilliardsScene {
     };
     localEmote?: ActiveEmotePose | null;
     opponentState: {
+      worldCue: WorldCueLine | null;
+      approaching: boolean;
       x: number;
       z: number;
       yaw: number;
@@ -568,13 +653,28 @@ export class BilliardsScene {
       dt,
     } = opts;
 
-    const localRig = localPlayerIndex === 0 ? this.p1Rig : this.p2Rig;
-    const oppRig = localPlayerIndex === 0 ? this.p2Rig : this.p1Rig;
+    const localRig = this.matchRigs[localPlayerIndex];
+    const oppRig = this.matchRigs[opts.activeIndex];
+    this.matchRigs.forEach((rig,i)=>{
+      if (rig===localRig || rig===oppRig) return;
+      rig.root.visible=showOpponent;
+      if (!showOpponent) return;
+      const pose=opts.remotePoses.get(i);
+      const x=pose?.x ?? (i%2 ? 2.2 : -2.2);
+      const z=pose?.z ?? (i>1 ? -1.4 : 1.4);
+      const smooth=1-Math.exp(-16*dt);
+      rig.root.position.x+=(x-rig.root.position.x)*smooth;
+      rig.root.position.z+=(z-rig.root.position.z)*smooth;
+      rig.root.rotation.y=pose?.yaw ?? Math.atan2(x,z);
+      poseChampionAvatar(rig,{mode:pose?.mode==='walk'?'walk':'idle',walkSpeed:pose?.speed??0,time,dt});
+    });
 
     if (localRig) {
-      if (thirdPerson) {
+      const showLocalBody = thirdPerson || Boolean(opts.localApproaching);
+      if (showLocalBody) {
+        const wasHidden = !localRig.root.visible;
         localRig.root.visible = true;
-        if (cameraMode === 'aim' && localAim.isAiming) {
+        if (!opts.localApproaching && cameraMode === 'aim' && localAim.isAiming) {
           const stand = computeStandingPosBehindCueBall(
             localAim.cueBallPos,
             localAim.aimAngle,
@@ -584,16 +684,9 @@ export class BilliardsScene {
           localRig.root.position.set(stand.x, 0, stand.z);
           localRig.root.rotation.y = stand.yaw;
 
-          let worldCue: { tipWorld: THREE.Vector3; buttDirWorld: THREE.Vector3 } | null = null;
-          if (this.aimCueGroup.visible) {
-            this.aimCueGroup.updateMatrixWorld(true);
-            const tipWorld = this.aimCueGroup.position.clone();
-            const buttDirWorld = new THREE.Vector3(0, 0, 1)
-              .applyQuaternion(this.aimCueGroup.quaternion)
-              .normalize();
-            worldCue = { tipWorld, buttDirWorld };
-          }
-
+          // In third person the rig also draws the transition and any butt extension.
+          const rigCue = localRig.isNativeMixamo && !!this.aimLine;
+          if (this.aimCueMesh) this.aimCueMesh.visible = !rigCue;
           poseChampionAvatar(localRig, {
             mode: 'aim',
             walkSpeed: 0,
@@ -602,16 +695,22 @@ export class BilliardsScene {
             pullback: localAim.pullback,
             strikeThrust: localAim.strikeThrust,
             elevationDeg: localAim.elevationDeg,
-            // Aiming cue is already rendered by this.aimCueGroup; avoid double cue sticks
-            showCue: false,
-            worldCue,
+            showCue: rigCue,
+            worldCue: this.aimLine,
           });
         } else {
-          const safe = clampAvatarPosition(localWalkPos.x, localWalkPos.z, spec, {
-            otherPos: showOpponent ? { x: opponentState.x, z: opponentState.z } : null,
-          });
-          localRig.root.position.set(safe.x, 0, safe.z);
-          localRig.root.rotation.y = localWalkPos.yaw;
+          if (this.aimCueMesh) this.aimCueMesh.visible = true;
+          const safe = opts.localApproaching
+            ? localWalkPos
+            : clampAvatarPosition(localWalkPos.x, localWalkPos.z, spec, {
+                otherPos: showOpponent ? { x: opponentState.x, z: opponentState.z } : null,
+              });
+          if (wasHidden) {
+            localRig.root.position.set(safe.x, 0, safe.z);
+            localRig.root.rotation.y = localWalkPos.yaw;
+          } else {
+            this.leaveStance(localRig, safe, localWalkPos.yaw, dt);
+          }
           poseChampionAvatar(localRig, {
             mode: localWalkPos.speed > 0.08 ? 'walk' : 'idle',
             walkSpeed: localWalkPos.speed,
@@ -625,6 +724,7 @@ export class BilliardsScene {
           });
         }
       } else {
+        if (this.aimCueMesh) this.aimCueMesh.visible = true;
         // First-Person: keep own avatar hidden so it never blocks camera sightline
         localRig.root.visible = false;
       }
@@ -633,11 +733,23 @@ export class BilliardsScene {
     if (oppRig) {
       oppRig.root.visible = showOpponent;
       if (showOpponent) {
-        const oppSafe = clampAvatarPosition(opponentState.x, opponentState.z, spec);
-        oppRig.root.position.set(oppSafe.x, 0, oppSafe.z);
-        oppRig.root.rotation.y = opponentState.yaw;
+        const line = opponentState.worldCue;
+        const stand = line && computeStandingPosBehindCueBall(
+          line.ballCenter, Math.atan2(-line.buttDirWorld.z, -line.buttDirWorld.x), spec
+        );
+        if (stand) {
+          oppRig.root.position.set(stand.x, 0, stand.z);
+          oppRig.root.rotation.y = stand.yaw;
+        } else {
+          // AI or approaching remote player follows a checked route, including its closer final step.
+          const safe = opponentState.approaching
+            ? clampAvatarPosition(opponentState.x, opponentState.z, spec, { clearance: PLAYER_AIM_CLEARANCE })
+            : clampAvatarPosition(opponentState.x, opponentState.z, spec);
+          this.leaveStance(oppRig, safe, opponentState.yaw, dt);
+        }
         poseChampionAvatar(oppRig, {
           mode: opponentState.mode,
+          worldCue: opponentState.worldCue,
           walkSpeed: opponentState.speed,
           time,
           dt,
@@ -658,6 +770,7 @@ export class BilliardsScene {
   updateCamera(opts: {
     cameraMode: CameraMode;
     thirdPerson: boolean;
+    approaching?: boolean;
     walkPos: { x: number; z: number; yaw: number; pitch: number; speed: number };
     eyeHeight: number;
     anchorBallPos: { x: number; y: number; z: number };
@@ -673,6 +786,7 @@ export class BilliardsScene {
     const {
       cameraMode,
       thirdPerson,
+      approaching = false,
       walkPos,
       eyeHeight,
       anchorBallPos,
@@ -689,7 +803,18 @@ export class BilliardsScene {
     const dirX = Math.cos(aimAngle);
     const dirZ = Math.sin(aimAngle);
 
-    if (cameraMode === 'walk') {
+    if (approaching) {
+      // Over-the-shoulder approach glide behind walking champion while keeping cue ball centered in view
+      const awayX = walkPos.x - anchorBallPos.x;
+      const awayZ = walkPos.z - anchorBallPos.z;
+      const awayDist = Math.hypot(awayX, awayZ);
+      const ux = awayDist > 0.05 ? awayX / awayDist : -dirX;
+      const uz = awayDist > 0.05 ? awayZ / awayDist : -dirZ;
+      const camX = Math.max(-4.72, Math.min(4.72, walkPos.x + ux * 1.32));
+      const camZ = Math.max(-3.42, Math.min(3.42, walkPos.z + uz * 1.32));
+      this.camTargetPos.set(camX, 1.72, camZ);
+      this.camTargetLook.set(anchorBallPos.x, anchorBallPos.y + 0.08, anchorBallPos.z);
+    } else if (cameraMode === 'walk') {
       const forwardX = -Math.sin(walkPos.yaw) * Math.cos(walkPos.pitch);
       const forwardY = Math.sin(walkPos.pitch);
       const forwardZ = -Math.cos(walkPos.yaw) * Math.cos(walkPos.pitch);
@@ -765,7 +890,7 @@ export class BilliardsScene {
       return;
     }
 
-    const dampSpeed = cameraMode === 'walk' ? 14 : isSimulating ? 5.5 : 8;
+    const dampSpeed = approaching ? 7.5 : cameraMode === 'walk' ? 14 : isSimulating ? 5.5 : 8;
     const lerpAlpha = 1 - Math.exp(-dampSpeed * dt);
     this.camera.position.lerp(this.camTargetPos, lerpAlpha);
     // Smooth look target
@@ -805,6 +930,7 @@ export class BilliardsScene {
   }
 
   setAvatarShowcasePair(opts: {
+    worldCue: WorldCueLine;
     p1: {
       x: number;
       z: number;
@@ -834,6 +960,7 @@ export class BilliardsScene {
       this.p1Rig.root.rotation.y = opts.p1.yaw;
       poseChampionAvatar(this.p1Rig, {
         mode: opts.p1.mode,
+        worldCue: opts.worldCue,
         walkSpeed: opts.p1.speed,
         time: opts.time,
         dt: opts.dt,
@@ -849,6 +976,7 @@ export class BilliardsScene {
       this.p2Rig.root.rotation.y = opts.p2.yaw;
       poseChampionAvatar(this.p2Rig, {
         mode: opts.p2.mode,
+        worldCue: opts.worldCue,
         walkSpeed: opts.p2.speed,
         time: opts.time,
         dt: opts.dt,
@@ -896,10 +1024,51 @@ export class BilliardsScene {
 
     const rawDpr = window.devicePixelRatio || 1;
     const maxDpr = w > 1280 ? 1.15 : 1.25;
-    this.renderer.setPixelRatio(Math.min(rawDpr, maxDpr));
+    this.baseDpr = Math.min(rawDpr, maxDpr);
+    this.renderer.setPixelRatio(Math.max(0.7, this.baseDpr * this.qualityScale));
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
+    this.renderer.shadowMap.needsUpdate = true;
+  }
+
+  recordFrameDelta(rawDtSec: number) {
+    if (rawDtSec <= 0 || rawDtSec > 0.25) return;
+    this.qualityCooldownSec = Math.max(0, this.qualityCooldownSec - rawDtSec);
+    this.frameDtAccum += rawDtSec;
+    this.frameSampleCount += 1;
+    if (this.frameSampleCount < 36) return;
+
+    const avgDt = this.frameDtAccum / this.frameSampleCount;
+    this.rollingFps = Math.round(1 / Math.max(0.001, avgDt));
+    this.frameDtAccum = 0;
+    this.frameSampleCount = 0;
+
+    if (this.qualityCooldownSec > 0) return;
+
+    if (avgDt > 1 / 44 && this.qualityScale > 0.72) {
+      this.qualityScale = Math.max(0.72, Number((this.qualityScale - 0.14).toFixed(2)));
+      this.renderer.setPixelRatio(Math.max(0.7, this.baseDpr * this.qualityScale));
+      if (this.lastViewportW > 0 && this.lastViewportH > 0) {
+        this.renderer.setSize(this.lastViewportW, this.lastViewportH, false);
+      }
+      this.qualityCooldownSec = 2.5;
+    } else if (avgDt < 1 / 57 && this.qualityScale < 1.0) {
+      this.qualityScale = Math.min(1.0, Number((this.qualityScale + 0.07).toFixed(2)));
+      this.renderer.setPixelRatio(Math.max(0.7, this.baseDpr * this.qualityScale));
+      if (this.lastViewportW > 0 && this.lastViewportH > 0) {
+        this.renderer.setSize(this.lastViewportW, this.lastViewportH, false);
+      }
+      this.qualityCooldownSec = 4.0;
+    }
+  }
+
+  getRollingFps(): number {
+    return this.rollingFps;
+  }
+
+  getQualityScale(): number {
+    return this.qualityScale;
   }
 
   render() {

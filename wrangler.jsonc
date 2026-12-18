@@ -11,13 +11,20 @@
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
-    "run_worker_first": ["/api/*", "/ws"]
+    "run_worker_first": ["/api/*", "/ws", "/ws/*"]
+  },
+  "vars": {
+    "GOOGLE_CLIENT_ID": ""
   },
   "durable_objects": {
     "bindings": [
       {
         "name": "LOBBY_HUB",
         "class_name": "LobbyHub"
+      },
+      {
+        "name": "GAME_ROOM",
+        "class_name": "GameRoom"
       }
     ]
   },
@@ -25,6 +32,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["LobbyHub"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["GameRoom"]
     }
   ]
 }

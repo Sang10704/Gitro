@@ -1,3 +1,4 @@
+import type { WorldCueLine } from '../scene/CueStroke';
 import * as THREE from 'three';
 import { ColladaLoader } from 'three/examples/jsm/loaders/ColladaLoader.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
@@ -19,7 +20,7 @@ import {
   type HumanoidBones,
   type MixamoAssetData,
   type NativeMixamoAnimator,
-  type WorldCueLine,
+  palmOffset,
 } from './MixamoRetargeter';
 
 export interface ChampionRig {
@@ -31,6 +32,8 @@ export interface ChampionRig {
   armMetrics: ArmMetrics;
   restFrames: Map<THREE.Object3D, BoneRestFrame>;
   cueAnchor: THREE.Group;
+  extension: THREE.Mesh;
+  lastAim: { direction: THREE.Vector3; grip: number };
   nativeMixamoAnim: NativeMixamoAnimator | null;
 }
 
@@ -251,7 +254,7 @@ export class AssetLoader {
         path,
         (tex) => {
           tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-          tex.anisotropy = 8;
+          tex.anisotropy = 4;
           resolve(tex);
         },
         undefined,
@@ -517,7 +520,8 @@ export class AssetLoader {
       }
     });
     const cueTemplate = new THREE.Group();
-    const cueScale = 1.47 / 3.98;
+    const cueBounds = new THREE.Box3().setFromObject(cueRaw);
+    const cueScale = 1.47 / (cueBounds.max.y - cueBounds.min.y);
     cueRaw.scale.set(cueScale * 0.72, cueScale, cueScale * 0.72);
     cueRaw.rotation.x = -Math.PI / 2;
     cueRaw.updateMatrixWorld(true);
@@ -1190,6 +1194,14 @@ export class AssetLoader {
     const cueAnchor = new THREE.Group();
     const cueClone = cueTemplate.clone();
     cueAnchor.add(cueClone);
+    // Telescopic butt for shots beyond the standard 1.47 m shaft.
+    const extension = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.014, 0.014, 1, 16),
+      new THREE.MeshStandardMaterial({ color: 0x292831, roughness: 0.44 })
+    );
+    extension.rotation.x = Math.PI / 2;
+    extension.visible = false;
+    cueAnchor.add(extension);
     root.add(cueAnchor);
 
     const nativeMixamoAnim = isNativeMixamo
@@ -1210,6 +1222,8 @@ export class AssetLoader {
       armMetrics,
       restFrames,
       cueAnchor,
+      extension,
+      lastAim: { direction: new THREE.Vector3(0, 0, 1), grip: 0.9 },
       nativeMixamoAnim,
     };
   }
@@ -1284,19 +1298,30 @@ export function poseChampionAvatar(
   rig.cueAnchor.visible = showCue && !activeEmoteHidesCue;
   if (!rig.cueAnchor.visible) return;
 
+  const action = rig.nativeMixamoAnim?.actions.aim;
+  const blend = action?.enabled && action.isScheduled() ? action.getEffectiveWeight() : 0;
   if (mode === 'aim' && aimCue) {
-    // Cue is mathematically locked to both right grip hand & left bridge hand outside the chest!
-    rig.cueAnchor.position.copy(aimCue.tipPosRig);
-    rig.cueAnchor.quaternion.setFromUnitVectors(_cueZAxis, aimCue.buttDirRig);
-    return;
+    rig.lastAim.direction.copy(aimCue.buttDirRig);
+    rig.lastAim.grip = aimCue.gripAt ?? 0.9;
+    if (blend >= 0.999 || !rig.nativeMixamoAnim) {
+      rig.cueAnchor.position.copy(aimCue.tipPosRig);
+      rig.cueAnchor.quaternion.setFromUnitVectors(_cueZAxis, aimCue.buttDirRig);
+      updateExtension(rig, rig.lastAim.grip);
+      return;
+    }
   }
 
-  // Carrying cue upright directly inside the champion's live right palm (leaning cleanly OUTWARD away from shoulder!)
+  // Pivot the cue around the moving palm when entering/leaving the stance.
   rig.root.updateMatrixWorld(true);
   const off = rig.info.cueHandOffset;
   const gripBone = rig.bones.rHand ?? rig.bones.rElbow;
   if (gripBone) {
     gripBone.getWorldPosition(_handWorld);
+    if (rig.isNativeMixamo && rig.bones.rHand) {
+      _handWorld.add(palmOffset(gripBone, false).applyQuaternion(gripBone.getWorldQuaternion(new THREE.Quaternion())));
+    } else {
+      _handWorld.y -= 0.045;
+    }
     _handRig.copy(_handWorld);
     rig.root.worldToLocal(_handRig);
   } else {
@@ -1304,13 +1329,22 @@ export function poseChampionAvatar(
   }
 
   const swing = mode === 'walk' ? Math.sin(time * 6.8) * Math.min(1, walkSpeed / 2.0) * 0.06 : 0;
-  // Offset slightly down (-0.045m) from wrist bone into palm/finger loop so cue rests directly in the hand
-  _handRig.y -= 0.045;
   // Tip leans cleanly UP, slightly FORWARD (-Z), and slightly OUTWARD (+X) so it NEVER clips the shoulder or face!
   _carryTipDir.set(0.08, 0.97, -0.22 + swing).normalize();
   _carryButtDir.copy(_carryTipDir).negate();
-  const gripFromTip = 0.90;
+  const gripFromTip = THREE.MathUtils.lerp(0.90, rig.lastAim.grip, blend);
+  _carryButtDir.lerp(rig.lastAim.direction, blend).normalize();
+  updateExtension(rig, gripFromTip);
 
-  rig.cueAnchor.position.copy(_handRig).addScaledVector(_carryTipDir, gripFromTip);
+  rig.cueAnchor.position.copy(_handRig).addScaledVector(_carryButtDir, -gripFromTip);
   rig.cueAnchor.quaternion.setFromUnitVectors(_cueZAxis, _carryButtDir);
+}
+
+function updateExtension(rig: ChampionRig, grip: number) {
+  const extra = grip + 0.08 - 1.47;
+  rig.extension.visible = extra > 0.001;
+  if (rig.extension.visible) {
+    rig.extension.scale.y = extra;
+    rig.extension.position.z = 1.47 + extra / 2;
+  }
 }

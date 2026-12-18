@@ -1,19 +1,21 @@
-const ASSET_CACHE = 'bida3d-assets-v2';
+const ASSET_CACHE = 'bida3d-assets-v3';
 
-self.addEventListener('install', (event) => {
+self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== ASSET_CACHE).map((k) => caches.delete(k)))
-    )
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(keys.filter((k) => k !== ASSET_CACHE).map((k) => caches.delete(k)))
+      )
+      .then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
-const HEAVY_EXT = /\.(dae|obj|mtl|glb|gltf|fbx|png|jpg|jpeg|webp)$/i;
+const HEAVY_EXT = /\.(dae|obj|mtl|glb|gltf|fbx|png|jpg|jpeg|webp|mp3)$/i;
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
@@ -21,10 +23,12 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith('/api/') || url.pathname === '/ws') return;
+  if (url.pathname.startsWith('/api/') || url.pathname === '/ws' || url.pathname.startsWith('/ws/')) {
+    return;
+  }
 
-  // Cache-First for heavy 3D models & PNG textures so F5 / page reload is instant!
-  if (url.pathname.startsWith('/assets/') && HEAVY_EXT.test(url.pathname)) {
+  // 1. Content-hashed Vite JS/CSS chunks (/_immutable/*): safe Cache-First
+  if (url.pathname.startsWith('/_immutable/')) {
     event.respondWith(
       caches.open(ASSET_CACHE).then(async (cache) => {
         const cached = await cache.match(req);
@@ -34,6 +38,26 @@ self.addEventListener('fetch', (event) => {
           cache.put(req, fresh.clone()).catch(() => {});
         }
         return fresh;
+      })
+    );
+    return;
+  }
+
+  // 2. Unhashed 3D models, textures & MP3 emotes (/assets/*): Stale-While-Revalidate
+  // Serves instantaneously from cache on reload while refreshing updated deploys in background.
+  if (url.pathname.startsWith('/assets/') && HEAVY_EXT.test(url.pathname)) {
+    event.respondWith(
+      caches.open(ASSET_CACHE).then(async (cache) => {
+        const cached = await cache.match(req);
+        const networkFetch = fetch(req)
+          .then((fresh) => {
+            if (fresh && fresh.ok) {
+              cache.put(req, fresh.clone()).catch(() => {});
+            }
+            return fresh;
+          })
+          .catch(() => cached);
+        return cached || networkFetch;
       })
     );
   }

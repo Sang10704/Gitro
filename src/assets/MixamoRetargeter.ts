@@ -1,3 +1,4 @@
+import { cueTravel, type WorldCueLine } from '../scene/CueStroke';
 import * as THREE from 'three';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
@@ -23,6 +24,7 @@ export interface LoadedSourceClip {
 
 export interface MixamoAssetData {
   manifest: MixamoManifest;
+  pendingEmotes: Set<EmoteId>;
   xbotScene: THREE.Group;
   clips: {
     idle: LoadedSourceClip;
@@ -42,6 +44,8 @@ export interface MixamoAssetData {
   };
   /** Cached per championId so p1/p2/preview reuse already-baked clips at zero extra CPU cost */
   bakedClipCache: Map<string, Partial<Record<SharedAnimKey, THREE.AnimationClip>>>;
+  /** Tracks which emote clips have upgraded from built-in xbot fallback to external Mixamo FBX */
+  bakedClipSources: Map<string, Partial<Record<SharedAnimKey, LoadedSourceClip>>>;
   hasCustomAimClip: boolean;
 }
 
@@ -91,9 +95,15 @@ export interface ArmMetrics {
 export interface AimCuePlacement {
   tipPosRig: THREE.Vector3;
   buttDirRig: THREE.Vector3;
+  gripAt?: number;
 }
 
 export interface NativeMixamoAnimator {
+  championId: string;
+  emoteSkeleton: THREE.Group;
+  mixamoData: MixamoAssetData;
+  targetTPoseClip: THREE.AnimationClip | null;
+  actionSources: Partial<Record<EmoteId, LoadedSourceClip>>;
   mixer: THREE.AnimationMixer;
   actions: {
     idle: THREE.AnimationAction;
@@ -448,7 +458,7 @@ function solveTwoBoneXbotArmIK(
   const toTarget = new THREE.Vector3().subVectors(targetWorldPos, shPos);
   const rawDist = toTarget.length();
   const maxReach = (L1 + L2) * 0.985;
-  const minReach = Math.abs(L1 - L2) + 0.04;
+  const minReach = Math.abs(L1 - L2) + 0.004;
   const d = Math.max(minReach, Math.min(maxReach, rawDist));
   const targetDir = rawDist > 1e-5 ? toTarget.clone().divideScalar(rawDist) : new THREE.Vector3(0, 0, 1);
 
@@ -568,26 +578,26 @@ export function buildBilliardsClipsOnXbot(xbotScene: THREE.Group): {
     xbotScene.position.set(0, 0, 0);
     xbotScene.rotation.set(0, 0, 0);
 
-    // Athletic pro pool stance: hips rotated ~36deg open to right (-0.62 Y) so left shoulder leads cleanly
+    // Open the hips while keeping the rear foot planted.
     hips.position.y = baseHipsY - torsoDrop * 100;
-    hips.quaternion.setFromEuler(new THREE.Euler(0.16, -0.62, 0.02, 'YXZ'));
+    hips.quaternion.setFromEuler(new THREE.Euler(0.12, -0.48, 0.02, 'YXZ'));
 
     // Front left leg stepped forward toward table, knee bent; right leg braced straight behind
-    lUpLeg.quaternion.setFromEuler(new THREE.Euler(-0.52, 0.25, 0.14, 'XYZ'));
+    lUpLeg.quaternion.setFromEuler(new THREE.Euler(-0.57, 0.25, 0.37, 'XYZ'));
     lLeg.quaternion.setFromEuler(new THREE.Euler(0.62, 0, 0, 'XYZ'));
     lFoot.quaternion.setFromEuler(new THREE.Euler(-0.14, 0, 0, 'XYZ'));
 
-    rUpLeg.quaternion.setFromEuler(new THREE.Euler(0.26, -0.14, -0.14, 'XYZ'));
+    rUpLeg.quaternion.setFromEuler(new THREE.Euler(0.13, -0.14, -0.35, 'XYZ'));
     rLeg.quaternion.setFromEuler(new THREE.Euler(0.18, 0, 0, 'XYZ'));
-    rFoot.quaternion.setFromEuler(new THREE.Euler(-0.12, 0, 0, 'XYZ'));
+    rFoot.quaternion.setFromEuler(new THREE.Euler(-0.42, 0, 0, 'XYZ'));
 
-    // Pure forward bend over table (ZERO counter-yaw on spine so L_Shoulder stays ahead of R_Shoulder!)
-    spine.quaternion.setFromEuler(new THREE.Euler(0.26, 0.0, -0.02, 'XYZ'));
-    spine1.quaternion.setFromEuler(new THREE.Euler(0.26, 0.0, 0, 'XYZ'));
-    spine2.quaternion.setFromEuler(new THREE.Euler(0.18, 0.0, 0, 'XYZ'));
-    // Neck & head turn back left (+0.52 Y) & pitch up (-0.44 X) so eyes sight straight down cue (+Z)
-    neck.quaternion.setFromEuler(new THREE.Euler(-0.34, 0.24, 0, 'XYZ'));
-    head.quaternion.setFromEuler(new THREE.Euler(-0.42, 0.30, 0, 'XYZ'));
+    // Spread the bend over the spine and let the left shoulder lead.
+    spine.quaternion.setFromEuler(new THREE.Euler(0.32, -0.1, 0.08, 'XYZ'));
+    spine1.quaternion.setFromEuler(new THREE.Euler(0.34, 0.0, 0, 'XYZ'));
+    spine2.quaternion.setFromEuler(new THREE.Euler(0.24, 0.0, 0, 'XYZ'));
+    // Counter the torso rotation to look along the shaft.
+    neck.quaternion.setFromEuler(new THREE.Euler(-0.39, 0.24, 0, 'XYZ'));
+    head.quaternion.setFromEuler(new THREE.Euler(-0.47, 0.30, 0, 'XYZ'));
 
     // Clavicles relaxed forward
     lClav.quaternion.setFromEuler(new THREE.Euler(0, 0.16, -0.10, 'XYZ'));
@@ -734,36 +744,22 @@ export async function loadMixamoAssets(): Promise<MixamoAssetData> {
 
   const billiards = buildBilliardsClipsOnXbot(xbotGltf.scene);
 
-  const [
-    extIdle,
-    extWalk,
-    extAim,
-    extShoot,
-    extLaugh,
-    extClap,
-    extJump,
-    extWave,
-    extFlex,
-    extShrug,
-  ] = await Promise.all([
+  // Fast-boot: only block startup on core locomotion/aim clips (`idle`, `walk`, optional custom `aim`/`shoot`).
+  // The 6 heavy emote FBX files (~2.8 MB) stream non-blockingly in the background after the lobby opens.
+  const [extIdle, extWalk, extAim, extShoot] = await Promise.all([
     manifest.anims.idle ? loadExternalSourceClip(manifest.anims.idle) : Promise.resolve(null),
     manifest.anims.walk ? loadExternalSourceClip(manifest.anims.walk) : Promise.resolve(null),
     manifest.anims.aim ? loadExternalSourceClip(manifest.anims.aim) : Promise.resolve(null),
     manifest.anims.shoot ? loadExternalSourceClip(manifest.anims.shoot) : Promise.resolve(null),
-    manifest.anims.laugh ? loadExternalSourceClip(manifest.anims.laugh) : Promise.resolve(null),
-    manifest.anims.clap ? loadExternalSourceClip(manifest.anims.clap) : Promise.resolve(null),
-    manifest.anims.jump ? loadExternalSourceClip(manifest.anims.jump) : Promise.resolve(null),
-    manifest.anims.wave ? loadExternalSourceClip(manifest.anims.wave) : Promise.resolve(null),
-    manifest.anims.flex ? loadExternalSourceClip(manifest.anims.flex) : Promise.resolve(null),
-    manifest.anims.shrug ? loadExternalSourceClip(manifest.anims.shrug) : Promise.resolve(null),
   ]);
 
   const idle = extIdle || byName.get('idle') || { sourceGroup: xbotGltf.scene, clip: xbotGltf.animations[0] };
   const walk = extWalk || byName.get('walk') || idle;
   const run = byName.get('run') || walk;
 
-  return {
+  const mixamoData: MixamoAssetData = {
     manifest,
+    pendingEmotes: new Set(),
     xbotScene: xbotGltf.scene,
     clips: {
       idle,
@@ -774,16 +770,31 @@ export async function loadMixamoAssets(): Promise<MixamoAssetData> {
       sadPose: byName.get('sad_pose'),
       aim: extAim || billiards.aim,
       shoot: extShoot || billiards.shoot,
-      laugh: extLaugh || byName.get('agree'),
-      clap: extClap || byName.get('agree'),
-      jump: extJump || byName.get('run'),
-      wave: extWave || byName.get('agree'),
-      flex: extFlex || byName.get('agree'),
-      shrug: extShrug || byName.get('headshake'),
+      laugh: byName.get('agree'),
+      clap: byName.get('agree'),
+      jump: byName.get('run'),
+      wave: byName.get('agree'),
+      flex: byName.get('agree'),
+      shrug: byName.get('headshake'),
     },
     bakedClipCache: new Map(),
+    bakedClipSources: new Map(),
     hasCustomAimClip: Boolean(extAim),
   };
+
+  // Fetch independently of startup. Do not bake a temporary nod/run as the
+  // selected gesture or replace its action halfway through playback.
+  const emoteKeys: EmoteId[] = ['laugh', 'clap', 'jump', 'wave', 'flex', 'shrug'];
+  for (const key of emoteKeys) {
+    const url = manifest.anims[key];
+    if (!url) continue;
+    mixamoData.pendingEmotes.add(key);
+    void loadExternalSourceClip(url).then(clip => {
+      if (clip) mixamoData.clips[key] = clip;
+    }).finally(() => mixamoData.pendingEmotes.delete(key));
+  }
+
+  return mixamoData;
 }
 
 export function captureRestBoneAxes(
@@ -834,12 +845,13 @@ export function createNativeMixamoAnimator(
   targetTPoseClip?: THREE.AnimationClip | null
 ): NativeMixamoAnimator {
   let bakedMap = mixamoData.bakedClipCache.get(championId);
-  if (!bakedMap) {
+  let sourceMap = mixamoData.bakedClipSources.get(championId);
+  if (!bakedMap || !sourceMap) {
     bakedMap = {};
-    const bakeEntry = (
-      key: SharedAnimKey,
-      src: LoadedSourceClip | undefined,
-      stripXZ = true
+    sourceMap = {};
+    const bakeCoreEntry = (
+      key: 'idle' | 'walk' | 'aim' | 'shoot',
+      src: LoadedSourceClip | undefined
     ) => {
       if (!src) return;
       bakedMap![key] = bakeWorldRetargetedClip({
@@ -848,24 +860,37 @@ export function createNativeMixamoAnimator(
         targetModelHolder: modelHolder,
         targetTPoseClip,
         clipName: `${championId}_${key}`,
-        stripHorizontalRootMotion: stripXZ,
+        stripHorizontalRootMotion: true,
       });
+      sourceMap![key] = src;
     };
 
-    bakeEntry('idle', mixamoData.clips.idle, true);
-    bakeEntry('walk', mixamoData.clips.walk, true);
-    bakeEntry('aim', mixamoData.clips.aim, true);
-    bakeEntry('shoot', mixamoData.clips.shoot, true);
-    bakeEntry('laugh', mixamoData.clips.laugh, true);
-    bakeEntry('clap', mixamoData.clips.clap, true);
-    bakeEntry('jump', mixamoData.clips.jump, false);
-    bakeEntry('wave', mixamoData.clips.wave, true);
-    bakeEntry('flex', mixamoData.clips.flex, true);
-    bakeEntry('shrug', mixamoData.clips.shrug, true);
+    // Only bake the 4 core gameplay clips upfront (cuts startup main-thread baking by 60%).
+    // Emote clips are baked on-demand on first trigger and cached per championId.
+    bakeCoreEntry('idle', mixamoData.clips.idle);
+    bakeCoreEntry('walk', mixamoData.clips.walk);
+    bakeCoreEntry('aim', mixamoData.clips.aim);
+    bakeCoreEntry('shoot', mixamoData.clips.shoot);
 
     mixamoData.bakedClipCache.set(championId, bakedMap);
+    mixamoData.bakedClipSources.set(championId, sourceMap);
   }
 
+  // Lazy emote baking uses world-space deltas. Never include the live avatar's
+  // yaw, current hip height, or cue IK in the shared per-champion tracks.
+  const emoteSkeleton = new THREE.Group();
+  function copyRestTree(src: THREE.Object3D, dst: THREE.Object3D) {
+    dst.name = src.name;
+    dst.position.copy(src.position);
+    dst.quaternion.copy(src.quaternion);
+    dst.scale.copy(src.scale);
+    for (const child of src.children) {
+      const node = child instanceof THREE.Bone ? new THREE.Bone() : new THREE.Object3D();
+      copyRestTree(child, node);
+      dst.add(node);
+    }
+  }
+  copyRestTree(modelHolder, emoteSkeleton);
   const mixer = new THREE.AnimationMixer(modelHolder);
   const mkAction = (clip: THREE.AnimationClip | undefined, loopOnce = false) => {
     if (!clip) return undefined;
@@ -885,18 +910,17 @@ export function createNativeMixamoAnimator(
   idleAct.play();
 
   return {
+    championId,
+    emoteSkeleton,
+    mixamoData,
+    targetTPoseClip: targetTPoseClip ?? null,
+    actionSources: {},
     mixer,
     actions: {
       idle: idleAct,
       walk: walkAct,
       aim: aimAct,
       shoot: shootAct,
-      laugh: mkAction(bakedMap.laugh),
-      clap: mkAction(bakedMap.clap),
-      jump: mkAction(bakedMap.jump),
-      wave: mkAction(bakedMap.wave),
-      flex: mkAction(bakedMap.flex),
-      shrug: mkAction(bakedMap.shrug),
     },
     currentAction: 'idle',
     hasCustomAimClip: mixamoData.hasCustomAimClip,
@@ -904,129 +928,197 @@ export function createNativeMixamoAnimator(
   };
 }
 
-export interface WorldCueLine {
-  tipWorld: THREE.Vector3;
-  buttDirWorld: THREE.Vector3;
+function ensureEmoteAction(
+  anim: NativeMixamoAnimator,
+  modelHolder: THREE.Group,
+  emoteId: EmoteId
+): THREE.AnimationAction | undefined {
+  if (anim.mixamoData.pendingEmotes?.has(emoteId)) return undefined;
+  const src = anim.mixamoData.clips[emoteId];
+  if (!src) return anim.actions[emoteId];
+
+  const existingAct = anim.actions[emoteId];
+  if (existingAct && anim.actionSources[emoteId] === src) {
+    return existingAct;
+  }
+
+  let bakedMap = anim.mixamoData.bakedClipCache.get(anim.championId);
+  if (!bakedMap) {
+    bakedMap = {};
+    anim.mixamoData.bakedClipCache.set(anim.championId, bakedMap);
+  }
+  let sourceMap = anim.mixamoData.bakedClipSources.get(anim.championId);
+  if (!sourceMap) {
+    sourceMap = {};
+    anim.mixamoData.bakedClipSources.set(anim.championId, sourceMap);
+  }
+
+  let bakedClip = bakedMap[emoteId];
+  if (!bakedClip || sourceMap[emoteId] !== src) {
+    bakedClip = bakeWorldRetargetedClip({
+      sourceGroup: src.sourceGroup,
+      sourceClip: src.clip,
+      targetModelHolder: anim.emoteSkeleton,
+      targetTPoseClip: anim.targetTPoseClip,
+      clipName: `${anim.championId}_${emoteId}`,
+      stripHorizontalRootMotion: true,
+    });
+    bakedMap[emoteId] = bakedClip;
+    sourceMap[emoteId] = src;
+  }
+
+  if (existingAct) {
+    existingAct.stop();
+    anim.mixer.uncacheAction(existingAct.getClip(), modelHolder);
+  }
+  const nextAct = anim.mixer.clipAction(bakedClip);
+  if (emoteId !== 'clap') {
+    nextAct.setLoop(THREE.LoopOnce, 1);
+    nextAct.clampWhenFinished = true;
+  }
+  anim.actions[emoteId] = nextAct;
+  anim.actionSources[emoteId] = src;
+  return nextAct;
 }
 
-const _handPos = new THREE.Vector3();
-const _bridgePos = new THREE.Vector3();
 const _cueTip = new THREE.Vector3();
 const _cueButt = new THREE.Vector3();
-const _shLPos = new THREE.Vector3();
-const _shRPos = new THREE.Vector3();
-const _elTmp = new THREE.Vector3();
-const _haTmp = new THREE.Vector3();
-const _poleLWorld = new THREE.Vector3();
-const _poleRWorld = new THREE.Vector3();
-const _targetBridgeW = new THREE.Vector3();
-const _targetGripW = new THREE.Vector3();
-const _toSh = new THREE.Vector3();
 
-const _tipRestW = new THREE.Vector3();
-const _palmVec = new THREE.Vector3();
-const _palmChildW = new THREE.Vector3();
-const _bridgeCuePt = new THREE.Vector3();
-const _gripCuePt = new THREE.Vector3();
+// Mixamo +Y points from wrist to knuckles, +Z into the palm. Some exports
+// only have Index1. Never use children[0], which may be the thumb.
+export function palmOffset(hand: THREE.Object3D, bridge: boolean) {
+  const knuckle = hand.children.find(b => /Middle1$/i.test(b.name))
+    ?? hand.children.find(b => /Index1$/i.test(b.name));
+  const scale = hand.getWorldScale(new THREE.Vector3()).y;
+  const length = THREE.MathUtils.clamp((knuckle?.position.length() ?? 0) * scale, 0.065, 0.125);
+  return bridge
+    ? new THREE.Vector3(-0.028, length * 0.74, -0.024)
+    : new THREE.Vector3(0, length * 0.78, 0.026);
+}
 
-/**
- * Computes exact 2-bone analytical IK for both Mixamo hands onto the live 3D cue ray:
- * - Left bridge hand stays STILL on the felt/bridge while the cue slides through it.
- * - Right grip hand stays GLUED to the cue wrap moving in lockstep with `pullback` & `strikeThrust`.
- * - Offsets each target by the champion's palm-center vector (`Wrist -> Index1`) so the
- *   cue stick passes straight through the closed palm/fingers of every champion.
- */
-function snapMixamoHandsToWorldCue(
-  root: THREE.Group,
-  bones: HumanoidBones,
-  worldCue: WorldCueLine,
-  pullback: number,
-  strikeThrust: number
+// Keep the mixer's unmodified pose. Three skips writing an unchanged track,
+// so reading back last frame's IK as the source pose would accumulate twist.
+interface AimPose {
+  base: Map<THREE.Object3D, THREE.Quaternion>;
+  solved: Map<THREE.Object3D, THREE.Quaternion>;
+  offset: THREE.Vector3;
+}
+const carryPoses = new WeakMap<THREE.Object3D, Map<THREE.Object3D, THREE.Quaternion>>();
+const aimPoses = new WeakMap<THREE.Object3D, AimPose>();
+
+function curlFingers(
+  hand: THREE.Object3D, bridge: boolean, remember: (bone: THREE.Object3D) => void
+) {
+  for (const finger of hand.children) {
+    if (!/(Index|Middle|Ring|Pinky)1$/i.test(finger.name)) continue;
+    let joint: THREE.Object3D | undefined = finger;
+    for (const angle of !bridge ? [0.95, 1.18, 0.62] : [0.22, 0.23, 0.1]) {
+      if (!joint) break;
+      remember(joint);
+      joint.rotation.set(angle, 0, 0);
+      joint = joint.children[0];
+    }
+  }
+}
+
+function alignHands(
+  root: THREE.Group, holder: THREE.Group, bones: HumanoidBones, metrics: ArmMetrics,
+  line: WorldCueLine, weight: number
 ) {
   const { lShoulder, lElbow, lHand, rShoulder, rElbow, rHand } = bones;
   if (!lShoulder || !lElbow || !lHand || !rShoulder || !rElbow || !rHand) return;
+  const state: AimPose = aimPoses.get(root) ?? {
+    base: new Map(), solved: new Map(), offset: new THREE.Vector3(),
+  };
+  aimPoses.set(root, state);
+  const pose = state.base;
+  function remember(bone: THREE.Object3D) {
+    const q = pose.get(bone) ?? new THREE.Quaternion();
+    pose.set(bone, q.copy(bone.quaternion));
+  }
+  for (const bone of [lShoulder, lElbow, lHand, rShoulder, rElbow, rHand]) remember(bone);
 
   root.updateMatrixWorld(true);
-  const { tipWorld, buttDirWorld } = worldCue;
-
-  // Exact match for `cueVisualOffset = pullback * 0.34 - strikeThrust * 0.16` in main.ts
-  const cueShift = pullback * 0.34 - strikeThrust * 0.16;
-  _tipRestW.copy(tipWorld).addScaledVector(buttDirWorld, -cueShift);
-
-  // Measure real arm lengths in world space
-  lShoulder.getWorldPosition(_shLPos);
-  lElbow.getWorldPosition(_elTmp);
-  lHand.getWorldPosition(_haTmp);
-  const lMax = _shLPos.distanceTo(_elTmp) + _elTmp.distanceTo(_haTmp);
-
-  rShoulder.getWorldPosition(_shRPos);
-  rElbow.getWorldPosition(_elTmp);
-  rHand.getWorldPosition(_haTmp);
-  const rMax = _shRPos.distanceTo(_elTmp) + _elTmp.distanceTo(_haTmp);
-
-  // Project shoulders onto rest cue line (tipRestW + s * buttDirWorld)
-  _toSh.subVectors(_shLPos, _tipRestW);
-  const sClosestL = _toSh.dot(buttDirWorld);
-  _toSh.subVectors(_shRPos, _tipRestW);
-  const sClosestR = _toSh.dot(buttDirWorld);
-
-  // Bridge sits still at [0.16..1.12] along rest cue line within left arm reach
-  let sBridgeRest = Math.max(0.16, Math.min(1.06, sClosestL - Math.min(0.42, lMax * 0.62)));
-  _bridgeCuePt.copy(_tipRestW).addScaledVector(buttDirWorld, sBridgeRest);
-  for (let i = 0; i < 18; i++) {
-    if (_bridgeCuePt.distanceTo(_shLPos) <= lMax * 0.90 || sBridgeRest >= sClosestL - 0.08) break;
-    sBridgeRest = Math.min(1.12, sBridgeRest + 0.025);
-    _bridgeCuePt.copy(_tipRestW).addScaledVector(buttDirWorld, sBridgeRest);
+  const { contact, tipWorld, buttDirWorld: axis } = line;
+  const right = new THREE.Vector3(axis.z, 0, -axis.x).normalize();
+  const up = new THREE.Vector3().crossVectors(axis, right);
+  // Step into a long reach and straighten the back for a raised butt.
+  const distance = root.worldToLocal(contact.clone()).z * -1;
+  const shortReach = 1 - THREE.MathUtils.smoothstep(metrics.rUpperLen, 0.15, 0.24);
+  const raised = THREE.MathUtils.smoothstep(axis.y * distance + shortReach * 0.18, 0.14, 0.46);
+  if (bones.spine1 && bones.neck) {
+    remember(bones.spine1);
+    remember(bones.neck);
+    bones.spine1.rotateX(-raised * 0.52);
+    bones.neck.rotateX(raised * 0.38);
   }
+  holder.position.z = -weight * Math.min(0.15, Math.max(0, distance - 1.35) + raised * 0.1);
+  const left = lShoulder.getWorldPosition(new THREE.Vector3());
+  const rear = rShoulder.getWorldPosition(new THREE.Vector3());
+  // Centre the stance by shoulder width while leaving room for the shaft.
+  const centre = left.clone().lerp(rear, 0.5);
+  const offset = THREE.MathUtils.clamp(contact.clone().sub(centre).dot(right) - 0.155, -0.16, 0.16);
+  holder.position.x = offset * weight;
+  holder.updateMatrixWorld(true);
+  lShoulder.getWorldPosition(left);
+  rShoulder.getWorldPosition(rear);
 
-  // Right grip stays locked to the cue wrap (moves backward/forward with tipWorld!)
-  let sGripCue = Math.max(sBridgeRest + 0.34, Math.min(1.36, sClosestR + 0.04));
-  _gripCuePt.copy(tipWorld).addScaledVector(buttDirWorld, sGripCue);
-  for (let i = 0; i < 18; i++) {
-    if (_gripCuePt.distanceTo(_shRPos) <= rMax * 0.93 || sGripCue <= sBridgeRest + 0.24) break;
-    sGripCue = Math.max(sBridgeRest + 0.22, sGripCue - 0.025);
-    _gripCuePt.copy(tipWorld).addScaledVector(buttDirWorld, sGripCue);
+  const gripQ = new THREE.Quaternion().setFromRotationMatrix(
+    new THREE.Matrix4().makeBasis(axis.clone().negate(), up.clone().negate(), right.clone().negate())
+  );
+  const bridgeQ = new THREE.Quaternion().setFromRotationMatrix(
+    new THREE.Matrix4().makeBasis(right.clone().negate(), axis.clone().negate(), up.clone().negate())
+  );
+  // Roll the wrist under the cue as it rises above the shoulder.
+  const rise = contact.y + axis.y * distance - rear.y;
+  gripQ.premultiply(new THREE.Quaternion().setFromAxisAngle(axis,
+    -Math.PI * THREE.MathUtils.smoothstep(rise, 0.045, 0.31)));
+  const grip = palmOffset(rHand, false).applyQuaternion(gripQ);
+  const bridge = palmOffset(lHand, true).applyQuaternion(bridgeQ);
+
+  // Intersect each wrist's reach sphere with its line parallel to the cue.
+  // Reserve space for the entire stroke before choosing a fixed wrap point.
+  function reach(shoulder: THREE.Vector3, palm: THREE.Vector3, length: number) {
+    const delta = shoulder.clone().add(palm).sub(contact);
+    const centre = delta.dot(axis);
+    const half = Math.sqrt(Math.max(0, (length * 0.97) ** 2 - delta.lengthSq() + centre ** 2));
+    return { centre, half, perpendicular: Math.sqrt(Math.max(0, delta.lengthSq() - centre ** 2)) };
   }
+  const l = reach(left, bridge, metrics.lUpperLen + metrics.lForeLen);
+  const r = reach(rear, grip, metrics.rUpperLen + metrics.rForeLen);
+  const bridgeAt = Math.max(0.255, l.centre - l.half * 0.94);
+  const reserved = cueTravel(1, 0);
+  const bias = THREE.MathUtils.lerp(0.055, 0.18, THREE.MathUtils.smoothstep(r.half, 0.36, 0.5));
+  const preferred = r.centre + THREE.MathUtils.clamp(r.half - reserved, -0.065, bias);
+  // Avoid folding the elbow through itself when the shaft passes near the shoulder.
+  const inner = Math.abs(metrics.rUpperLen - metrics.rForeLen) + 0.01;
+  const clearance = 1 - THREE.MathUtils.smoothstep(r.perpendicular, inner, inner + 0.045);
+  const elbowLimit = r.centre + inner - cueTravel(0, 1);
+  const wrap = Math.min(1.39, preferred);
+  const gripAt = Math.max(
+    THREE.MathUtils.lerp(wrap, Math.max(wrap, elbowLimit), clearance),
+    bridgeAt + 0.16, r.centre - r.half - cueTravel(0, 1)
+  );
 
-  _poleLWorld.set(-0.55, -0.58, -0.05).applyQuaternion(root.quaternion).normalize();
-  _poleRWorld.set(0.32, 1.0, 0.10).applyQuaternion(root.quaternion).normalize();
-
-  // Pass 1: align arms coarsely so palm vectors are oriented along the cue
-  _targetBridgeW.copy(_bridgeCuePt);
-  _targetBridgeW.y += 0.03;
-  _targetGripW.copy(_gripCuePt);
-  _targetGripW.y += 0.04;
-  solveTwoBoneXbotArmIK(lShoulder, lElbow, lHand, _targetBridgeW, _poleLWorld);
-  solveTwoBoneXbotArmIK(rShoulder, rElbow, rHand, _targetGripW, _poleRWorld);
-
-  // Pass 2: offset each wrist by half the champion's own palm vector (Wrist -> Index1)
-  // so the exact center of the palm/fist closes AROUND the cue stick!
-  const lFinger = lHand.children[0];
-  if (lFinger) {
-    lHand.getWorldPosition(_haTmp);
-    lFinger.getWorldPosition(_palmChildW);
-    _palmVec.subVectors(_palmChildW, _haTmp);
-    const pLen = _palmVec.length();
-    if (pLen > 0.02) {
-      if (pLen > 0.09) _palmVec.multiplyScalar(0.09 / pLen);
-      _targetBridgeW.copy(_bridgeCuePt).addScaledVector(_palmVec, -0.45);
-      _targetBridgeW.y += 0.015;
-      solveTwoBoneXbotArmIK(lShoulder, lElbow, lHand, _targetBridgeW, _poleLWorld);
-    }
+  function place(upper: THREE.Object3D, elbow: THREE.Object3D, hand: THREE.Object3D,
+    target: THREE.Vector3, pole: THREE.Vector3, orientation: THREE.Quaternion) {
+    solveTwoBoneXbotArmIK(upper, elbow, hand, target, pole);
+    hand.quaternion.copy(elbow.getWorldQuaternion(new THREE.Quaternion()).invert()).multiply(orientation);
   }
+  place(lShoulder, lElbow, lHand, contact.clone().addScaledVector(axis, bridgeAt).sub(bridge),
+    right.clone().negate().addScaledVector(up, -0.35), bridgeQ);
+  place(rShoulder, rElbow, rHand, tipWorld.clone().addScaledVector(axis, gripAt).sub(grip),
+    axis.clone().addScaledVector(up, 0.68).addScaledVector(right, 0.65), gripQ);
 
-  const rFinger = rHand.children[0];
-  if (rFinger) {
-    rHand.getWorldPosition(_haTmp);
-    rFinger.getWorldPosition(_palmChildW);
-    _palmVec.subVectors(_palmChildW, _haTmp);
-    const pLen = _palmVec.length();
-    if (pLen > 0.02) {
-      if (pLen > 0.09) _palmVec.multiplyScalar(0.09 / pLen);
-      _targetGripW.copy(_gripCuePt).addScaledVector(_palmVec, -0.55);
-      solveTwoBoneXbotArmIK(rShoulder, rElbow, rHand, _targetGripW, _poleRWorld);
-    }
+  curlFingers(lHand, true, remember);
+  curlFingers(rHand, false, remember);
+  state.offset.copy(holder.position);
+  for (const [bone, original] of pose) {
+    bone.quaternion.slerp(original, 1 - weight);
+    const solved = state.solved.get(bone) ?? new THREE.Quaternion();
+    state.solved.set(bone, solved.copy(bone.quaternion));
   }
+  return gripAt;
 }
 
 /**
@@ -1064,11 +1156,17 @@ export function updateNativeMixamoRig(opts: {
     worldCue = null,
   } = opts;
 
+  const carry = carryPoses.get(root);
+  carry?.forEach((q, bone) => bone.quaternion.copy(q));
+  if (carry && (mode === 'aim' || emote)) carryPoses.delete(root);
+  const previous = aimPoses.get(root);
+  previous?.base.forEach((q, bone) => bone.quaternion.copy(q));
   let desiredKey: SharedAnimKey = mode;
-  if (mode === 'aim' && strikeThrust > 0.08 && anim.actions.shoot) {
+  if (!worldCue && mode === 'aim' && anim.hasCustomAimClip && strikeThrust > 0.08 && anim.actions.shoot) {
     desiredKey = 'shoot';
-  } else if (emote && mode !== 'aim' && anim.actions[emote.id]) {
-    desiredKey = emote.id;
+  } else if (emote && mode !== 'aim') {
+    const emoteAct = ensureEmoteAction(anim, modelHolder, emote.id);
+    if (emoteAct) desiredKey = emote.id;
   }
 
   if (anim.currentAction !== desiredKey) {
@@ -1079,7 +1177,9 @@ export function updateNativeMixamoRig(opts: {
       next.enabled = true;
       next.setEffectiveWeight(1);
       next.play();
-      prev.crossFadeTo(next, desiredKey === 'shoot' ? 0.06 : 0.16, true);
+      // Always fade out from current weight so interrupting an emote by walking never pops.
+      prev.setEffectiveWeight(prev.getEffectiveWeight());
+      prev.crossFadeTo(next, desiredKey === 'shoot' ? 0.06 : 0.16, false);
     } else if (!prev) {
       next.reset().play();
     }
@@ -1093,14 +1193,10 @@ export function updateNativeMixamoRig(opts: {
     activeAct.timeScale = Math.max(0.75, Math.min(1.65, walkSpeed / 1.65));
     anim.mixer.update(stepDt);
   } else if (anim.currentAction === 'aim' && !anim.hasCustomAimClip) {
-    // Keep paused = false & timeScale = 0 so Three.js crossFadeTo blends weight 0->1 cleanly while time locks to pullback!
+    // Hold the address stance during live IK so the bridge stays planted.
     activeAct.paused = false;
     activeAct.timeScale = 0;
-    activeAct.time = Math.max(0, Math.min(1, pullback)) * anim.aimDuration;
-    anim.mixer.update(stepDt);
-  } else if (anim.currentAction === 'shoot' && !anim.hasCustomAimClip) {
-    activeAct.paused = false;
-    activeAct.timeScale = 1.25;
+    activeAct.time = worldCue ? 0 : Math.min(0.999, pullback) * anim.aimDuration;
     anim.mixer.update(stepDt);
   } else {
     activeAct.paused = false;
@@ -1112,38 +1208,41 @@ export function updateNativeMixamoRig(opts: {
   modelHolder.rotation.set(0, 0, 0);
   modelHolder.scale.set(1, 1, 1);
 
-  if (mode !== 'aim') {
-    return null;
-  }
-
-  if (worldCue) {
-    snapMixamoHandsToWorldCue(root, bones, worldCue, pullback, strikeThrust);
-    return null;
-  }
-
-  root.updateMatrixWorld(true);
-  const elevRad = (Math.max(3, Math.min(45, elevationDeg)) * Math.PI) / 180;
-  const strokeShift = pullback * 0.22 - strikeThrust * 0.17;
-
-  if (bones.rHand && bones.lHand) {
-    bones.rHand.getWorldPosition(_handPos);
-    root.worldToLocal(_handPos);
-    bones.lHand.getWorldPosition(_bridgePos);
-    root.worldToLocal(_bridgePos);
-
-    _cueButt.subVectors(_handPos, _bridgePos);
-    if (_cueButt.lengthSq() > 1e-4) {
-      _cueButt.normalize();
-      _cueButt.y = Math.max(_cueButt.y, Math.sin(elevRad) * 0.35);
-      _cueButt.normalize();
-      _cueTip.copy(_bridgePos).addScaledVector(_cueButt, -0.42 - strokeShift * 0.08);
-      return {
-        tipPosRig: _cueTip,
-        buttDirRig: _cueButt,
-      };
+  if (mode !== 'aim' || !worldCue) {
+    const fade = anim.actions.aim.getEffectiveWeight();
+    if (previous && fade > 0 && anim.actions.aim.enabled) {
+      modelHolder.position.copy(previous.offset).multiplyScalar(fade);
+      for (const [bone, solved] of previous.solved) {
+        previous.base.get(bone)!.copy(bone.quaternion);
+        bone.quaternion.slerp(solved, fade);
+      }
+    } else {
+      aimPoses.delete(root);
+    }
+    if (mode !== 'aim') {
+      if (bones.rHand && !emote && !aimPoses.has(root)) {
+        const base = carry ?? new Map<THREE.Object3D, THREE.Quaternion>();
+        carryPoses.set(root, base);
+        curlFingers(bones.rHand, false, bone => {
+          const original = base.get(bone) ?? new THREE.Quaternion();
+          base.set(bone, original.copy(bone.quaternion));
+        });
+      }
+      return null;
     }
   }
 
+  if (worldCue) {
+    const gripAt = alignHands(root, modelHolder, bones, opts.armMetrics, worldCue, activeAct.getEffectiveWeight());
+    return {
+      gripAt,
+      tipPosRig: root.worldToLocal(_cueTip.copy(worldCue.tipWorld)),
+      buttDirRig: _cueButt.copy(worldCue.buttDirWorld).transformDirection(root.matrixWorld.clone().invert()),
+    };
+  }
+
+  const elevRad = THREE.MathUtils.degToRad(elevationDeg);
+  const strokeShift = cueTravel(pullback, strikeThrust);
   _cueButt.set(0, Math.sin(elevRad), Math.cos(elevRad)).normalize();
   _cueTip.set(0.18, 0.88, -0.82 + strokeShift);
   return {

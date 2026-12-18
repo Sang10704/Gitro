@@ -10,7 +10,7 @@ import type {
 } from '../types/game';
 
 const GRAVITY = 9.81;
-const SUBSTEP_DT = 1 / 240; // 240Hz fixed timestep for zero-tunneling & crisp spin transfer
+export const FIXED_PHYSICS_DT = 1 / 240; // Strict 240Hz fixed timestep for cross-client determinism & zero tunneling
 const MAX_SPEED = 8.8;      // m/s realistic pro break velocity
 const MIN_SPEED = 0.35;     // m/s gentle controlled tap
 
@@ -191,8 +191,8 @@ export function areBallsMoving(balls: BallState[]): boolean {
   for (const b of balls) {
     if (b.pocketed) continue;
     const speedSq = b.vel.x * b.vel.x + b.vel.y * b.vel.y + b.vel.z * b.vel.z;
-    const spinSq = b.omega.x * b.omega.x + b.omega.y * b.omega.y + b.omega.z * b.omega.z;
-    if (speedSq > 1e-5 || spinSq > 0.04 || b.inAir) return true;
+    const horizSpinSq = b.omega.x * b.omega.x + b.omega.z * b.omega.z;
+    if (speedSq > 1e-5 || horizSpinSq > 0.04 || b.inAir) return true;
   }
   return false;
 }
@@ -752,8 +752,8 @@ function stepSingleBallCloth(b: BallState, spec: TableSpec, dt: number) {
   } else {
     // PURE ROLLING PHASE (with gentle felt-nap resistance at very low speeds so balls settle crisply!)
     const sp = Math.hypot(b.vel.x, b.vel.z);
-    if (sp > 0.008) {
-      const napFactor = sp < 0.45 ? 1 + (0.45 - sp) * 2.2 : 1;
+    if (sp > 0.014) {
+      const napFactor = sp < 0.45 ? 1 + (0.45 - sp) * 2.4 : 1;
       const aRoll = spec.rollFriction * GRAVITY * napFactor;
       const drop = Math.min(sp, aRoll * dt);
       const factor = (sp - drop) / sp;
@@ -786,6 +786,52 @@ function stepSingleBallCloth(b: BallState, spec: TableSpec, dt: number) {
   integrateQuaternion(b, dt);
 }
 
+/**
+ * Advances the entire table by ONE exact fixed substep (`FIXED_PHYSICS_DT = 1 / 240` s).
+ * Identical inputs (`balls`, `spec`) deterministically yield identical outputs across any display Hz.
+ */
+export function stepPhysicsSubstep(
+  balls: BallState[],
+  spec: TableSpec,
+  recorder?: ShotRecorder,
+  callbacks?: PhysicsCallbacks
+) {
+  const dt = FIXED_PHYSICS_DT;
+  if (recorder) recorder.elapsed += dt;
+
+  for (const b of balls) {
+    stepSingleBallCloth(b, spec, dt);
+    resolveRailAndPockets(b, spec, recorder, callbacks);
+  }
+
+  // Ball-ball pairwise resolution (two sweeps handle tight triangle break clusters cleanly)
+  const n = balls.length;
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < n; i++) {
+      const a = balls[i];
+      if (a.pocketed) continue;
+      for (let j = i + 1; j < n; j++) {
+        const b = balls[j];
+        if (b.pocketed) continue;
+        resolveBallCollision(a, b, spec, pass === 0 ? recorder : undefined, pass === 0 ? callbacks : undefined);
+      }
+    }
+  }
+}
+
+export function stepPhysicsFixedTicks(
+  balls: BallState[],
+  spec: TableSpec,
+  tickCount: number,
+  recorder?: ShotRecorder,
+  callbacks?: PhysicsCallbacks
+) {
+  const count = Math.max(0, Math.floor(tickCount));
+  for (let s = 0; s < count; s++) {
+    stepPhysicsSubstep(balls, spec, recorder, callbacks);
+  }
+}
+
 export function stepPhysics(
   balls: BallState[],
   spec: TableSpec,
@@ -793,31 +839,10 @@ export function stepPhysics(
   recorder?: ShotRecorder,
   callbacks?: PhysicsCallbacks
 ) {
-  const clampedDt = Math.min(frameDt, 0.05);
-  const steps = Math.max(1, Math.ceil(clampedDt / SUBSTEP_DT));
-  const dt = clampedDt / steps;
-
+  const clampedDt = Math.min(Math.max(0, frameDt), 0.05);
+  const steps = Math.max(1, Math.round(clampedDt / FIXED_PHYSICS_DT));
   for (let s = 0; s < steps; s++) {
-    if (recorder) recorder.elapsed += dt;
-
-    for (const b of balls) {
-      stepSingleBallCloth(b, spec, dt);
-      resolveRailAndPockets(b, spec, recorder, callbacks);
-    }
-
-    // Ball-ball pairwise resolution (two sweeps handle tight triangle break clusters cleanly)
-    const n = balls.length;
-    for (let pass = 0; pass < 2; pass++) {
-      for (let i = 0; i < n; i++) {
-        const a = balls[i];
-        if (a.pocketed) continue;
-        for (let j = i + 1; j < n; j++) {
-          const b = balls[j];
-          if (b.pocketed) continue;
-          resolveBallCollision(a, b, spec, pass === 0 ? recorder : undefined, pass === 0 ? callbacks : undefined);
-        }
-      }
-    }
+    stepPhysicsSubstep(balls, spec, recorder, callbacks);
   }
 }
 
@@ -834,11 +859,11 @@ export function simulateShotHeadless(
   const { miscued } = applyCueStrike(balls, spec, params);
   const recorder = new ShotRecorder(params.cueBallId, miscued);
 
-  let steps = 0;
-  const maxSteps = Math.floor(maxSeconds / (1 / 60));
-  while (steps < maxSteps && areBallsMoving(balls)) {
-    stepPhysics(balls, spec, 1 / 60, recorder);
-    steps++;
+  let ticks = 0;
+  const maxTicks = Math.floor(maxSeconds / FIXED_PHYSICS_DT);
+  while (ticks < maxTicks && areBallsMoving(balls)) {
+    stepPhysicsSubstep(balls, spec, recorder);
+    ticks++;
   }
 
   return { balls, outcome: recorder.toOutcome() };

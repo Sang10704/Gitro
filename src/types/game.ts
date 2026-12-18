@@ -198,7 +198,7 @@ export interface ShotOutcome {
 }
 
 export interface PlayerProfile {
-  index: 0 | 1;
+  index: number;
   name: string;
   champion: ChampionId;
   isAI: boolean;
@@ -224,15 +224,15 @@ export interface MatchState {
   strokeStyle: StrokeStyle;
   autoChalk: boolean;
   targetScore: number; // for carom3c (e.g. 12) and libre (e.g. 25)
-  players: [PlayerProfile, PlayerProfile];
-  activePlayerIndex: 0 | 1;
+  players: PlayerProfile[];
+  activePlayerIndex: number;
   turnNumber: number;
   shotCount: number;
   isBreakShot: boolean;
   ballInHand: boolean;
   ballInHandBehindHeadString: boolean;
   gameOver: boolean;
-  winnerIndex: 0 | 1 | null;
+  winnerIndex: number | null;
   winReason: string;
   statusBanner: string;
   lastOutcome: ShotOutcome | null;
@@ -254,9 +254,24 @@ export interface RemoteAvatarState {
   tipY: number;
   elevationDeg: number;
   pullback: number;
+  sentAtMs?: number;
+  seq?: number;
+}
+
+export interface Seat {
+  name: string;
+  champion: ChampionId;
+  ready: boolean;
+}
+export interface TableState {
+  type: 'table_state';
+  seat: number;
+  seats: Seat[];
+  room: RoomListing;
 }
 
 export interface RoomCreateOptions {
+  maxPlayers: number;
   roomName: string;
   hostName: string;
   hostChampion: ChampionId;
@@ -287,6 +302,7 @@ export interface RoomListing {
 }
 
 export interface MatchConfig {
+  seats?: Seat[];
   gameMode: GameMode;
   matchMode: MatchMode;
   aiDifficulty: AIDifficulty;
@@ -309,26 +325,36 @@ export type LiveBallTuple = [
   y: number,
   z: number,
   vx: number,
+  vy: number,
   vz: number,
+  wx: number,
+  wy: number,
+  wz: number,
   qx: number,
   qy: number,
   qz: number,
   qw: number,
-  pocketed: 0 | 1,
+  flags: number,
 ];
 
 export type NetPacket =
+  | { type: 'lobby_emote'; emoteId: EmoteId; senderSeat?: number }
+  | TableState
+  | { type: 'table_settings'; gameMode: GameMode; maxPlayers: number; assistLevel: AssistLevel; targetScore: number }
+  | { type: 'return_table' }
   | { type: 'lobby_sync'; config: MatchConfig; guestReady: boolean; guestChampion: ChampionId; guestName: string; roomName?: string }
   | { type: 'guest_join'; champion: ChampionId; name: string; password?: string }
   | { type: 'guest_pick'; champion: ChampionId; name: string; ready: boolean }
   | { type: 'room_rejected'; reason: string }
   | { type: 'start_match'; config: MatchConfig; balls: BallState[] }
-  | { type: 'avatar_state'; state: RemoteAvatarState }
-  | { type: 'take_shot'; params: ShotParams; ballsBefore: BallState[] }
-  | { type: 'live_balls'; seq: number; balls: LiveBallTuple[]; liveCueCushions: number; liveHitBalls: number[] }
+  | { type: 'avatar_state'; senderSeat?: number; state: RemoteAvatarState }
+  | { type: 'take_shot'; shotId: number; strikeAtMs: number; shooterIndex: number; params: ShotParams; ballsBefore: BallState[] }
+  | { type: 'live_balls'; shotId: number; tick: number; seq: number; balls: LiveBallTuple[]; liveCueCushions: number; liveHitBalls: number[] }
   | { type: 'place_cue_ball'; x: number; z: number }
-  | { type: 'sync_after_shot'; balls: BallState[]; match: MatchState }
-  | { type: 'match_resync'; config: MatchConfig; balls: BallState[]; match: MatchState }
+  | { type: 'sync_after_shot'; shotId: number; totalTicks: number; balls: BallState[]; match: MatchState }
+  | { type: 'match_resync'; config: MatchConfig; balls: BallState[]; match: MatchState | null; turn?: number }
   | { type: 'rematch'; config: MatchConfig; balls: BallState[] }
+  | { type: 'rematch_request'; senderSeat?: number }
+  | { type: 'shot_clock_extend'; seat?: number }
   | { type: 'chat_ping'; text: string; sender?: string }
-  | { type: 'emote'; emoteId: EmoteId };
+  | { type: 'emote'; emoteId: EmoteId; senderSeat?: number };

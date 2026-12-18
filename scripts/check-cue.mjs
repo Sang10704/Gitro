@@ -1,0 +1,91 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { createServer } from 'vite';
+import * as THREE from 'three';
+import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+// Exercise the production retargeter on the shipped skeletons, without WebGL.
+const vite = await createServer({
+  configFile: false,
+  server: { middlewareMode: true, hmr: false },
+  optimizeDeps: { noDiscovery: true },
+});
+const { AssetLoader, poseChampionAvatar } = await vite.ssrLoadModule('/src/assets/AssetLoader.ts');
+const { CHAMPIONS } = await vite.ssrLoadModule('/src/types/game.ts');
+const { buildBilliardsClipsOnXbot, palmOffset } = await vite.ssrLoadModule('/src/assets/MixamoRetargeter.ts');
+const { sampleStroke, cueLine, cueTravel } = await vite.ssrLoadModule('/src/scene/CueStroke.ts');
+await vite.close();
+
+globalThis.window = globalThis.self = globalThis;
+THREE.TextureLoader.prototype.load = () => new THREE.Texture();
+const buffer = path => Uint8Array.from(fs.readFileSync('public/assets/' + path)).buffer;
+const { scene, animations } = await new GLTFLoader().parseAsync(buffer('mixamo/xbot_mixamo.glb'), '');
+const clips = {
+  ...buildBilliardsClipsOnXbot(scene),
+  idle: { sourceGroup: scene, clip: animations.find(a => a.name.toLowerCase() === 'idle') },
+};
+const loader = new AssetLoader();
+const vector = () => new THREE.Vector3();
+
+for (const power of [0.05, 0.5, 1]) {
+  const travel = t => {
+    const { pullback, thrust } = sampleStroke(t, power);
+    return cueTravel(pullback, thrust);
+  };
+  let lo = 0, hi = 1;
+  for (let i = 0; i < 45; i++) {
+    const t = (lo + hi) / 2;
+    if (sampleStroke(t, power).hit) hi = t;
+    else lo = t;
+  }
+  assert.ok(Math.abs(travel(hi)) < 1e-9);
+  assert.ok(travel(hi - 0.001) > 0 && travel(hi + 0.001) < 0);
+  assert.ok(Math.abs(travel(hi - 1e-5) + travel(hi + 1e-5)) < 1e-7);
+  assert.equal(travel(1), travel(0));
+}
+
+for (const [id, info] of Object.entries(CHAMPIONS)) {
+  const raw = new FBXLoader().parse(buffer('mixamo-champions/' + id + '.fbx'), '');
+  const wrapper = loader.normalizeCharacterWrapper(raw, info.heightMeters, Math.PI, true);
+  wrapper.userData.tposeClip = raw.animations[0];
+  const rig = loader.createChampionRig(id, new Map([[id, wrapper]]), new THREE.Group(),
+    { clips, bakedClipCache: new Map(), bakedClipSources: new Map() }, new Set([id]));
+  poseChampionAvatar(rig, { mode: 'idle', time: 0, dt: 1 / 60, walkSpeed: 0 });
+  assert.ok(rig.cueAnchor.getWorldDirection(vector()).y < -0.9);
+  const { lHand, rHand } = rig.bones;
+  const palm = hand => hand.getWorldPosition(vector()).add(
+    palmOffset(hand, hand === lHand).applyQuaternion(hand.getWorldQuaternion(new THREE.Quaternion()))
+  );
+  for (const distance of [0.92, 1.09, 1.36, 1.7, 2.2]) {
+    rig.root.rotation.y = distance * 3;
+    rig.root.position.set(0.4, 0, -0.7);
+    const ball = { pos: rig.root.localToWorld(vector().set(0.22, 0.8286, -distance)), radius: 0.0286 };
+    const shot = { aimAngle: -Math.PI / 2 - rig.root.rotation.y, elevationDeg: 5, tipOffsetX: 0, tipOffsetY: 0 };
+    let bridge, grip;
+    for (let frame = -20; frame <= 50; frame++) {
+      const time = frame / 60;
+      const { pullback, thrust } = sampleStroke(time, 1);
+      const line = cueLine(ball, shot, cueTravel(pullback, thrust));
+      poseChampionAvatar(rig, {
+        mode: 'aim', time, dt: 1 / 60, walkSpeed: 0, pullback, strikeThrust: thrust, worldCue: line,
+      });
+      if (frame < 0) continue;
+      const tip = rig.cueAnchor.getWorldPosition(vector());
+      const axis = rig.cueAnchor.getWorldDirection(vector());
+      assert.ok(tip.distanceTo(line.tipWorld) < 1e-5 && axis.distanceTo(line.buttDirWorld) < 1e-5);
+      bridge ??= palm(lHand);
+      grip ??= palm(rHand).sub(tip).dot(axis);
+      const ray = new THREE.Ray(tip, axis);
+      assert.ok(ray.distanceToPoint(bridge) < 0.001 && bridge.distanceTo(palm(lHand)) < 0.001);
+      assert.ok(grip < 1.47 + (rig.extension.visible ? rig.extension.scale.y : 0));
+      assert.ok(ray.at(grip, vector()).distanceTo(palm(rHand)) < 0.001, id + ' at ' + distance);
+    }
+    for (let i = 0; i < 20; i++) {
+      poseChampionAvatar(rig, { mode: 'idle', time: i / 60, dt: 1 / 60, walkSpeed: 0 });
+      const ray = new THREE.Ray(rig.cueAnchor.getWorldPosition(vector()), rig.cueAnchor.getWorldDirection(vector()));
+      assert.ok(ray.distanceToPoint(palm(rHand)) < 0.001);
+    }
+  }
+  console.log(id, 'OK');
+}

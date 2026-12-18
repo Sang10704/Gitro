@@ -1,123 +1,167 @@
 import * as THREE from 'three';
-import {
-  AssetLoader,
-  poseChampionAvatar,
-  type ChampionRig,
-  type LoadedGameAssets,
-} from '../assets/AssetLoader';
-import type { ChampionId } from '../types/game';
+import { AssetLoader, poseChampionAvatar, type ChampionRig, type LoadedGameAssets } from '../assets/AssetLoader';
+import { CHAMPIONS, type ChampionId, type EmoteId } from '../types/game';
 
+// A shared transparent scene keeps the lineup independent of the orbiting room camera.
 export class ChampionPreview3D {
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
-  private camera: THREE.PerspectiveCamera;
-  private rig: ChampionRig | null = null;
-  private assets: LoadedGameAssets;
+  private camera = new THREE.OrthographicCamera(-1,1,1,-1,0.01,20);
   private loader = new AssetLoader();
-  private rafId = 0;
-  private active = true;
-  private t = 0;
-  private lastTime = performance.now();
-  private resizeObserver: ResizeObserver | null = null;
+  private cache = new Map<string, ChampionRig>();
+  private pending = new Map<ChampionId, Promise<THREE.Group>>();
+  private lineup: ChampionRig[] = [];
+  private version = 0;
+  private last = 0;
+  private yaw = 0;
+  private time = 0;
+  private slots = 1;
+  private gestures = new Map<number,{id:EmoteId; time:number}>();
 
-  constructor(canvas: HTMLCanvasElement, assets: LoadedGameAssets) {
-    this.assets = assets;
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, alpha: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(1);
-
-    this.camera = new THREE.PerspectiveCamera(40, 2, 0.1, 20);
-    this.camera.position.set(0, 1.06, 2.75);
-    this.camera.lookAt(0, 0.80, 0);
-
-    const hemi = new THREE.HemisphereLight('#f4f4f5', '#18181b', 1.45);
-    const key = new THREE.DirectionalLight('#ffffff', 2.2);
-    key.position.set(2, 4, 3);
-    const rim = new THREE.DirectionalLight('#d4d4d8', 1.05);
-    rim.position.set(-2.5, 2.5, -2);
-    this.scene.add(hemi, key, rim);
-
-    // Single centered monochrome pedestal
-    const pedestal = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.62, 0.66, 0.05, 32),
-      new THREE.MeshStandardMaterial({
-        color: '#18181b',
-        emissive: '#fafafa',
-        emissiveIntensity: 0.1,
-        roughness: 0.45,
-        metalness: 0.3,
-      })
-    );
-    pedestal.position.set(0, -0.025, 0);
-    this.scene.add(pedestal);
-
-    const rimRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.61, 0.635, 48),
-      new THREE.MeshBasicMaterial({ color: '#a1a1aa', side: THREE.DoubleSide })
-    );
-    rimRing.rotation.x = -Math.PI / 2;
-    rimRing.position.set(0, 0.002, 0);
-    this.scene.add(rimRing);
-
-    this.resize(canvas);
-    if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => this.resize(canvas));
-      this.resizeObserver.observe(canvas);
-    }
-    this.loop();
+  gesture(seat:number,id:EmoteId) {
+    if (!this.lineup[seat] || this.gestures.get(seat)?.id === id) return;
+    this.gestures.set(seat,{id,time:0});
   }
 
-  private selectionVersion = 0;
-
-  async setChampion(id: ChampionId) {
-    const ver = ++this.selectionVersion;
-    if (!this.assets.championTemplates.has(id)) {
-      await this.loader.ensureChampionLoaded(id, this.assets);
-    }
-    if (!this.active || ver !== this.selectionVersion) return;
-
-    if (this.rig) this.scene.remove(this.rig.root);
-
-    this.rig = this.loader.createChampionRig(
-      id,
-      this.assets.championTemplates,
-      this.assets.cueTemplate,
-      this.assets.mixamoData,
-      this.assets.nativeMixamoChampions
-    );
-    this.rig.root.position.set(0, 0, 0);
-    this.rig.root.rotation.y = Math.PI + 0.25;
-    this.scene.add(this.rig.root);
-  }
-
-  resize(canvas: HTMLCanvasElement) {
-    const w = Math.max(200, canvas.clientWidth || 340);
-    const h = Math.max(150, canvas.clientHeight || 220);
-    this.camera.aspect = w / h;
-    this.camera.updateProjectionMatrix();
-    this.renderer.setSize(w, h, false);
-  }
-
-  private loop = () => {
-    if (!this.active) return;
-    const now = performance.now();
-    const dt = Math.min(0.05, (now - this.lastTime) / 1000);
-    this.lastTime = now;
-    this.t += dt;
-
-    if (this.rig) {
-      this.rig.root.rotation.y = Math.PI + Math.sin(this.t * 0.7) * 0.42;
-      poseChampionAvatar(this.rig, { mode: 'idle', walkSpeed: 0, time: this.t, dt, showCue: true });
-    }
-
-    this.renderer.render(this.scene, this.camera);
-    this.rafId = requestAnimationFrame(this.loop);
-  };
-
-  dispose() {
+  clearGestures() { this.gestures.clear(); }
+  hide() {
+    this.version++;
     this.active = false;
-    cancelAnimationFrame(this.rafId);
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
-    this.renderer.dispose();
+    this.clearGestures();
+    this.canvas.hidden = true;
+    this.renderer.clear();
   }
+  private portraits = new Map<ChampionId,string>();
+  private shadow: THREE.Mesh;
+  reduced = false;
+  active = true;
+
+  constructor(private canvas: HTMLCanvasElement, private assets: LoadedGameAssets) {
+    this.renderer = new THREE.WebGLRenderer({canvas, alpha:true, antialias:true});
+    this.renderer.setPixelRatio(Math.min(devicePixelRatio,1.6));
+    this.renderer.autoClear = false;
+    const key = new THREE.DirectionalLight(0xffe5c2,2.4);
+    key.position.set(-3,4,4);
+    const rim = new THREE.DirectionalLight(0x94edff,3.4);
+    rim.position.set(3,2,-3);
+    this.scene.add(key,rim,new THREE.HemisphereLight(0xfff9ed,0x726359,1.6));
+    const c = document.createElement('canvas');
+    c.width = c.height = 128;
+    const ctx = c.getContext('2d')!;
+    const g = ctx.createRadialGradient(64,64,0,64,64,64);
+    g.addColorStop(0,'#000d'); g.addColorStop(1,'#0000');
+    ctx.fillStyle = g; ctx.fillRect(0,0,128,128);
+    this.shadow = new THREE.Mesh(new THREE.PlaneGeometry(1.65,0.22),
+      new THREE.MeshBasicMaterial({map:new THREE.CanvasTexture(c),transparent:true,depthWrite:false}));
+    this.shadow.position.set(0,0,-0.65);
+    this.scene.add(this.shadow);
+    canvas.onpointerdown = e => {canvas.setPointerCapture(e.pointerId);};
+    canvas.onpointermove = e => {
+      if (canvas.hasPointerCapture(e.pointerId)) this.yaw += e.movementX * 0.014;
+    };
+    requestAnimationFrame(this.draw);
+  }
+
+  private async model(id:ChampionId, copy=0) {
+    const key = id+copy;
+    if (!this.assets.championTemplates.has(id)) {
+      if (!this.pending.has(id)) this.pending.set(id,this.loader.ensureChampionLoaded(id,this.assets)
+        .finally(()=>this.pending.delete(id)));
+      await this.pending.get(id);
+    }
+    if (!this.cache.has(key)) {
+      const a = this.assets;
+      const rig = this.loader.createChampionRig(id,a.championTemplates,a.cueTemplate,a.mixamoData,a.nativeMixamoChampions);
+      rig.cueAnchor.visible = false;
+      rig.root.visible = false;
+      this.scene.add(rig.root);
+      this.cache.set(key,rig);
+    }
+    return this.cache.get(key)!;
+  }
+
+  async show(ids:ChampionId[], slots=1) {
+    const version = ++this.version;
+    const rigs = await Promise.all(ids.map((id,i)=>this.model(id,ids.slice(0,i).filter(c=>c===id).length)));
+    if (version !== this.version) return;
+    if (this.lineup[0] !== rigs[0]) this.yaw = 0;
+    if (rigs.length !== this.lineup.length || rigs.some((rig,i)=>this.lineup[i]!==rig)) this.clearGestures();
+    this.lineup = rigs;
+    this.slots = slots;
+    this.canvas.hidden = false;
+    this.active = true;
+  }
+
+  async portrait(id: ChampionId, img: HTMLImageElement) {
+    const rig = await this.model(id);
+    if (!img.isConnected) return;
+    if (!this.portraits.has(id)) {
+      const size = 144;
+      const target = new THREE.WebGLRenderTarget(size,size);
+      target.texture.colorSpace = THREE.SRGBColorSpace;
+      const camera = new THREE.OrthographicCamera(-.41,.41,.41,-.41,.01,10);
+      camera.position.set(0, CHAMPIONS[id].heightMeters - .4, 4);
+      rig.root.rotation.y = Math.PI + .18;
+      poseChampionAvatar(rig,{mode:'idle',time:0,walkSpeed:0,showCue:false});
+      rig.root.visible = true;
+      this.renderer.setRenderTarget(target);
+      this.renderer.clear();
+      this.renderer.render(this.scene,camera);
+      this.renderer.setRenderTarget(null);
+      rig.root.visible = false;
+      const pixels = new Uint8Array(size*size*4);
+      this.renderer.readRenderTargetPixels(target,0,0,size,size,pixels);
+      target.dispose();
+      const c = document.createElement('canvas');
+      c.width = c.height = size;
+      const ctx = c.getContext('2d')!;
+      const data = ctx.createImageData(size,size);
+      for (let y=0;y<size;y++) data.data.set(pixels.subarray(y*size*4,(y+1)*size*4),(size-1-y)*size*4);
+      ctx.putImageData(data,0,0);
+      this.portraits.set(id,c.toDataURL());
+    }
+    img.src = this.portraits.get(id)!;
+  }
+
+  private draw = (now:number) => {
+    requestAnimationFrame(this.draw);
+    const w=this.canvas.clientWidth, h=this.canvas.clientHeight;
+    if (!this.active || !w || !h || document.hidden || now-this.last < (this.reduced && !this.gestures.size ? 80 : 24)) return;
+    const dt = Math.min(.05,(now-this.last)/1000);
+    this.last = now;
+    if (!this.reduced) this.time += dt;
+    const r = this.renderer;
+    if (this.canvas.width !== Math.floor(w*r.getPixelRatio()) || this.canvas.height !== Math.floor(h*r.getPixelRatio()))
+      r.setSize(w,h,false);
+    r.setViewport(0,0,w,h);
+    r.clear();
+    const columns = this.slots > 2 && matchMedia('(orientation: portrait)').matches ? 2 : this.slots;
+    const rows = Math.ceil(this.slots/columns);
+    const width = w/columns, height = h/rows;
+    const cam = this.camera;
+    const span = Math.max(2.02,1.38*height/width);
+    cam.top = span/2; cam.bottom = -cam.top;
+    cam.right = span*width/height/2; cam.left = -cam.right;
+    cam.position.set(0,span*.45,4);
+    cam.updateProjectionMatrix();
+    this.lineup.forEach((rig,i)=>{
+      const row = Math.floor(i/columns);
+      r.setViewport((i%columns)*width,h-(row+1)*height,width,height);
+      rig.root.visible = true;
+      rig.root.rotation.y = Math.PI + (this.slots===1 ? .25+this.yaw : .08*(i-1)) + Math.sin(this.time*.67+i)*.055;
+      const gesture = this.gestures.get(i);
+      const data = this.assets.mixamoData;
+      const playing = gesture && !data.pendingEmotes.has(gesture.id);
+      const duration = gesture ? Math.min(5, data.clips[gesture.id]?.clip.duration || 2.5) : 0;
+      if (playing) gesture.time += dt;
+      const emote = playing && gesture.time < duration
+        ? {id:gesture.id, time:gesture.time, progress:gesture.time/duration} : null;
+      // Let the mixer finish fading back to idle even with reduced motion.
+      if (playing && gesture.time >= duration + .22) this.gestures.delete(i);
+      poseChampionAvatar(rig,{mode:'idle',walkSpeed:0,time:this.time+i,emote,showCue:false,
+        dt:playing ? dt : this.reduced ? 0 : dt*(.9+i*.05)});
+      r.render(this.scene,cam);
+      rig.root.visible = false;
+    });
+  };
 }

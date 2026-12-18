@@ -1,21 +1,28 @@
+import { cueLine, cueTravel, sampleStroke, strokeImpactTime } from './scene/CueStroke';
 import './styles.css';
 import { chooseAIBallPlacement, computeAIShot } from './ai/BilliardsAI';
 import { SoundEngine } from './audio/SoundEngine';
 import { PlayerController } from './controls/PlayerController';
 import { MultiplayerManager } from './network/MultiplayerManager';
+import { ProfileManager } from './network/ProfileManager';
 import {
+  FIXED_PHYSICS_DT,
   ShotRecorder,
   applyCueStrike,
   areBallsMoving,
   cloneBalls,
   createInitialBalls,
   createTableSpec,
+   type PhysicsCallbacks,
   stepPhysics,
+  stepPhysicsSubstep,
 } from './physics/BilliardsPhysics';
 import {
   clampAvatarPosition,
   computeStandingPosBehindCueBall,
   computeTableSafeWalkWaypoints,
+  advanceAIWalk,
+  type AIWalk,
   getDefaultSpawnPositions,
 } from './physics/TableCollision';
 import {
@@ -35,15 +42,47 @@ import {
   type MatchConfig,
   type MatchState,
   type NetPacket,
+  type RemoteAvatarState,
   type ShotParams,
   type TableSpec,
 } from './types/game';
 import { GameHUD } from './ui/GameHUD';
 import { MenuOverlay } from './ui/MenuOverlay';
 
-interface UndoEntry {
+function angleDelta(from: number, to: number): number {
+  let d = to - from;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+function lerpAngle(from: number, to: number, t: number): number {
+  return from + angleDelta(from, to) * t;
+}
+
+interface TickBallSnap {
+  id: number;
+  x: number;
+  y: number;
+  z: number;
+  pocketed: boolean;
+}
+
+const SHOT_CLOCK_SECONDS = 45;
+const SHOT_CLOCK_EXTENSION_SECONDS = 15;
+
+interface ReplayRecord {
+  ballsBefore: BallState[];
+  params: ShotParams;
+}
+
+interface ActiveReplaySession {
+  savedLiveBalls: BallState[];
   balls: BallState[];
-  match: MatchState;
+  prevBalls: BallState[];
+  accumulator: number;
+  speed: 0.5 | 1;
+  holdTimer: number;
 }
 
 class BilliardsGameApp {
@@ -57,46 +96,55 @@ class BilliardsGameApp {
   private hud!: GameHUD;
   private menu!: MenuOverlay;
   private net!: MultiplayerManager;
+  private profileMgr = new ProfileManager();
+  private currentMatchId = '';
+  private currentMatchRecorded = false;
 
   private spec: TableSpec = createTableSpec('pool8');
   private balls: BallState[] = [];
   private ballsBeforeShot: BallState[] = [];
   private matchState!: MatchState;
-  private undoStack: UndoEntry[] = [];
+  private undoStack: Array<{ balls: BallState[]; match: MatchState }> = [];
+
+  // Competitive HUD state: 45s Shot Clock (+15s once/rack), Quick-Chat throttle & 240Hz Instant Replay
+  private shotClockRemaining = SHOT_CLOCK_SECONDS;
+  private shotClockTurnKey = '';
+  private clockExtensionsUsed = new Set<number>();
+  private lastQuickChatAt = 0;
+  private lastTelemetrySyncAt = 0;
+  private lastShotRecord: ReplayRecord | null = null;
+  private activeReplay: ActiveReplaySession | null = null;
 
   private shotRecorder: ShotRecorder | null = null;
   private inMenu = true;
-  private hasStartedAnyMatch = false;
-  private localPlayerIndex: 0 | 1 = 0;
+  private orbit = .6;
+  private localPlayerIndex = 0;
+  private remotePoses = new Map<number, RemoteAvatarState>();
   private showGuides = true;
-
-  // Background Minecraft-style cinematic billiards reel while in menu
-  private cinemaState: {
-    stage: 'aiming' | 'shooting' | 'simulating' | 'pause';
-    shooterIdx: 0 | 1;
-    timer: number;
-    shot: ShotParams;
-    pullback: number;
-    strikeThrust: number;
-    applied: boolean;
-    p1: { x: number; z: number; yaw: number };
-    p2: { x: number; z: number; yaw: number };
-  } | null = null;
 
   // Full 3-phase Cue Stroke Animation: backswing -> forward thrust -> follow-through
   private strikeAnim: {
     active: boolean;
+    shotId: number;
     shooterIsLocal: boolean;
     params: ShotParams;
     timer: number;
-    backswingDur: number;
-    thrustDur: number;
-    followDur: number;
-    maxPullback: number;
+    timeScale: number;
+    catchupTicks: number;
+    anchor: Pick<BallState, 'pos' | 'radius'>;
     applied: boolean;
   } | null = null;
 
   private localStrikeThrust = 0;
+
+  // Deterministic 240Hz fixed-timestep accumulator + same-tick reconciliation ring buffer
+  private physAccumulator = 0;
+  private prevSimBalls: BallState[] | null = null;
+  private shotSeq = 0;
+  private activeShotId = 0;
+  private currentShotTick = 0;
+  private shotTickHistory = new Map<number, TickBallSnap[]>();
+  private ballVisualOffsets = new Map<number, { x: number; z: number }>();
 
   // Frozen pre-shot cue ball anchor so camera & cue stick NEVER fly after the moving cue ball
   private shotAnchorPos: { x: number; y: number; z: number } | null = null;
@@ -115,6 +163,8 @@ class BilliardsGameApp {
     aimAngle: Math.PI,
   };
 
+  private remoteTip = { tipOffsetX: 0, tipOffsetY: 0 };
+  private oppSnapshots: Array<RemoteAvatarState & { recvTime: number }> = [];
   private oppTarget = {
     x: 2.14,
     z: -1.35,
@@ -124,18 +174,38 @@ class BilliardsGameApp {
     pullback: 0,
     elevationDeg: 5,
     aimAngle: Math.PI,
+    tipX: 0,
+    tipY: 0,
     receivedAt: 0,
+  };
+
+  private avatarSendSeq = 0;
+  private lastSentAvatarState = {
+    x: 0,
+    z: 0,
+    yaw: 0,
+    aimAngle: 0,
+    tipX: 0,
+    tipY: 0,
+    elevationDeg: 5,
+    pullback: 0,
   };
 
   // AI turn timeline with collision-free perimeter waypoints around the table
   private aiTimeline: {
-    stage: 'walking' | 'aiming' | 'pulling';
+    stage: 'walking' | 'aiming';
     timer: number;
-    waypoints: Array<{ x: number; z: number }>;
-    waypointIdx: number;
-    targetX: number;
-    targetZ: number;
-    plannedShot: ShotParams | null;
+    walk: AIWalk;
+    plannedShot: ShotParams;
+  } | null = null;
+
+  // Human turn auto-walk approach around the table rails (skippable instantly on any aim input)
+  private localApproach: {
+    walk: AIWalk;
+    actor: { x: number; z: number; yaw: number; speed: number; mode: 'idle' | 'walk' | 'aim' };
+    speedScale: number;
+    elapsed: number;
+    maxDuration: number;
   } | null = null;
 
   private lastNetSyncTime = 0;
@@ -149,6 +219,9 @@ class BilliardsGameApp {
   private lastFrameTime = performance.now();
   private totalTime = 0;
   private paused = false;
+  private bgSimTimer: number | null = null;
+  private lastBgTickAt = 0;
+  private rematchRequestedSeats = new Set<number>();
 
   private installMobileZoomGuard() {
     const prevent = (e: Event) => e.preventDefault();
@@ -245,7 +318,9 @@ class BilliardsGameApp {
     const barEl = loaderEl.querySelector('#load-bar') as HTMLElement;
     const labelEl = loaderEl.querySelector('#load-label') as HTMLElement;
 
-    let initialChamp: ChampionId = 'ekko';
+    const sessionInitPromise = this.profileMgr.initSession();
+
+    let initialChamp: ChampionId = this.profileMgr.getProfile().selectedChampion || 'braum';
     try {
       const saved = localStorage.getItem('bida3d_champ') as ChampionId | null;
       if (saved && saved in CHAMPIONS) initialChamp = saved;
@@ -274,7 +349,18 @@ class BilliardsGameApp {
       onToggleLookAround: () => this.toggleLookAroundInTurn(),
       onChalkShortcut: () => this.chalkCue(),
       onQuickShoot: () => this.triggerLocalShot(this.ctrl.selectedPower),
+      onAimInput: () => this.finishLocalApproachImmediate(),
       onHudDirty: () => this.refreshHUD(),
+    });
+
+    this.hudRoot.addEventListener('pointerdown', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        this.localApproach &&
+        target?.closest('#cue-ball-face, #hud-power-slider, #hud-elev, #hud-crouch, #hud-fine, #hud-shoot-btn')
+      ) {
+        this.finishLocalApproachImmediate();
+      }
     });
 
     this.hud = new GameHUD(this.hudRoot, this.ctrl, {
@@ -298,12 +384,25 @@ class BilliardsGameApp {
       onUndo: () => this.undoLastShot(),
       onResetRack: () => this.startMatchFromConfig(this.menu.config),
       onOpenMenu: () => {
-        this.inMenu = true;
         this.ctrl.exitPointerLock();
-        this.menu.show();
+        if (this.net.getRole() !== 'offline') {
+          const host = this.net.getRole() === 'host';
+          if (!confirm(host ? 'Đưa mọi người về phòng chờ?' : 'Rời trận và về sảnh?')) return;
+          if (host && this.menu.managed) {this.net.send({type:'return_table'});return;}
+          this.inMenu=true;
+          this.menu.show();
+          if (!host) this.menu.leave();
+        } else {
+          this.inMenu = true;
+          this.menu.show();
+        }
       },
       onRefreshApp: () => this.performAppRefresh(),
       onEmote: (emoteId) => this.triggerLocalEmote(emoteId),
+      onQuickChat: (text) => this.sendQuickChat(text),
+      onExtendShotClock: () => this.extendShotClock(),
+      onToggleReplay: () => this.toggleInstantReplay(),
+      onSetReplaySpeed: (speed) => this.setInstantReplaySpeed(speed),
       onConfirmBallPlacement: () => {
         if (this.ctrl.placementPreview?.valid) {
           this.placeCueBall(this.ctrl.placementPreview.x, this.ctrl.placementPreview.z);
@@ -321,8 +420,17 @@ class BilliardsGameApp {
         }
       },
       onRematch: () => {
-        if (this.matchState.matchMode === 'online' && this.net.getRole() === 'guest') {
-          this.net.send({ type: 'chat_ping', text: 'rematch' });
+        if (this.matchState.matchMode === 'online') {
+          if (this.net.getRole() === 'host') {
+            const nextCfg: MatchConfig = { ...this.menu.config };
+            const balls = createInitialBalls(nextCfg.gameMode, this.spec);
+            this.rematchRequestedSeats.clear();
+            this.net.send({ type: 'rematch', config: nextCfg, balls });
+            void this.applyStartedMatch(nextCfg, balls, 0);
+          } else if (this.matchState.gameOver && this.net.isConnected()) {
+            this.net.send({ type: 'rematch_request' });
+            this.hud.showNoticeToast('Đã gửi yêu cầu đấu ván mới tới chủ bàn');
+          }
           return;
         }
         this.startMatchFromConfig(this.menu.config);
@@ -332,37 +440,12 @@ class BilliardsGameApp {
     this.net = new MultiplayerManager({
       onStatusChange: (status, connected) => {
         const netRole = this.net.getRole();
-        this.menu.setOnlineState({
-          status,
-          connected,
-          role: netRole === 'offline' ? 'none' : netRole,
-          roomCode: this.net.getRoomCode(),
-          room: this.net.getCurrentRoom(),
-        });
-        if (connected && netRole === 'host') {
-          if (!this.inMenu && this.matchState?.matchMode === 'online') {
-            this.net.send({
-              type: 'match_resync',
-              config: this.menu.config,
-              balls: cloneBalls(this.balls),
-              match: structuredClone(this.matchState),
-            });
-          } else {
-            this.net.send({
-              type: 'lobby_sync',
-              config: this.menu.config,
-              guestReady: false,
-              guestChampion: this.menu.config.p2Champion,
-              guestName: this.menu.config.p2Name,
-              roomName: this.menu.config.roomName,
-            });
-          }
-        } else if (connected && netRole === 'guest') {
-          this.net.send({
-            type: 'guest_join',
-            champion: this.menu.config.p2Champion,
-            name: this.menu.config.p2Name || CHAMPIONS[this.menu.config.p2Champion].name,
-          });
+        this.menu.status(connected);
+        if (connected && netRole === 'host' && !this.inMenu && this.matchState?.matchMode === 'online') {
+          this.net.send({type:'match_resync',config:this.menu.config,balls:cloneBalls(this.balls),
+            match:structuredClone(this.matchState)});
+        } else if (connected && netRole === 'guest' && this.inMenu) {
+          this.net.send({type:'guest_join',...this.menu.profile});
         }
         if (!this.inMenu && this.matchState?.matchMode === 'online') {
           this.hud.setNetWarning(connected ? '' : status);
@@ -372,22 +455,21 @@ class BilliardsGameApp {
         }
       },
       onPacket: (pkt) => this.handleNetPacket(pkt),
-      onPeerClosed: () => {
-        if (this.net.getRole() === 'host') {
-          void this.net.updateRoomMeta({
-            players: 1,
-            status: 'waiting',
-            guestName: '',
-            guestChampion: undefined,
-          });
-        }
-        if (!this.inMenu && this.matchState) {
-          this.matchState.statusBanner = 'Đối thủ đã rời bàn';
-          this.refreshHUD();
+      onPeerClosed: role => {
+        if (role==='host') {
+          this.inMenu=true;
+          this.menu.show();
+          this.menu.leave();
+          this.menu.showExitNotice('Chủ bàn đã đóng phòng');
+        } else if (!this.inMenu && this.net.getRole()==='host') {
+          this.net.send({type:'return_table'});
         }
       },
       onLobbyUpdated: () => {
         void this.menu?.refreshRooms();
+      },
+      onLobbyRoomsPush: (rooms, backendOnline) => {
+        this.menu?.applyPushedRooms(rooms, backendOnline);
       },
     });
 
@@ -401,54 +483,32 @@ class BilliardsGameApp {
         onCreateOnlineRoom: (opts) => this.net.createRoom(opts),
         onJoinOnlineRoom: (code, password) => this.net.joinRoom(code, password),
         onLeaveOnlineRoom: () => this.net.disconnect(),
-        onOnlineConfigChange: (cfg) => {
-          void this.net.updateRoomMeta({
-            gameMode: cfg.gameMode,
-            assistLevel: cfg.assistLevel,
-            targetScore: cfg.targetScore,
-            hostChampion: cfg.p1Champion,
-            hostName: cfg.p1Name,
-          });
-          this.net.send({
-            type: 'lobby_sync',
-            config: cfg,
-            guestReady: false,
-            guestChampion: cfg.p2Champion,
-            guestName: cfg.p2Name,
-            roomName: cfg.roomName,
-          });
-        },
-        onGuestPickChange: (champ, name, ready) => {
-          this.net.send({ type: 'guest_pick', champion: champ, name, ready });
-        },
-        onSendChat: (sender, text) => {
-          this.net.send({ type: 'chat_ping', sender, text });
-        },
-        onRefreshApp: () => this.performAppRefresh(),
-        onExitApp: () => this.performAppExit(),
+        onSetLobbyWatch: (active) => this.net.setLobbyWatchActive(active),
+        isLobbyStreamLive: () => this.net.isLobbyStreamLive(),
+        send: packet => this.net.send(packet),
+        mute: value => { this.sound.setMuted(value); this.hud.setMuted(value); },
       },
-      urlRoom
+      urlRoom,
+      this.profileMgr
     );
+    void sessionInitPromise;
 
     this.matchState = createInitialMatchState(this.menu.config);
     this.spec = createTableSpec(this.menu.config.gameMode);
     this.balls = createInitialBalls(this.menu.config.gameMode, this.spec);
     this.scene3d.syncBalls(this.balls, this.spec);
-    this.initCinemaReel();
+
 
     window.addEventListener('resize', () => this.scene3d.resize());
     document.addEventListener('visibilitychange', () => {
       this.paused = document.hidden;
-      if (!this.paused) this.lastFrameTime = performance.now();
+      if (this.paused) {
+        this.startBackgroundOnlineTicker();
+      } else {
+        this.stopBackgroundOnlineTicker();
+        this.lastFrameTime = performance.now();
+      }
     });
-
-    if (urlRoom) {
-      void this.net.joinRoom(urlRoom).then((res) => {
-        if (!res.ok) {
-          this.menu.setOnlineState({ error: res.error || 'Bàn cần mật khẩu hoặc không tồn tại.' });
-        }
-      });
-    }
 
     this.loop();
 
@@ -480,35 +540,191 @@ class BilliardsGameApp {
         this.scene3d.snapCamera();
       }
       this.refreshHUD();
+    } else if (!urlRoom && this.net.getSavedSession()) {
+      void this.tryAutoResumeOnlineSession();
     }
-    (window as unknown as Record<string, unknown>).__bidaApp = this;
+    if (import.meta.env.DEV) {
+      (window as unknown as Record<string, unknown>).__bidaApp = this;
+    }
+  }
+
+  private async tryAutoResumeOnlineSession() {
+    const res = await this.net.resumeSavedSession();
+    if (!res.ok) return;
+    this.menu.status(this.net.isConnected());
+  }
+
+  private startBackgroundOnlineTicker() {
+    if (this.bgSimTimer !== null) return;
+    if (this.inMenu || this.matchState?.matchMode !== 'online') return;
+    this.lastBgTickAt = performance.now();
+    this.bgSimTimer = window.setInterval(() => {
+      if (!this.paused || this.inMenu || this.matchState?.matchMode !== 'online') {
+        this.stopBackgroundOnlineTicker();
+        return;
+      }
+      const now = performance.now();
+      const dt = Math.min(0.05, Math.max(0.004, (now - this.lastBgTickAt) / 1000));
+      this.lastBgTickAt = now;
+      this.totalTime += dt;
+      this.updateLocalApproach(dt);
+      this.updateShotClock(dt);
+      this.tickBackgroundOnlineSimulation(dt);
+    }, 33);
+  }
+
+  private stopBackgroundOnlineTicker() {
+    if (this.bgSimTimer !== null) {
+      window.clearInterval(this.bgSimTimer);
+      this.bgSimTimer = null;
+    }
+  }
+
+  private tickBackgroundOnlineSimulation(dt: number) {
+    if (this.strikeAnim && this.strikeAnim.active) {
+      const sa = this.strikeAnim;
+      sa.timer += dt * sa.timeScale;
+      const stroke = sampleStroke(sa.timer, sa.params.power);
+      if (stroke.hit && !sa.applied) {
+        this.applyShotImpactOnce(sa);
+      }
+      if (stroke.done) {
+        sa.active = false;
+      }
+    }
+
+    if (this.matchState?.phase !== 'simulating' || !this.shotRecorder) return;
+    const isOnlineGuest =
+      this.matchState.matchMode === 'online' && this.net.getRole() === 'guest';
+
+    this.physAccumulator = Math.min(0.05, this.physAccumulator + dt);
+    while (this.physAccumulator >= FIXED_PHYSICS_DT) {
+      this.physAccumulator -= FIXED_PHYSICS_DT;
+      this.syncPrevSimBallsInPlace();
+      stepPhysicsSubstep(
+        this.balls,
+        this.spec,
+        isOnlineGuest ? undefined : this.shotRecorder
+      );
+      this.currentShotTick += 1;
+      this.recordShotTickSnapshot(this.currentShotTick);
+      if (!isOnlineGuest && !areBallsMoving(this.balls)) {
+        this.physAccumulator = 0;
+        break;
+      }
+    }
+
+    if (
+      !isOnlineGuest &&
+      this.net.getRole() === 'host' &&
+      this.net.isConnected() &&
+      this.currentShotTick > 0 &&
+      (this.lastLiveBallsSentAt === 0 || this.totalTime - this.lastLiveBallsSentAt >= 0.05)
+    ) {
+      this.lastLiveBallsSentAt = this.totalTime;
+      const r5 = (v: number) => Math.round(v * 100000) / 100000;
+      const r3 = (v: number) => Math.round(v * 1000) / 1000;
+      const compact: LiveBallTuple[] = this.balls.map((b) => [
+        b.id,
+        r5(b.pos.x),
+        r5(b.pos.y),
+        r5(b.pos.z),
+        r5(b.vel.x),
+        r5(b.vel.y),
+        r5(b.vel.z),
+        r3(b.omega.x),
+        r3(b.omega.y),
+        r3(b.omega.z),
+        r5(b.quat.x),
+        r5(b.quat.y),
+        r5(b.quat.z),
+        r5(b.quat.w),
+        (b.pocketed ? 1 : 0) | (b.inAir ? 2 : 0) | ((Math.max(-1, b.pocketIndex) + 1) << 2),
+      ]);
+      this.net.send({
+        type: 'live_balls',
+        shotId: this.activeShotId,
+        tick: this.currentShotTick,
+        seq: ++this.liveBallSeq,
+        balls: compact,
+        liveCueCushions: this.matchState.liveCueCushions,
+        liveHitBalls: this.matchState.liveHitBalls,
+      });
+    }
+
+    if (!isOnlineGuest && !areBallsMoving(this.balls)) {
+      this.zeroResidualBallMotion();
+      const outcome = this.shotRecorder.toOutcome();
+      const totalTicks = this.currentShotTick;
+      this.shotRecorder = null;
+      this.resetShotSimulationBuffers();
+      if (this.strikeAnim) {
+        this.strikeAnim.active = false;
+        this.strikeAnim.applied = true;
+      }
+      evaluateShotRules(this.matchState, this.balls, outcome, this.spec, this.ballsBeforeShot);
+      this.recordCompletedMatchIfAny();
+      this.scene3d.syncBalls(this.balls, this.spec);
+      if (this.net.getRole() === 'host') {
+        this.net.send({
+          type: 'sync_after_shot',
+          shotId: this.activeShotId,
+          totalTicks,
+          balls: cloneBalls(this.balls),
+          match: this.matchState,
+        });
+      }
+      this.postShotHoldTimer = 0;
+      this.finishPostShotTransition();
+    }
   }
 
   private handleNetPacket(pkt: NetPacket) {
-    if (pkt.type === 'lobby_sync') {
-      this.menu.setOnlineState({ syncedConfig: pkt.config });
+    if (pkt.type === 'lobby_emote') {
+      if (this.inMenu) this.menu.playGesture(pkt.senderSeat ?? (this.menu.seat ? 0 : 1),pkt.emoteId);
+      return;
+    }
+    if (pkt.type === 'table_state') {
+      this.menu.setTable(pkt);
+    } else if (pkt.type === 'return_table') {
+      this.inMenu=true;
+      this.ctrl.exitPointerLock();
+      this.menu.show();
+    } else if (pkt.type==='room_rejected') {
+      this.menu.showExitNotice(pkt.reason);
     } else if (pkt.type === 'guest_join' || pkt.type === 'guest_pick') {
-      if (this.net.getRole() === 'host') {
-        void this.net.updateRoomMeta({
-          players: 2,
-          guestName: pkt.name,
-          guestChampion: pkt.champion,
-        });
-      }
-      this.menu.setOnlineState({
-        p2Champion: pkt.champion,
-        p2Name: pkt.name,
-        guestReady: pkt.type === 'guest_pick' ? pkt.ready : false,
-      });
+      this.menu.legacyGuest({name:pkt.name,champion:pkt.champion,ready:pkt.type==='guest_pick' && pkt.ready});
     } else if (pkt.type === 'chat_ping') {
-      if (pkt.text === 'rematch' && this.net.getRole() === 'host') {
-        this.startMatchFromConfig(this.menu.config);
-      } else {
-        this.menu.appendChat(pkt.sender || 'Đối thủ', pkt.text);
+      this.menu.appendChat(pkt.sender || 'Đối thủ', pkt.text);
+      if (!this.inMenu) {
+        this.hud.showNoticeToast(`${pkt.sender || 'Đối thủ'}: ${pkt.text}`);
+      }
+    } else if (pkt.type === 'rematch_request') {
+      if (!this.inMenu && this.matchState?.gameOver) {
+        const seat = pkt.senderSeat ?? 1;
+        this.rematchRequestedSeats.add(seat);
+        const name = this.matchState.players[seat]?.name || 'Đối thủ';
+        this.hud.showNoticeToast(`${name} muốn đấu ván mới`);
+      }
+    } else if (pkt.type === 'shot_clock_extend') {
+      const seat = pkt.seat ?? this.matchState?.activePlayerIndex ?? 0;
+      if (!this.inMenu && this.matchState && !this.clockExtensionsUsed.has(seat)) {
+        this.clockExtensionsUsed.add(seat);
+        this.shotClockRemaining = Math.min(90, this.shotClockRemaining + SHOT_CLOCK_EXTENSION_SECONDS);
+        const pName = this.matchState.players[seat]?.name || 'Cơ thủ';
+        this.hud.showNoticeToast(`${pName} dùng +15s suy nghĩ`);
+        this.pushHudTelemetry();
       }
     } else if (pkt.type === 'start_match' || pkt.type === 'rematch') {
-      this.applyStartedMatch(pkt.config, pkt.balls, 1);
+      this.stopInstantReplay(false);
+      this.rematchRequestedSeats.clear();
+      this.menu.config=pkt.config;
+      void this.applyStartedMatch(pkt.config, pkt.balls, this.menu.seat);
     } else if (pkt.type === 'avatar_state') {
+      if (pkt.senderSeat !== undefined) {
+        this.remotePoses.set(pkt.senderSeat,pkt.state);
+        if (pkt.senderSeat !== this.focusSeat()) return;
+      }
       const s = pkt.state;
       const spd = typeof s.speed === 'number' ? s.speed : s.mode === 'walk' ? 1.8 : 0;
       const mode: 'idle' | 'walk' | 'aim' =
@@ -516,7 +732,8 @@ class BilliardsGameApp {
       const firstOrFar =
         this.oppTarget.receivedAt === 0 ||
         Math.hypot(s.x - this.oppVisual.x, s.z - this.oppVisual.z) > 2.2;
-      this.oppTarget = {
+
+      const normalized: RemoteAvatarState & { recvTime: number } = {
         x: s.x,
         z: s.z,
         yaw: s.yaw,
@@ -525,32 +742,55 @@ class BilliardsGameApp {
         pullback: s.pullback,
         elevationDeg: s.elevationDeg,
         aimAngle: s.aimAngle,
-        receivedAt: this.totalTime,
+        tipX: s.tipX ?? 0,
+        tipY: s.tipY ?? 0,
+        sentAtMs: s.sentAtMs,
+        seq: s.seq,
+        recvTime: this.totalTime,
       };
+
       if (firstOrFar) {
+        this.oppSnapshots = [normalized];
         this.oppVisual.x = s.x;
         this.oppVisual.z = s.z;
         this.oppVisual.yaw = s.yaw;
         this.oppVisual.mode = mode;
-        this.oppVisual.speed = mode === 'walk' ? spd : 0;
+        this.oppVisual.speed = normalized.speed ?? 0;
         this.oppVisual.aimAngle = s.aimAngle;
         this.oppVisual.pullback = s.pullback;
         this.oppVisual.elevationDeg = s.elevationDeg;
-      }
-    } else if (pkt.type === 'match_resync') {
-      if (this.localPlayerIndex === 1 && !this.inMenu) {
-        this.strikeAnim = null;
-        this.shotRecorder = null;
-        this.balls = cloneBalls(pkt.balls);
-        this.matchState = structuredClone(pkt.match);
-        this.scene3d.syncBalls(this.balls, this.spec);
-        if (this.canLocalAct()) {
-          this.enterAimAtCueBall(true);
-        } else {
-          this.enterFreeWalk();
+        this.remoteTip.tipOffsetX = normalized.tipX;
+        this.remoteTip.tipOffsetY = normalized.tipY;
+      } else {
+        // Ensure strictly monotonic recvTime in buffer
+        const prevSnap = this.oppSnapshots[this.oppSnapshots.length - 1];
+        if (prevSnap && normalized.recvTime <= prevSnap.recvTime) {
+          normalized.recvTime = prevSnap.recvTime + 0.001;
+        }
+        this.oppSnapshots.push(normalized);
+        if (this.oppSnapshots.length > 8) {
+          this.oppSnapshots.shift();
         }
       }
+
+      this.oppTarget = {
+        x: s.x,
+        z: s.z,
+        yaw: s.yaw,
+        speed: normalized.speed ?? 0,
+        mode,
+        pullback: s.pullback,
+        elevationDeg: s.elevationDeg,
+        aimAngle: s.aimAngle,
+        tipX: normalized.tipX,
+        tipY: normalized.tipY,
+        receivedAt: this.totalTime,
+      };
+    } else if (pkt.type === 'match_resync') {
+      this.stopInstantReplay(false);
+      void this.applyMatchResync(pkt.config, pkt.balls, pkt.match, pkt.turn);
     } else if (pkt.type === 'place_cue_ball') {
+      this.stopInstantReplay(true);
       const cueId = getActiveCueBallId(this.matchState);
       const cue = this.balls.find((b) => b.id === cueId);
       if (cue) {
@@ -563,69 +803,123 @@ class BilliardsGameApp {
         this.refreshHUD();
       }
     } else if (pkt.type === 'take_shot') {
+      this.stopInstantReplay(true);
+      if (pkt.shotId && pkt.shotId === this.activeShotId) return;
+      const incomingId = pkt.shotId || ++this.shotSeq;
+      this.shotSeq = Math.max(this.shotSeq, incomingId);
       this.lastLiveBallsRecvSeq = 0;
       this.balls = cloneBalls(pkt.ballsBefore);
+      this.resetShotSimulationBuffers();
       this.scene3d.syncBalls(this.balls, this.spec);
-      this.beginShotAnimation(pkt.params, false);
+
+      // Lock opponent visual aim & tip to the exact shot parameters before stroke
+      this.oppVisual.mode = 'aim';
+      this.oppVisual.aimAngle = pkt.params.aimAngle;
+      this.oppVisual.elevationDeg = pkt.params.elevationDeg;
+      this.remoteTip.tipOffsetX = pkt.params.tipOffsetX;
+      this.remoteTip.tipOffsetY = pkt.params.tipOffsetY;
+
+      const nominalImpactSec = strokeImpactTime(pkt.params.power);
+      let timeScale = 1.0;
+      let catchupTicks = 0;
+      if (typeof pkt.strikeAtMs === 'number' && pkt.strikeAtMs > 0) {
+        const remainSec = (pkt.strikeAtMs - this.net.getServerNow()) / 1000;
+        if (remainSec >= 0.085) {
+          const clampedRemain = Math.min(nominalImpactSec * 1.18, remainSec);
+          timeScale = nominalImpactSec / clampedRemain;
+        } else if (remainSec >= -0.02) {
+          timeScale = nominalImpactSec / 0.085;
+        } else {
+          // Packet arrived after cue impact already occurred on shooter -> fast-forward impact + ticks
+          timeScale = 1.35;
+          catchupTicks = Math.min(72, Math.max(1, Math.round(-remainSec / FIXED_PHYSICS_DT)));
+        }
+      }
+      this.beginShotAnimation(pkt.params, false, incomingId, timeScale, catchupTicks);
     } else if (pkt.type === 'live_balls') {
       if (this.net.getRole() !== 'guest' || this.inMenu) return;
+      if (pkt.shotId && this.activeShotId && pkt.shotId !== this.activeShotId) return;
       if (pkt.seq <= this.lastLiveBallsRecvSeq) return;
       this.lastLiveBallsRecvSeq = pkt.seq;
-      const byId = new Map(this.balls.map((b) => [b.id, b]));
-      for (const tup of pkt.balls) {
-        const [id, x, y, z, vx, vz, qx, qy, qz, qw, pocketed] = tup;
-        const b = byId.get(id);
-        if (!b) continue;
-        const pk = pocketed === 1;
-        const dist = Math.hypot(x - b.pos.x, z - b.pos.z);
-        if (b.pocketed !== pk || dist >= 0.06) {
-          b.pos.x = x;
-          b.pos.y = y;
-          b.pos.z = z;
-        } else {
-          b.pos.x += (x - b.pos.x) * 0.72;
-          b.pos.y = y;
-          b.pos.z += (z - b.pos.z) * 0.72;
-        }
-        b.vel.x = vx;
-        b.vel.z = vz;
-        b.quat.x = qx;
-        b.quat.y = qy;
-        b.quat.z = qz;
-        b.quat.w = qw;
-        b.pocketed = pk;
-      }
+
       if (this.matchState) {
         this.matchState.liveCueCushions = pkt.liveCueCushions;
         this.matchState.liveHitBalls = pkt.liveHitBalls;
       }
-      this.scene3d.syncBalls(this.balls, this.spec);
+
+      // If Host already hit the cue ball slightly before Guest's stroke reached impact,
+      // trigger impact ONCE from clean ballsBefore so Guest NEVER double-strikes later.
+      if (this.strikeAnim && this.strikeAnim.active && !this.strikeAnim.applied) {
+        this.applyShotImpactOnce(this.strikeAnim);
+      }
+
+      this.reconcileGuestLiveBalls(pkt.tick ?? 0, pkt.balls);
     } else if (pkt.type === 'emote') {
+      if (this.inMenu || this.oppEmote?.id === pkt.emoteId) return;
       this.sound.playEmote(pkt.emoteId);
       const dur = pkt.emoteId === 'laugh' || pkt.emoteId === 'flex' || pkt.emoteId === 'jump' ? 3.5 : 2.4;
       this.oppEmote = { id: pkt.emoteId, timer: 0, duration: dur };
-      const oppIdx = this.localPlayerIndex === 0 ? 1 : 0;
+      const oppIdx = this.focusSeat();
       this.hud.showEmoteToast(this.matchState?.players[oppIdx]?.name || 'Đối thủ', pkt.emoteId);
     } else if (pkt.type === 'sync_after_shot') {
+      this.stopInstantReplay(false);
       this.shotRecorder = null;
-      if (this.strikeAnim && !this.strikeAnim.shooterIsLocal) {
+      this.resetShotSimulationBuffers();
+      if (this.strikeAnim) {
         this.strikeAnim.active = false;
+        this.strikeAnim.applied = true;
       }
+      this.localStrikeThrust = 0;
+      this.oppVisual.pullback = 0;
+      this.oppVisual.strikeThrust = 0;
       this.balls = cloneBalls(pkt.balls);
+      this.zeroResidualBallMotion();
       this.matchState = structuredClone(pkt.match);
+      this.recordCompletedMatchIfAny();
+      this.oppSnapshots = [];
       this.scene3d.syncBalls(this.balls, this.spec);
-      this.postShotHoldTimer = 1.25;
-      this.refreshHUD();
+      this.postShotHoldTimer = 0;
+      this.finishPostShotTransition();
     }
   }
 
   private triggerLocalEmote(emoteId: EmoteId, overrideDur?: number) {
+    if (this.localEmote?.id === emoteId && this.localEmote.timer < 0.15) return;
     try {
       this.sound.unlock();
       this.sound.playEmote(emoteId);
     } catch {
       // ignore audio issues
     }
+
+    // Switch directly out of aiming / approach into walk mode so the character stands and performs the emote
+    if (!this.inMenu && this.matchState && !this.strikeAnim?.active) {
+      const wasApproaching = this.localApproach !== null;
+      this.localApproach = null;
+      if (this.ctrl.cameraMode !== 'walk') {
+        if (!wasApproaching) {
+          const cueId = getActiveCueBallId(this.matchState);
+          const cue = this.balls.find((b) => b.id === cueId);
+          const anchorX =
+            this.matchState.ballInHand || !cue || cue.pocketed ? this.spec.headStringX : cue.pos.x;
+          const anchorZ = this.matchState.ballInHand || !cue || cue.pocketed ? 0 : cue.pos.z;
+          const stand = computeStandingPosBehindCueBall(
+            { x: anchorX, z: anchorZ },
+            this.ctrl.aimAngle,
+            this.spec,
+            this.matchState.matchMode === 'practice'
+              ? null
+              : { x: this.oppVisual.x, z: this.oppVisual.z }
+          );
+          this.ctrl.syncWalkPose(stand.x, stand.z, 0, 0, -0.24);
+        }
+        this.ctrl.clearMovementInputs();
+        this.enterFreeWalk();
+      } else {
+        this.ctrl.clearMovementInputs();
+      }
+    }
+
     const dur =
       overrideDur ?? (emoteId === 'laugh' || emoteId === 'flex' || emoteId === 'jump' ? 3.5 : 2.4);
     this.localEmote = { id: emoteId, timer: 0, duration: dur };
@@ -634,14 +928,60 @@ class BilliardsGameApp {
     if (!this.inMenu && this.matchState?.matchMode === 'online' && this.net.isConnected()) {
       this.net.send({ type: 'emote', emoteId });
     }
+    this.refreshHUD();
+  }
+
+  private async applyMatchResync(
+    cfg: MatchConfig,
+    balls: BallState[],
+    match: MatchState | null,
+    turn?: number
+  ) {
+    if (!Array.isArray(balls) || balls.length === 0) return;
+    const seatIdx = this.net.getRole() === 'host' ? 0 : Math.max(0, this.menu.seat);
+    if (this.inMenu && cfg) {
+      this.menu.config = cfg;
+      await this.applyStartedMatch(cfg, balls, seatIdx);
+    } else if (this.localPlayerIndex === 0 && !this.inMenu) {
+      // Active host already running live table does not overwrite itself
+      return;
+    }
+    this.strikeAnim = null;
+    this.shotRecorder = null;
+    this.resetShotSimulationBuffers();
+    this.balls = cloneBalls(balls);
+    if (match) {
+      this.matchState = structuredClone(match);
+    } else if (this.matchState && typeof turn === 'number') {
+      this.matchState.activePlayerIndex = turn;
+    }
+    this.oppSnapshots = [];
+    this.scene3d.syncBalls(this.balls, this.spec);
+    if (this.canLocalAct()) {
+      this.enterAimAtCueBall(true);
+    } else {
+      this.enterFreeWalk();
+    }
+  }
+
+  private zeroResidualBallMotion() {
+    for (const b of this.balls) {
+      b.vel.x = 0;
+      b.vel.y = 0;
+      b.vel.z = 0;
+      b.omega.x = 0;
+      b.omega.y = 0;
+      b.omega.z = 0;
+      b.inAir = false;
+    }
   }
 
   private finishPostShotTransition() {
     this.shotAnchorPos = null;
     if (!this.matchState || this.inMenu) return;
     if (this.canLocalAct()) {
-      // Smooth glide back to cue ball (never jarring snap!) after viewing shot result
-      this.enterAimAtCueBall(false);
+      // Walk around the table rails to the cue ball (instant aim if player touches/drags early)
+      this.beginLocalApproachToCueBall(true);
     } else if (this.ctrl.cameraMode !== 'walk') {
       this.enterFreeWalk();
     } else {
@@ -664,44 +1004,51 @@ class BilliardsGameApp {
       runCfg.p2Champion = aiChamp;
       runCfg.p2Name = `${CHAMPIONS[aiChamp].name} (AI)`;
     }
-    await this.scene3d.setChampionsAsync(runCfg.p1Champion, runCfg.p2Champion);
+
     const spec = createTableSpec(runCfg.gameMode);
     const balls = createInitialBalls(runCfg.gameMode, spec);
     if (runCfg.matchMode === 'online' && this.net.getRole() === 'host') {
-      void this.net.updateRoomMeta({ status: 'playing', players: 2 });
+      if (!this.menu.managed) void this.net.updateRoomMeta({ status: 'playing', players: 2 });
       this.net.send({ type: 'start_match', config: runCfg, balls });
+      if (this.menu.managed) return;
     }
     await this.applyStartedMatch(runCfg, balls, 0);
   }
 
-  private async applyStartedMatch(cfg: MatchConfig, balls: BallState[], localIdx: 0 | 1) {
+  private async applyStartedMatch(cfg: MatchConfig, balls: BallState[], localIdx: number) {
     this.inMenu = false;
-    this.hasStartedAnyMatch = true;
-    this.cinemaState = null;
+    this.remotePoses.clear();
     this.menu.hide();
     this.localPlayerIndex = localIdx;
     this.spec = createTableSpec(cfg.gameMode);
     this.balls = cloneBalls(balls);
     this.undoStack = [];
     this.aiTimeline = null;
+    this.localApproach = null;
     this.strikeAnim = null;
     this.shotRecorder = null;
+    this.resetShotSimulationBuffers();
+    this.oppSnapshots = [];
     this.localStrikeThrust = 0;
     this.shotAnchorPos = null;
     this.shotAnchorAngle = 0;
+    this.currentMatchId = `m_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    this.currentMatchRecorded = false;
 
     this.matchState = createInitialMatchState(cfg);
     this.scene3d.setTableMode(cfg.gameMode);
-    await this.scene3d.setChampionsAsync(cfg.p1Champion, cfg.p2Champion);
+    await this.scene3d.setMatchPlayers(this.matchState.players.map(p=>p.champion),localIdx);
     this.scene3d.syncBalls(this.balls, this.spec);
 
     // Initial standing positions physically clear of the wooden table rails
     const spawns = getDefaultSpawnPositions(this.spec);
-    this.ctrl.syncWalkPose(spawns.p1.x, spawns.p1.z, 0, 0, -0.22);
+    const mySpawn = localIdx % 2 === 0 ? spawns.p1 : spawns.p2;
+    const otherSpawn = localIdx % 2 === 0 ? spawns.p2 : spawns.p1;
+    this.ctrl.syncWalkPose(mySpawn.x, mySpawn.z, 0, 0, -0.22);
     this.oppVisual = {
-      x: spawns.p2.x,
-      z: spawns.p2.z,
-      yaw: spawns.p2.yaw,
+      x: otherSpawn.x,
+      z: otherSpawn.z,
+      yaw: otherSpawn.yaw,
       speed: 0,
       mode: 'idle',
       pullback: 0,
@@ -709,21 +1056,29 @@ class BilliardsGameApp {
       elevationDeg: 5,
       aimAngle: Math.PI,
     };
+    this.remoteTip = { tipOffsetX: 0, tipOffsetY: 0 };
     this.oppTarget = {
-      x: spawns.p2.x,
-      z: spawns.p2.z,
-      yaw: spawns.p2.yaw,
+      x: otherSpawn.x,
+      z: otherSpawn.z,
+      yaw: otherSpawn.yaw,
       speed: 0,
       mode: 'idle',
       pullback: 0,
       elevationDeg: 5,
       aimAngle: Math.PI,
+      tipX: 0,
+      tipY: 0,
       receivedAt: 0,
     };
     this.lastSentAvatarMode = 'idle';
     this.postShotHoldTimer = 0;
     this.localEmote = null;
     this.oppEmote = null;
+    this.lastShotRecord = null;
+    this.activeReplay = null;
+    this.clockExtensionsUsed.clear();
+    this.shotClockRemaining = SHOT_CLOCK_SECONDS;
+    this.shotClockTurnKey = '';
     this.hud.setNetWarning('');
 
     // Initial break aim set ONCE on rack start; never hijacked afterward!
@@ -733,9 +1088,15 @@ class BilliardsGameApp {
     const t = targets.length > 0 ? this.balls.find((b) => b.id === targets[0]) : null;
     this.ctrl.aimAngle = cue && t ? Math.atan2(t.pos.z - cue.pos.z, t.pos.x - cue.pos.x) : 0;
 
-    // Auto-teleport straight to cue ball if it is our turn; otherwise start in Free Walk
+    // Walk into break stance if it is our turn (keep instant snap for ?showcase=1 debug URL)
     if (this.canLocalAct()) {
-      this.enterAimAtCueBall(true);
+      const isShowcase = new URLSearchParams(window.location.search).get('showcase') === '1';
+      if (isShowcase) {
+        this.enterAimAtCueBall(true);
+      } else {
+        this.scene3d.snapCamera();
+        this.beginLocalApproachToCueBall(false);
+      }
     } else {
       this.enterFreeWalk();
       this.scene3d.snapCamera();
@@ -744,6 +1105,7 @@ class BilliardsGameApp {
 
   private canLocalAct(): boolean {
     if (this.inMenu || !this.matchState || this.matchState.gameOver) return false;
+    if (this.activeReplay !== null) return false;
     if (this.postShotHoldTimer > 0) return false;
     if (this.matchState.phase !== 'aiming' && this.matchState.phase !== 'ballPlacement') return false;
     if (this.strikeAnim?.active) return false;
@@ -757,6 +1119,8 @@ class BilliardsGameApp {
   }
 
   private enterAimAtCueBall(snap = true) {
+    this.localEmote = null;
+    this.localApproach = null;
     this.shotAnchorPos = null;
     this.ctrl.clearMovementInputs();
     this.ctrl.setCameraMode('aim');
@@ -767,13 +1131,152 @@ class BilliardsGameApp {
   }
 
   private enterFreeWalk() {
-    this.ctrl.clearMovementInputs();
+    this.localApproach = null;
     this.ctrl.setCameraMode('walk');
     this.refreshHUD();
   }
 
+  private pickNearestLegalAimAngle(cuePos: { x: number; z: number }): number {
+    const cueId = getActiveCueBallId(this.matchState);
+    const legalIds = getLegalTargetBallIds(this.matchState, this.balls, this.localPlayerIndex);
+    let bestBall: BallState | null = null;
+    let bestDist = Infinity;
+    for (const id of legalIds) {
+      if (id === cueId) continue;
+      const b = this.balls.find((item) => item.id === id && !item.pocketed);
+      if (!b) continue;
+      const d = Math.hypot(b.pos.x - cuePos.x, b.pos.z - cuePos.z);
+      if (d < bestDist) {
+        bestDist = d;
+        bestBall = b;
+      }
+    }
+    return bestBall
+      ? Math.atan2(bestBall.pos.z - cuePos.z, bestBall.pos.x - cuePos.x)
+      : this.ctrl.aimAngle;
+  }
+
+  private beginLocalApproachToCueBall(autoPickTarget = true) {
+    this.shotAnchorPos = null;
+    this.ctrl.clearMovementInputs();
+    if (!this.matchState || this.matchState.gameOver || !this.canLocalAct()) return;
+
+    if (this.matchState.ballInHand) {
+      this.localApproach = null;
+      this.ctrl.setCameraMode('aim');
+      this.refreshHUD();
+      return;
+    }
+
+    const cueId = getActiveCueBallId(this.matchState);
+    const cue = this.balls.find((b) => b.id === cueId);
+    if (!cue || cue.pocketed) {
+      this.enterAimAtCueBall(false);
+      return;
+    }
+
+    if (autoPickTarget) {
+      this.ctrl.aimAngle = this.pickNearestLegalAimAngle(cue.pos);
+    }
+
+    const oppPos =
+      this.matchState.matchMode === 'practice'
+        ? null
+        : { x: this.oppVisual.x, z: this.oppVisual.z };
+    const stand = computeStandingPosBehindCueBall(cue.pos, this.ctrl.aimAngle, this.spec, oppPos);
+    const directDist = Math.hypot(stand.x - this.ctrl.walkX, stand.z - this.ctrl.walkZ);
+
+    if (directDist < 0.24) {
+      this.ctrl.walkX = stand.x;
+      this.ctrl.walkZ = stand.z;
+      this.ctrl.walkYaw = stand.yaw;
+      this.ctrl.walkSpeed = 0;
+      this.enterAimAtCueBall(false);
+      return;
+    }
+
+    const startPt = { x: this.ctrl.walkX, z: this.ctrl.walkZ };
+    const route = computeTableSafeWalkWaypoints(startPt, stand, this.spec, oppPos ?? undefined);
+    let pathLen = 0;
+    let prev = startPt;
+    for (const wp of route) {
+      pathLen += Math.hypot(wp.x - prev.x, wp.z - prev.z);
+      prev = wp;
+    }
+    pathLen += Math.hypot(stand.x - prev.x, stand.z - prev.z);
+
+    // Keep short walks natural (~0.7-1.1s at 2.05m/s) and cap full-table walks within ~1.48s
+    const speedScale = Math.max(1.0, Math.min(2.45, pathLen / (2.05 * 1.42)));
+
+    this.localApproach = {
+      walk: {
+        route,
+        stand,
+        spectator: oppPos ?? { x: 99, z: 99 },
+      },
+      actor: {
+        x: this.ctrl.walkX,
+        z: this.ctrl.walkZ,
+        yaw: this.ctrl.walkYaw,
+        speed: 0,
+        mode: 'walk',
+      },
+      speedScale,
+      elapsed: 0,
+      maxDuration: 1.55,
+    };
+    this.ctrl.setCameraMode('aim');
+    this.refreshHUD();
+  }
+
+  private finishLocalApproachImmediate() {
+    if (!this.localApproach) return;
+    const stand = this.localApproach.walk.stand;
+    this.localApproach = null;
+    this.ctrl.walkX = stand.x;
+    this.ctrl.walkZ = stand.z;
+    this.ctrl.walkYaw = stand.yaw;
+    this.ctrl.walkSpeed = 0;
+    this.refreshHUD();
+  }
+
+  private updateLocalApproach(dt: number) {
+    const ap = this.localApproach;
+    if (!ap) return;
+    if (this.inMenu || !this.matchState || !this.canLocalAct() || this.matchState.ballInHand) {
+      this.localApproach = null;
+      this.ctrl.walkSpeed = 0;
+      return;
+    }
+
+    ap.elapsed += dt;
+    const oppPos =
+      this.matchState.matchMode === 'practice'
+        ? null
+        : { x: this.oppVisual.x, z: this.oppVisual.z };
+    const arrived = advanceAIWalk(ap.walk, ap.actor, oppPos, this.spec, dt, ap.speedScale);
+    this.ctrl.walkX = ap.actor.x;
+    this.ctrl.walkZ = ap.actor.z;
+    this.ctrl.walkYaw = ap.actor.yaw;
+    this.ctrl.walkSpeed = ap.actor.speed;
+    if (ap.actor.speed > 0.25 && !this.paused) {
+      this.sound.playFootstep();
+    }
+
+    if (arrived || ap.elapsed >= ap.maxDuration) {
+      this.finishLocalApproachImmediate();
+    }
+  }
+
   private toggleLookAroundInTurn() {
     if (!this.canLocalAct()) return;
+    if (this.localApproach) {
+      // Pressing F while auto-walking switches straight into manual walk from current stride position
+      this.localApproach = null;
+      this.ctrl.walkSpeed = 0;
+      this.enterFreeWalk();
+      return;
+    }
     if (this.ctrl.cameraMode === 'aim') {
       const cueId = getActiveCueBallId(this.matchState);
       const cue = this.balls.find((b) => b.id === cueId);
@@ -791,13 +1294,14 @@ class BilliardsGameApp {
       this.ctrl.syncWalkPose(stand.x, stand.z, 0, 0, -0.24);
       this.enterFreeWalk();
     } else {
-      // Tele straight back to cue ball in Aim mode!
-      this.enterAimAtCueBall(true);
+      // Walk back around the table rails to the cue ball (instant aim on touch/drag)
+      this.beginLocalApproachToCueBall(false);
     }
   }
 
   private chalkCue() {
     if (!this.matchState) return;
+    this.finishLocalApproachImmediate();
     this.matchState.chalkRemaining = 10;
     this.sound.playChalk();
     const cueId = getActiveCueBallId(this.matchState);
@@ -836,7 +1340,7 @@ class BilliardsGameApp {
       this.net.send({ type: 'place_cue_ball', x, z });
     }
     if (this.canLocalAct()) {
-      this.enterAimAtCueBall(true);
+      this.beginLocalApproachToCueBall(true);
     } else {
       this.refreshHUD();
     }
@@ -856,6 +1360,7 @@ class BilliardsGameApp {
 
   private triggerLocalShot(power: number) {
     if (!this.canLocalAct() || this.matchState.ballInHand) return;
+    this.finishLocalApproachImmediate();
     try {
       this.sound.unlock();
     } catch {
@@ -886,21 +1391,254 @@ class BilliardsGameApp {
       if (this.undoStack.length > 12) this.undoStack.shift();
     }
 
+    const shotId = ++this.shotSeq;
     if (this.matchState.matchMode === 'online') {
       this.lastLiveBallsRecvSeq = 0;
+      const impactMs = Math.round(strokeImpactTime(params.power) * 1000);
+      const strikeAtMs = this.net.getServerNow() + impactMs;
       this.net.send({
         type: 'take_shot',
+        shotId,
+        strikeAtMs,
+        shooterIndex: this.localPlayerIndex,
         params,
         ballsBefore: cloneBalls(this.balls),
       });
     }
 
-    this.beginShotAnimation(params, true);
+    this.beginShotAnimation(params, true, shotId, 1.0, 0);
     this.refreshHUD();
   }
 
-  private beginShotAnimation(params: ShotParams, shooterIsLocal: boolean) {
+  private resetShotSimulationBuffers() {
+    this.physAccumulator = 0;
+    this.prevSimBalls = null;
+    this.currentShotTick = 0;
+    this.shotTickHistory.clear();
+    this.ballVisualOffsets.clear();
+  }
+
+  private syncPrevSimBallsInPlace() {
+    if (!this.prevSimBalls || this.prevSimBalls.length !== this.balls.length) {
+      this.prevSimBalls = cloneBalls(this.balls);
+      return;
+    }
+    for (let i = 0; i < this.balls.length; i++) {
+      const src = this.balls[i];
+      const dst = this.prevSimBalls[i];
+      dst.id = src.id;
+      dst.pocketed = src.pocketed;
+      dst.pocketIndex = src.pocketIndex;
+      dst.inAir = src.inAir;
+      dst.pos.x = src.pos.x;
+      dst.pos.y = src.pos.y;
+      dst.pos.z = src.pos.z;
+      dst.quat.x = src.quat.x;
+      dst.quat.y = src.quat.y;
+      dst.quat.z = src.quat.z;
+      dst.quat.w = src.quat.w;
+    }
+  }
+
+  private recordShotTickSnapshot(tick: number) {
+    this.shotTickHistory.set(
+      tick,
+      this.balls.map((b) => ({
+        id: b.id,
+        x: b.pos.x,
+        y: b.pos.y,
+        z: b.pos.z,
+        pocketed: b.pocketed,
+      }))
+    );
+    if (this.shotTickHistory.size > 140) {
+      const cutoff = tick - 128;
+      for (const k of this.shotTickHistory.keys()) {
+        if (k < cutoff) this.shotTickHistory.delete(k);
+      }
+    }
+  }
+
+  private applyLiveBallTuplesToState(tuples: LiveBallTuple[]) {
+    const byId = new Map(this.balls.map((b) => [b.id, b]));
+    for (const tup of tuples) {
+      const [id, x, y, z, vx, vy, vz, wx, wy, wz, qx, qy, qz, qw, flags] = tup;
+      const b = byId.get(id);
+      if (!b) continue;
+      b.pos.x = x;
+      b.pos.y = y;
+      b.pos.z = z;
+      b.vel.x = vx;
+      b.vel.y = vy;
+      b.vel.z = vz;
+      b.omega.x = wx;
+      b.omega.y = wy;
+      b.omega.z = wz;
+      b.quat.x = qx;
+      b.quat.y = qy;
+      b.quat.z = qz;
+      b.quat.w = qw;
+      b.pocketed = (flags & 1) !== 0;
+      b.inAir = (flags & 2) !== 0;
+      b.pocketIndex = b.pocketed ? Math.max(0, (flags >> 2) - 1) : -1;
+    }
+  }
+
+  /**
+   * Compares Host's authoritative keyframe at `hostTick` against Guest's recorded
+   * history at the EXACT same `hostTick`. Eliminates latency-induced rubber-banding
+   * completely while correcting any rare cross-CPU float drift via rewind + fast-forward.
+   */
+  private reconcileGuestLiveBalls(hostTick: number, tuples: LiveBallTuple[]) {
+    const hist = this.shotTickHistory.get(hostTick);
+    if (hist) {
+      const histById = new Map(hist.map((h) => [h.id, h]));
+      let maxErr = 0;
+      let pocketMismatch = false;
+      for (const tup of tuples) {
+        const h = histById.get(tup[0]);
+        if (!h) continue;
+        const pk = (tup[14] & 1) !== 0;
+        if (pk !== h.pocketed) {
+          pocketMismatch = true;
+          break;
+        }
+        const err = Math.hypot(tup[1] - h.x, tup[3] - h.z);
+        if (err > maxErr) maxErr = err;
+      }
+
+      // Trajectory matches within 2.5mm at the exact same tick -> touch NOTHING!
+      if (!pocketMismatch && maxErr < 0.0025) {
+        return;
+      }
+
+      // Rare cross-CPU floating-point divergence -> rewind to hostTick & fast-forward back to currentShotTick
+      const oldPos = new Map(
+        this.balls.map((b) => {
+          const prevOff = this.ballVisualOffsets.get(b.id);
+          return [
+            b.id,
+            {
+              x: b.pos.x + (prevOff?.x ?? 0),
+              z: b.pos.z + (prevOff?.z ?? 0),
+              pocketed: b.pocketed,
+            },
+          ];
+        })
+      );
+
+      this.applyLiveBallTuplesToState(tuples);
+      this.recordShotTickSnapshot(hostTick);
+      this.syncPrevSimBallsInPlace();
+
+      const targetTick = Math.max(hostTick, this.currentShotTick);
+      const catchup = Math.min(128, targetTick - hostTick);
+      for (let s = 1; s <= catchup; s++) {
+        this.syncPrevSimBallsInPlace();
+        stepPhysicsSubstep(this.balls, this.spec);
+        this.recordShotTickSnapshot(hostTick + s);
+      }
+      this.currentShotTick = hostTick + catchup;
+
+      for (const b of this.balls) {
+        const old = oldPos.get(b.id);
+        if (!old || old.pocketed !== b.pocketed) {
+          this.ballVisualOffsets.delete(b.id);
+          continue;
+        }
+        const dx = old.x - b.pos.x;
+        const dz = old.z - b.pos.z;
+        const d = Math.hypot(dx, dz);
+        if (d > 0.001 && d < 0.22) {
+          this.ballVisualOffsets.set(b.id, { x: dx, z: dz });
+        } else {
+          this.ballVisualOffsets.delete(b.id);
+        }
+      }
+      return;
+    }
+
+    // If Guest fell behind Host (e.g. background tab throttle), jump cleanly to Host's latest tick
+    if (hostTick > this.currentShotTick) {
+      const oldPos = new Map(this.balls.map((b) => [b.id, { x: b.pos.x, z: b.pos.z, pocketed: b.pocketed }]));
+      this.applyLiveBallTuplesToState(tuples);
+      this.currentShotTick = hostTick;
+      this.physAccumulator = 0;
+      this.syncPrevSimBallsInPlace();
+      this.recordShotTickSnapshot(hostTick);
+      for (const b of this.balls) {
+        const old = oldPos.get(b.id);
+        if (old && old.pocketed === b.pocketed) {
+          const dx = old.x - b.pos.x;
+          const dz = old.z - b.pos.z;
+          const d = Math.hypot(dx, dz);
+          if (d > 0.001 && d < 0.18) {
+            this.ballVisualOffsets.set(b.id, { x: dx, z: dz });
+          }
+        }
+      }
+    }
+  }
+
+  private applyShotImpactOnce(sa: NonNullable<BilliardsGameApp['strikeAnim']>) {
+    if (sa.applied) return;
+    sa.applied = true;
+    this.resetShotSimulationBuffers();
+
+    const p = sa.params;
+    const { miscued } = applyCueStrike(this.balls, this.spec, p);
+    this.shotRecorder = new ShotRecorder(p.cueBallId, miscued);
+    this.matchState.phase = 'simulating';
+    this.syncPrevSimBallsInPlace();
+    this.recordShotTickSnapshot(0);
+    this.lastLiveBallsSentAt = 0;
+
+    try {
+      this.sound.playCueStrike(p.power, miscued);
+    } catch {
+      // never let audio failure interrupt shot simulation
+    }
+    const cue = this.balls.find((b) => b.id === p.cueBallId);
+    if (cue) {
+      this.scene3d.spawnChalkPuff(
+        cue.pos.x,
+        cue.pos.y,
+        cue.pos.z,
+        miscued ? '#ef4444' : '#7dd3fc',
+        miscued ? 18 : 8
+      );
+    }
+
+    if (sa.catchupTicks > 0) {
+      const isOnlineGuest =
+        this.matchState.matchMode === 'online' && this.net.getRole() === 'guest';
+      for (let s = 0; s < sa.catchupTicks; s++) {
+        this.syncPrevSimBallsInPlace();
+        stepPhysicsSubstep(this.balls, this.spec, isOnlineGuest ? undefined : this.shotRecorder);
+        this.currentShotTick += 1;
+        this.recordShotTickSnapshot(this.currentShotTick);
+        if (!isOnlineGuest && !areBallsMoving(this.balls)) break;
+      }
+    }
+
+    this.refreshHUD();
+  }
+
+  private beginShotAnimation(
+    params: ShotParams,
+    shooterIsLocal: boolean,
+    shotId = ++this.shotSeq,
+    timeScale = 1.0,
+    catchupTicks = 0
+  ) {
+    this.activeShotId = shotId;
+    this.stopInstantReplay(true);
     this.ballsBeforeShot = cloneBalls(this.balls);
+    this.lastShotRecord = {
+      ballsBefore: cloneBalls(this.balls),
+      params: structuredClone(params),
+    };
+    this.resetShotSimulationBuffers();
     this.matchState.liveCueCushions = 0;
     this.matchState.liveHitBalls = [];
 
@@ -927,17 +1665,23 @@ class BilliardsGameApp {
       }
     }
 
+    const ball = this.balls.find((b) => b.id === params.cueBallId);
+    if (!ball) return;
+    const startTimer = catchupTicks > 0 ? strokeImpactTime(params.power) : 0;
     this.strikeAnim = {
       active: true,
+      shotId,
       shooterIsLocal,
       params,
-      timer: 0,
-      backswingDur: 0.24,
-      thrustDur: 0.11,
-      followDur: 0.16,
-      maxPullback: Math.max(0.28, params.power * 0.95),
+      timer: startTimer,
+      timeScale,
+      catchupTicks,
+      anchor: { pos: { ...ball.pos }, radius: ball.radius },
       applied: false,
     };
+    if (catchupTicks > 0) {
+      this.applyShotImpactOnce(this.strikeAnim);
+    }
   }
 
   private startAITurnIfNeeded() {
@@ -964,23 +1708,13 @@ class BilliardsGameApp {
     const plannedShot = computeAIShot(this.matchState, this.balls, this.spec);
     const cueId = getActiveCueBallId(this.matchState);
     const cue = this.balls.find((b) => b.id === cueId) ?? this.balls[0];
-    const stand = computeStandingPosBehindCueBall(cue.pos, plannedShot.aimAngle, this.spec, {
-      x: this.ctrl.walkX,
-      z: this.ctrl.walkZ,
-    });
-    const waypoints = computeTableSafeWalkWaypoints(
-      { x: this.oppVisual.x, z: this.oppVisual.z },
-      { x: stand.x, z: stand.z },
-      this.spec
-    );
-
+    const stand = computeStandingPosBehindCueBall(cue.pos, plannedShot.aimAngle, this.spec);
+    const spectator = { x: this.ctrl.walkX, z: this.ctrl.walkZ };
+    const route = computeTableSafeWalkWaypoints(this.oppVisual, stand, this.spec, spectator);
     this.aiTimeline = {
       stage: 'walking',
       timer: 0,
-      waypoints,
-      waypointIdx: 0,
-      targetX: stand.x,
-      targetZ: stand.z,
+      walk: { route, stand, spectator },
       plannedShot,
     };
   }
@@ -989,21 +1723,9 @@ class BilliardsGameApp {
     const tl = this.aiTimeline;
     if (!tl || !tl.plannedShot) return;
     const shot: ShotParams = tl.plannedShot;
-    const dirX = Math.cos(shot.aimAngle);
-    const dirZ = Math.sin(shot.aimAngle);
-
     if (tl.stage === 'walking') {
-      const wp = tl.waypoints[tl.waypointIdx] ?? { x: tl.targetX, z: tl.targetZ };
-      const isFinalWp = tl.waypointIdx >= tl.waypoints.length - 1;
-      const dx = wp.x - this.oppVisual.x;
-      const dz = wp.z - this.oppVisual.z;
-      const dist = Math.hypot(dx, dz);
-
-      if ((dist < 0.14 && isFinalWp) || tl.timer > 5.0) {
-        const finalSafe = clampAvatarPosition(tl.targetX, tl.targetZ, this.spec);
-        this.oppVisual.x = finalSafe.x;
-        this.oppVisual.z = finalSafe.z;
-        this.oppVisual.yaw = Math.atan2(-dirX, -dirZ);
+      const spectator = { x: this.ctrl.walkX, z: this.ctrl.walkZ };
+      if (advanceAIWalk(tl.walk, this.oppVisual, spectator, this.spec, dt)) {
         this.oppVisual.speed = 0;
         this.oppVisual.mode = 'aim';
         this.oppVisual.aimAngle = shot.aimAngle;
@@ -1012,196 +1734,264 @@ class BilliardsGameApp {
         tl.timer = 0;
         this.matchState.statusBanner = `${this.matchState.players[1].name} đang vào thế ngắm...`;
         this.refreshHUD();
-      } else if (dist < 0.22 && !isFinalWp) {
-        tl.waypointIdx += 1;
-      } else {
-        tl.timer += dt;
-        const speed = 2.05;
-        const step = Math.min(dist, speed * dt);
-        const rawX = this.oppVisual.x + (dx / Math.max(1e-4, dist)) * step;
-        const rawZ = this.oppVisual.z + (dz / Math.max(1e-4, dist)) * step;
-        const safe = clampAvatarPosition(rawX, rawZ, this.spec, {
-          otherPos: { x: this.ctrl.walkX, z: this.ctrl.walkZ },
-        });
-        const moveDx = safe.x - this.oppVisual.x;
-        const moveDz = safe.z - this.oppVisual.z;
-        if (Math.hypot(moveDx, moveDz) > 1e-4) {
-          this.oppVisual.yaw = Math.atan2(-moveDx, -moveDz);
-        }
-        this.oppVisual.x = safe.x;
-        this.oppVisual.z = safe.z;
-        this.oppVisual.speed = speed;
-        this.oppVisual.mode = 'walk';
       }
     } else if (tl.stage === 'aiming') {
       tl.timer += dt;
       this.oppVisual.mode = 'aim';
-      this.oppVisual.pullback = (Math.sin(tl.timer * 5.0) * 0.5 + 0.5) * 0.25;
+      this.oppVisual.pullback = 0.23 * Math.sin(Math.PI * Math.min(1, tl.timer / 0.95)) ** 2;
       if (tl.timer >= 0.95) {
-        tl.stage = 'pulling';
-        tl.timer = 0;
-      }
-    } else if (tl.stage === 'pulling') {
-      tl.timer += dt;
-      this.oppVisual.pullback = Math.min(0.9, tl.timer / 0.3);
-      if (tl.timer >= 0.3) {
         this.aiTimeline = null;
         this.beginShotAnimation(shot, false);
       }
     }
   }
 
-  private refreshHUD() {
+  private sendQuickChat(rawText: string) {
     if (this.inMenu || !this.matchState) return;
-    this.hud.render(this.matchState, this.canLocalAct(), this.balls);
+    const now = performance.now();
+    if (now - this.lastQuickChatAt < 1400) return;
+    this.lastQuickChatAt = now;
+    const text = rawText.trim().slice(0, 80);
+    if (!text) return;
+    const localName = this.matchState.players[this.localPlayerIndex]?.name || 'Bạn';
+    this.hud.showNoticeToast(`${localName}: ${text}`);
+    if (this.matchState.matchMode === 'online' && this.net.isConnected()) {
+      this.net.send({ type: 'chat_ping', text });
+    }
+    this.refreshHUD();
   }
 
-  private initCinemaReel() {
-    const spawns = getDefaultSpawnPositions(this.spec);
-    const shot: ShotParams = {
-      cueBallId: 0,
-      aimAngle: 0.04,
-      elevationDeg: 5,
-      tipOffsetX: 0,
-      tipOffsetY: -0.15,
-      power: 0.84,
-      chalked: true,
-      autoChalk: true,
-    };
-    const cue = this.balls.find((b) => b.id === 0) ?? this.balls[0];
-    const stand = computeStandingPosBehindCueBall(cue.pos, shot.aimAngle, this.spec);
-    this.cinemaState = {
-      stage: 'aiming',
-      shooterIdx: 0,
-      timer: 0,
-      shot,
-      pullback: 0,
-      strikeThrust: 0,
-      applied: false,
-      p1: { x: stand.x, z: stand.z, yaw: stand.yaw },
-      p2: { x: spawns.p2.x, z: spawns.p2.z, yaw: spawns.p2.yaw },
-    };
+  private extendShotClock() {
+    if (this.inMenu || !this.matchState || this.matchState.gameOver) return;
+    if (this.matchState.matchMode === 'practice') return;
+    const seat = this.localPlayerIndex;
+    if (this.matchState.activePlayerIndex !== seat || this.clockExtensionsUsed.has(seat)) return;
+    if (this.matchState.phase !== 'aiming' && this.matchState.phase !== 'ballPlacement') return;
+    this.clockExtensionsUsed.add(seat);
+    this.shotClockRemaining = Math.min(90, this.shotClockRemaining + SHOT_CLOCK_EXTENSION_SECONDS);
+    if (this.matchState.matchMode === 'online' && this.net.isConnected()) {
+      this.net.send({ type: 'shot_clock_extend', seat });
+    }
+    this.hud.showNoticeToast('Đã cộng thêm +15 giây');
+    this.pushHudTelemetry();
   }
 
-  private planNextCinemaShot(shooterIdx: 0 | 1) {
-    const cue = this.balls.find((b) => b.id === 0);
-    const aliveObjs = this.balls.filter((b) => b.id !== 0 && !b.pocketed);
-    if (!cue || cue.pocketed || aliveObjs.length < 3) {
-      this.balls = createInitialBalls('pool8', this.spec);
+  private canStartReplay(): boolean {
+    if (this.inMenu || !this.matchState || this.matchState.gameOver) return false;
+    if (!this.lastShotRecord || this.strikeAnim?.active) return false;
+    if (this.matchState.phase === 'simulating') return false;
+    return true;
+  }
+
+  private toggleInstantReplay() {
+    if (this.activeReplay) {
+      this.stopInstantReplay(true);
+      this.refreshHUD();
+      return;
+    }
+    if (!this.canStartReplay() || !this.lastShotRecord) return;
+    const replayBalls = cloneBalls(this.lastShotRecord.ballsBefore);
+    applyCueStrike(replayBalls, this.spec, this.lastShotRecord.params);
+    this.activeReplay = {
+      savedLiveBalls: cloneBalls(this.balls),
+      balls: replayBalls,
+      prevBalls: cloneBalls(replayBalls),
+      accumulator: 0,
+      speed: 0.5,
+      holdTimer: 0,
+    };
+    this.scene3d.syncBalls(this.activeReplay.balls, this.spec);
+    this.refreshHUD();
+  }
+
+  private setInstantReplaySpeed(speed: 0.5 | 1) {
+    if (!this.activeReplay) return;
+    this.activeReplay.speed = speed;
+    this.refreshHUD();
+  }
+
+  private stopInstantReplay(restoreBalls: boolean) {
+    if (!this.activeReplay) return;
+    const saved = this.activeReplay.savedLiveBalls;
+    this.activeReplay = null;
+    if (restoreBalls) {
+      this.balls = saved;
       this.scene3d.syncBalls(this.balls, this.spec);
     }
-    const fakeState = createInitialMatchState({
-      ...this.menu.config,
-      gameMode: 'pool8',
-      matchMode: 'ai',
-      aiDifficulty: 'pro',
-    });
-    const nextShot = computeAIShot(fakeState, this.balls, this.spec);
-    const cueNow = this.balls.find((b) => b.id === 0) ?? this.balls[0];
-    const other = shooterIdx === 0 ? this.cinemaState?.p2 : this.cinemaState?.p1;
-    const stand = computeStandingPosBehindCueBall(cueNow.pos, nextShot.aimAngle, this.spec, other ?? null);
-    const spawns = getDefaultSpawnPositions(this.spec);
-    const restSpot = shooterIdx === 0 ? spawns.p2 : spawns.p1;
-    const idleStand = clampAvatarPosition(restSpot.x, restSpot.z, this.spec, { otherPos: stand });
-    const idleYaw = Math.atan2(idleStand.x, idleStand.z);
-
-    this.cinemaState = {
-      stage: 'aiming',
-      shooterIdx,
-      timer: 0,
-      shot: nextShot,
-      pullback: 0,
-      strikeThrust: 0,
-      applied: false,
-      p1: shooterIdx === 0 ? { x: stand.x, z: stand.z, yaw: stand.yaw } : { x: idleStand.x, z: idleStand.z, yaw: idleYaw },
-      p2: shooterIdx === 1 ? { x: stand.x, z: stand.z, yaw: stand.yaw } : { x: idleStand.x, z: idleStand.z, yaw: idleYaw },
-    };
   }
 
-  private updateMenuCinematic(dt: number) {
-    if (!this.hasStartedAnyMatch) {
-      if (!this.cinemaState) this.initCinemaReel();
-      const cs = this.cinemaState!;
-      cs.timer += dt;
+  private updateInstantReplay(dt: number) {
+    const rep = this.activeReplay;
+    if (!rep) return;
 
-      if (cs.stage === 'aiming') {
-        cs.pullback = Math.sin(cs.timer * 3.4) * 0.14 + 0.14;
-        cs.strikeThrust = 0;
-        if (cs.timer >= 1.9) {
-          cs.stage = 'shooting';
-          cs.timer = 0;
-        }
-      } else if (cs.stage === 'shooting') {
-        if (cs.timer < 0.28) {
-          const u = cs.timer / 0.28;
-          cs.pullback = 0.85 * (1 - Math.pow(1 - u, 2));
-        } else if (cs.timer < 0.40) {
-          const u = (cs.timer - 0.28) / 0.12;
-          cs.pullback = 0.85 * (1 - u);
-          cs.strikeThrust = u;
-        } else {
-          if (!cs.applied) {
-            cs.applied = true;
-            applyCueStrike(this.balls, this.spec, cs.shot);
-            const cue = this.balls.find((b) => b.id === 0);
-            if (cue) {
-              this.scene3d.spawnChalkPuff(cue.pos.x, cue.pos.y, cue.pos.z, '#e4e4e7', 8);
-            }
-          }
-          const u = Math.min(1, (cs.timer - 0.40) / 0.25);
-          cs.pullback = 0;
-          cs.strikeThrust = 1 - u;
-          if (cs.timer >= 0.65) {
-            cs.stage = 'simulating';
-            cs.timer = 0;
-          }
-        }
-      } else if (cs.stage === 'simulating') {
-        stepPhysics(this.balls, this.spec, dt);
-        this.scene3d.syncBalls(this.balls, this.spec);
-        if (!areBallsMoving(this.balls) || cs.timer > 8.5) {
-          cs.stage = 'pause';
-          cs.timer = 0;
-        }
-      } else {
-        if (cs.timer >= 1.1) {
-          this.planNextCinemaShot(cs.shooterIdx === 0 ? 1 : 0);
-        }
+    // Auto-exit replay if local online player is running low on shot clock
+    if (
+      this.matchState?.matchMode === 'online' &&
+      this.matchState.activePlayerIndex === this.localPlayerIndex &&
+      this.shotClockRemaining <= 8
+    ) {
+      this.stopInstantReplay(true);
+      this.refreshHUD();
+      return;
+    }
+
+    if (rep.holdTimer > 0) {
+      rep.holdTimer -= dt;
+      if (rep.holdTimer <= 0) {
+        this.stopInstantReplay(true);
+        this.refreshHUD();
       }
+      return;
+    }
 
-      const csNow = this.cinemaState!;
-      this.scene3d.setAvatarShowcasePair({
-        p1: {
-          x: csNow.p1.x,
-          z: csNow.p1.z,
-          yaw: csNow.p1.yaw,
-          speed: 0,
-          mode: csNow.shooterIdx === 0 && csNow.stage !== 'pause' ? 'aim' : 'idle',
-          pullback: csNow.shooterIdx === 0 ? csNow.pullback : 0,
-          strikeThrust: csNow.shooterIdx === 0 ? csNow.strikeThrust : 0,
-          elevationDeg: csNow.shot.elevationDeg,
-        },
-        p2: {
-          x: csNow.p2.x,
-          z: csNow.p2.z,
-          yaw: csNow.p2.yaw,
-          speed: 0,
-          mode: csNow.shooterIdx === 1 && csNow.stage !== 'pause' ? 'aim' : 'idle',
-          pullback: csNow.shooterIdx === 1 ? csNow.pullback : 0,
-          strikeThrust: csNow.shooterIdx === 1 ? csNow.strikeThrust : 0,
-          elevationDeg: csNow.shot.elevationDeg,
-        },
-        time: this.totalTime,
-        dt,
+    rep.accumulator = Math.min(0.05, rep.accumulator + dt * rep.speed);
+    while (rep.accumulator >= FIXED_PHYSICS_DT) {
+      rep.accumulator -= FIXED_PHYSICS_DT;
+      for (let i = 0; i < rep.balls.length; i++) {
+        const src = rep.balls[i];
+        const dst = rep.prevBalls[i];
+        dst.pos.x = src.pos.x;
+        dst.pos.y = src.pos.y;
+        dst.pos.z = src.pos.z;
+        dst.quat.x = src.quat.x;
+        dst.quat.y = src.quat.y;
+        dst.quat.z = src.quat.z;
+        dst.quat.w = src.quat.w;
+        dst.pocketed = src.pocketed;
+      }
+      stepPhysicsSubstep(rep.balls, this.spec);
+      if (!areBallsMoving(rep.balls)) {
+        rep.accumulator = 0;
+        rep.holdTimer = 0.65;
+        break;
+      }
+    }
+
+    const alpha = Math.min(1, rep.accumulator / FIXED_PHYSICS_DT);
+    this.scene3d.syncBalls(rep.balls, this.spec, rep.prevBalls, alpha);
+  }
+
+  private updateShotClock(dt: number) {
+    if (this.inMenu || !this.matchState || this.matchState.gameOver) return;
+    if (this.matchState.matchMode === 'practice') return;
+
+    const turnKey = `${this.matchState.turnNumber}:${this.matchState.shotCount}:${this.matchState.activePlayerIndex}`;
+    if (turnKey !== this.shotClockTurnKey) {
+      this.shotClockTurnKey = turnKey;
+      this.shotClockRemaining = SHOT_CLOCK_SECONDS;
+    }
+
+    // Freeze 45s Shot Clock during the <=1.55s perimeter walk into stance so player loses 0s
+    const localWalkingIn = this.localApproach !== null && this.localApproach.elapsed < 1.6;
+    const ticking =
+      !this.strikeAnim?.active &&
+      !localWalkingIn &&
+      (this.matchState.phase === 'aiming' ||
+        this.matchState.phase === 'ballPlacement' ||
+        this.matchState.phase === 'aiThinking');
+    if (!ticking) return;
+
+    this.shotClockRemaining = Math.max(0, this.shotClockRemaining - dt);
+    if (this.shotClockRemaining > 0) return;
+
+    // Authoritative turn-timeout enforcement (local in AI mode, Host in Online mode)
+    const isAuthority =
+      this.matchState.matchMode === 'ai' ||
+      (this.matchState.matchMode === 'online' && this.net.getRole() === 'host');
+    if (!isAuthority) return;
+
+    this.stopInstantReplay(true);
+    this.aiTimeline = null;
+    const timedOutIdx = this.matchState.activePlayerIndex;
+    const timedOutPlayer = this.matchState.players[timedOutIdx];
+    if (timedOutPlayer) {
+      timedOutPlayer.fouls += 1;
+      timedOutPlayer.currentRun = 0;
+    }
+    const nextIdx = (timedOutIdx + 1) % this.matchState.players.length;
+    this.matchState.activePlayerIndex = nextIdx;
+    this.matchState.turnNumber += 1;
+    const isCarom = this.matchState.gameMode === 'carom3c' || this.matchState.gameMode === 'libre';
+    this.matchState.ballInHand = !isCarom;
+    this.matchState.ballInHandBehindHeadString = false;
+    this.matchState.isBreakShot = false;
+    this.matchState.phase = !isCarom ? 'ballPlacement' : 'aiming';
+    this.matchState.statusBanner = `Hết 45s ra cơ — Chuyển lượt sang ${this.matchState.players[nextIdx]?.name || 'cơ thủ kế'}`;
+    this.shotClockTurnKey = `${this.matchState.turnNumber}:${this.matchState.shotCount}:${nextIdx}`;
+    this.shotClockRemaining = SHOT_CLOCK_SECONDS;
+
+    if (this.matchState.matchMode === 'online' && this.net.getRole() === 'host') {
+      this.net.send({
+        type: 'sync_after_shot',
+        shotId: ++this.shotSeq,
+        totalTicks: 0,
+        balls: cloneBalls(this.balls),
+        match: this.matchState,
       });
     }
 
-    // Minecraft-style slow smooth panorama orbit around the billiards table with subtle cinematic elevation wave
-    const ang = this.totalTime * 0.14;
-    const elevWave = Math.sin(this.totalTime * 0.22);
-    const radiusX = 2.45 + 0.35 * Math.cos(this.totalTime * 0.18);
-    const radiusZ = 1.85 + 0.30 * Math.sin(this.totalTime * 0.18);
-    const camY = 1.42 + elevWave * 0.32;
+    this.startAITurnIfNeeded();
+    if (this.canLocalAct()) {
+      this.beginLocalApproachToCueBall(true);
+    } else {
+      this.enterFreeWalk();
+    }
+    this.hud.showNoticeToast(this.matchState.statusBanner);
+  }
+
+  private pushHudTelemetry() {
+    if (this.inMenu || !this.matchState) return;
+    const isPractice = this.matchState.matchMode === 'practice';
+    const isOnline = this.matchState.matchMode === 'online';
+    const canExtend =
+      !isPractice &&
+      !this.matchState.gameOver &&
+      this.matchState.activePlayerIndex === this.localPlayerIndex &&
+      !this.clockExtensionsUsed.has(this.localPlayerIndex) &&
+      (this.matchState.phase === 'aiming' || this.matchState.phase === 'ballPlacement');
+    this.hud.updateTelemetry({
+      pingMs: isOnline ? this.net.getPingMs() : 0,
+      isOnline,
+      shotClockSec: !isPractice && !this.matchState.gameOver ? this.shotClockRemaining : null,
+      canExtendClock: canExtend,
+      canReplay: this.canStartReplay(),
+      isReplaying: this.activeReplay !== null,
+      replaySpeed: this.activeReplay?.speed ?? 0.5,
+    });
+  }
+
+  private recordCompletedMatchIfAny() {
+    if (this.currentMatchRecorded || !this.matchState || !this.matchState.gameOver) return;
+    this.currentMatchRecorded = true;
+    const localPlayer = this.matchState.players[this.localPlayerIndex];
+    const won = this.matchState.winnerIndex === this.localPlayerIndex;
+    const highRun = localPlayer?.highRun ?? 0;
+    void this.profileMgr.recordMatchResult({
+      matchKey: this.currentMatchId || `m_${Date.now()}`,
+      matchMode: this.matchState.matchMode,
+      gameMode: this.matchState.gameMode,
+      won,
+      highRun,
+    });
+  }
+
+  private refreshHUD() {
+    if (this.inMenu || !this.matchState) return;
+    this.pushHudTelemetry();
+    this.hud.render(this.matchState, this.canLocalAct(), this.balls);
+  }
+
+  private focusSeat() {
+    const active = this.matchState.activePlayerIndex;
+    return active !== this.localPlayerIndex ? active : (active + 1) % this.matchState.players.length;
+  }
+
+  private updateMenuCinematic(dt:number) {
+    this.orbit += dt * .1 * this.menu.cameraSpeed;
+    const ang = this.orbit;
+    const radiusX = 2.8, radiusZ = 2.35;
+    const camY = 1.52 + Math.sin(ang*2)*.16;
+    this.scene3d.hideMatchPlayers();
     this.scene3d.setCinematicCamera(
       { x: Math.cos(ang) * radiusX, y: camY, z: Math.sin(ang) * radiusZ },
       { x: Math.sin(ang * 0.5) * 0.25, y: 0.84, z: 0 },
@@ -1215,7 +2005,9 @@ class BilliardsGameApp {
     if (this.paused) return;
 
     const now = performance.now();
-    const dt = Math.min(0.05, (now - this.lastFrameTime) / 1000);
+    const rawDt = (now - this.lastFrameTime) / 1000;
+    this.scene3d.recordFrameDelta(rawDt);
+    const dt = Math.min(0.05, rawDt);
     this.lastFrameTime = now;
     this.totalTime += dt;
 
@@ -1247,13 +2039,35 @@ class BilliardsGameApp {
     }
 
     this.ctrl.update(dt);
+    this.updateLocalApproach(dt);
+    // Stepping / moving immediately interrupts any active emote and transitions directly into walking
+    if (this.localEmote && (this.ctrl.walkSpeed > 0.06 || this.localApproach !== null)) {
+      this.localEmote = null;
+      this.lastNetSyncTime = 0;
+      if (this.localApproach === null && this.ctrl.cameraMode !== 'walk') {
+        this.enterFreeWalk();
+      }
+    }
     this.updateAI(dt);
+    this.updateShotClock(dt);
+    this.updateInstantReplay(dt);
+    if (this.totalTime - this.lastTelemetrySyncAt >= 0.25) {
+      this.lastTelemetrySyncAt = this.totalTime;
+      this.pushHudTelemetry();
+    }
 
-    if (this.localEmote) {
+    if (this.localEmote && !this.scene3d.emotePending(this.localEmote.id)) {
       this.localEmote.timer += dt;
       if (this.localEmote.timer >= this.localEmote.duration) this.localEmote = null;
     }
-    if (this.oppEmote) {
+    if (
+      this.oppEmote &&
+      ((this.oppVisual.mode === 'walk' && this.oppVisual.speed > 0.08) ||
+        (this.strikeAnim?.active && !this.strikeAnim.shooterIsLocal))
+    ) {
+      this.oppEmote = null;
+    }
+    if (this.oppEmote && !this.scene3d.emotePending(this.oppEmote.id)) {
       this.oppEmote.timer += dt;
       if (this.oppEmote.timer >= this.oppEmote.duration) this.oppEmote = null;
     }
@@ -1267,73 +2081,31 @@ class BilliardsGameApp {
 
     // 3-Phase Cue Stroke Animation (Backswing -> Thrust -> Follow-through)
     let animPullNorm = this.ctrl.pullbackNorm;
-    this.localStrikeThrust = Math.max(0, this.localStrikeThrust - dt * 2.2);
-    this.oppVisual.strikeThrust = Math.max(0, this.oppVisual.strikeThrust - dt * 2.2);
+    this.localStrikeThrust = 0;
+    this.oppVisual.strikeThrust = 0;
 
     if (this.strikeAnim && this.strikeAnim.active) {
       const sa = this.strikeAnim;
-      sa.timer += dt;
-      const totalDur = sa.backswingDur + sa.thrustDur + sa.followDur;
-
-      if (sa.timer < sa.backswingDur) {
-        // Phase 1: Smooth draw-back
-        const u = sa.timer / sa.backswingDur;
-        const p = sa.maxPullback * (1 - Math.pow(1 - u, 2));
-        if (sa.shooterIsLocal) animPullNorm = p;
-        else this.oppVisual.pullback = p;
-      } else if (sa.timer < sa.backswingDur + sa.thrustDur) {
-        // Phase 2: Fast forward thrust into cue ball!
-        const u = (sa.timer - sa.backswingDur) / sa.thrustDur;
-        const p = sa.maxPullback * (1 - u);
-        if (sa.shooterIsLocal) {
-          animPullNorm = p;
-          this.localStrikeThrust = u;
-        } else {
-          this.oppVisual.pullback = p;
-          this.oppVisual.strikeThrust = u;
-        }
+      sa.timer += dt * sa.timeScale;
+      const stroke = sampleStroke(sa.timer, sa.params.power);
+      if (sa.shooterIsLocal) {
+        animPullNorm = stroke.pullback;
+        this.localStrikeThrust = stroke.thrust;
       } else {
-        // Phase 3: Impact + visible follow-through!
-        if (!sa.applied) {
-          sa.applied = true;
-          const p = sa.params;
-          const { miscued } = applyCueStrike(this.balls, this.spec, p);
-          this.shotRecorder = new ShotRecorder(p.cueBallId, miscued);
-          this.matchState.phase = 'simulating';
-          try {
-            this.sound.playCueStrike(p.power, miscued);
-          } catch {
-            // never let audio failure interrupt shot simulation
-          }
-          const cue = this.balls.find((b) => b.id === p.cueBallId);
-          if (cue) {
-            this.scene3d.spawnChalkPuff(
-              cue.pos.x,
-              cue.pos.y,
-              cue.pos.z,
-              miscued ? '#ef4444' : '#7dd3fc',
-              miscued ? 18 : 8
-            );
-          }
-          this.refreshHUD();
-        }
-        const u = Math.min(1, (sa.timer - sa.backswingDur - sa.thrustDur) / sa.followDur);
-        if (sa.shooterIsLocal) {
-          animPullNorm = 0;
-          this.localStrikeThrust = 1 - u;
-        } else {
-          this.oppVisual.pullback = 0;
-          this.oppVisual.strikeThrust = 1 - u;
-        }
+        this.oppVisual.pullback = stroke.pullback;
+        this.oppVisual.strikeThrust = stroke.thrust;
+      }
+      if (stroke.hit && !sa.applied) {
+        this.applyShotImpactOnce(sa);
       }
 
-      if (sa.timer >= totalDur) {
+      if (stroke.done) {
         sa.active = false;
         if (sa.shooterIsLocal) {
           // Only leave aim camera once BOTH ball simulation and post-shot observation hold finish
           if (this.matchState.phase !== 'simulating' && this.postShotHoldTimer <= 0) {
             if (this.canLocalAct()) {
-              this.enterAimAtCueBall(false);
+              this.beginLocalApproachToCueBall(true);
             } else {
               this.enterFreeWalk();
             }
@@ -1342,16 +2114,31 @@ class BilliardsGameApp {
           this.oppVisual.pullback = 0;
           this.oppVisual.strikeThrust = 0;
           this.oppVisual.mode = 'idle';
+          if (this.matchState.matchMode === 'ai') {
+            // leaveStance eases the rig back out to this walking position.
+            Object.assign(this.oppVisual, clampAvatarPosition(this.oppVisual.x, this.oppVisual.z, this.spec));
+          }
         }
       }
     }
 
-    // Physics Simulation (Host is authoritative in online mode and streams 30Hz live_balls to Guest)
+    // Deterministic 240Hz Fixed-Timestep Simulation + Render Interpolation + Same-Tick Keyframes
     if (this.matchState?.phase === 'simulating' && this.shotRecorder) {
       const isOnlineGuest =
         this.matchState.matchMode === 'online' && this.net.getRole() === 'guest';
 
-      stepPhysics(this.balls, this.spec, dt, isOnlineGuest ? undefined : this.shotRecorder, {
+      if (this.ballVisualOffsets.size > 0) {
+        const decay = Math.exp(-26 * dt);
+        for (const [bid, off] of this.ballVisualOffsets.entries()) {
+          off.x *= decay;
+          off.z *= decay;
+          if (Math.hypot(off.x, off.z) < 0.0005) {
+            this.ballVisualOffsets.delete(bid);
+          }
+        }
+      }
+
+      const physCallbacks: PhysicsCallbacks = {
         onBallHit: (_a, _b, speed) => {
           this.sound.playBallHit(speed);
           if (
@@ -1379,33 +2166,69 @@ class BilliardsGameApp {
           this.sound.playPocketDrop(speed);
           this.refreshHUD();
         },
-      });
-      this.scene3d.syncBalls(this.balls, this.spec);
+      };
+
+      this.physAccumulator = Math.min(0.05, this.physAccumulator + dt);
+      while (this.physAccumulator >= FIXED_PHYSICS_DT) {
+        this.physAccumulator -= FIXED_PHYSICS_DT;
+        this.syncPrevSimBallsInPlace();
+        stepPhysicsSubstep(
+          this.balls,
+          this.spec,
+          isOnlineGuest ? undefined : this.shotRecorder,
+          physCallbacks
+        );
+        this.currentShotTick += 1;
+        this.recordShotTickSnapshot(this.currentShotTick);
+        if (!isOnlineGuest && !areBallsMoving(this.balls)) {
+          this.physAccumulator = 0;
+          break;
+        }
+      }
+
+      const interpAlpha = this.prevSimBalls
+        ? Math.min(1, this.physAccumulator / FIXED_PHYSICS_DT)
+        : 1;
+      this.scene3d.syncBalls(
+        this.balls,
+        this.spec,
+        this.prevSimBalls,
+        interpAlpha,
+        this.ballVisualOffsets
+      );
 
       if (
         !isOnlineGuest &&
         this.matchState.matchMode === 'online' &&
         this.net.getRole() === 'host' &&
         this.net.isConnected() &&
-        this.totalTime - this.lastLiveBallsSentAt >= 0.032
+        this.currentShotTick > 0 &&
+        (this.lastLiveBallsSentAt === 0 || this.totalTime - this.lastLiveBallsSentAt >= 0.05)
       ) {
         this.lastLiveBallsSentAt = this.totalTime;
-        const r4 = (v: number) => Math.round(v * 10000) / 10000;
+        const r5 = (v: number) => Math.round(v * 100000) / 100000;
+        const r3 = (v: number) => Math.round(v * 1000) / 1000;
         const compact: LiveBallTuple[] = this.balls.map((b) => [
           b.id,
-          r4(b.pos.x),
-          r4(b.pos.y),
-          r4(b.pos.z),
-          r4(b.vel.x),
-          r4(b.vel.z),
-          r4(b.quat.x),
-          r4(b.quat.y),
-          r4(b.quat.z),
-          r4(b.quat.w),
-          b.pocketed ? 1 : 0,
+          r5(b.pos.x),
+          r5(b.pos.y),
+          r5(b.pos.z),
+          r5(b.vel.x),
+          r5(b.vel.y),
+          r5(b.vel.z),
+          r3(b.omega.x),
+          r3(b.omega.y),
+          r3(b.omega.z),
+          r5(b.quat.x),
+          r5(b.quat.y),
+          r5(b.quat.z),
+          r5(b.quat.w),
+          (b.pocketed ? 1 : 0) | (b.inAir ? 2 : 0) | ((Math.max(-1, b.pocketIndex) + 1) << 2),
         ]);
         this.net.send({
           type: 'live_balls',
+          shotId: this.activeShotId,
+          tick: this.currentShotTick,
           seq: ++this.liveBallSeq,
           balls: compact,
           liveCueCushions: this.matchState.liveCueCushions,
@@ -1414,87 +2237,165 @@ class BilliardsGameApp {
       }
 
       if (!isOnlineGuest && !areBallsMoving(this.balls)) {
+        this.zeroResidualBallMotion();
         const outcome = this.shotRecorder.toOutcome();
+        const totalTicks = this.currentShotTick;
         this.shotRecorder = null;
+        this.resetShotSimulationBuffers();
+        if (this.strikeAnim) {
+          this.strikeAnim.active = false;
+          this.strikeAnim.applied = true;
+        }
+        this.localStrikeThrust = 0;
+        this.oppVisual.pullback = 0;
+        this.oppVisual.strikeThrust = 0;
         evaluateShotRules(this.matchState, this.balls, outcome, this.spec, this.ballsBeforeShot);
+        this.recordCompletedMatchIfAny();
         this.scene3d.syncBalls(this.balls, this.spec);
 
         if (this.matchState.matchMode === 'online' && this.net.getRole() === 'host') {
           this.net.send({
             type: 'sync_after_shot',
+            shotId: this.activeShotId,
+            totalTicks,
             balls: cloneBalls(this.balls),
             match: this.matchState,
           });
         }
 
         this.startAITurnIfNeeded();
-
-        // Hold elevated observation view for ~1.25s after balls stop so shooter sees result clearly
-        this.postShotHoldTimer = 1.25;
-        this.refreshHUD();
+        this.postShotHoldTimer = 0;
+        this.finishPostShotTransition();
       }
     }
 
-    // Online avatar broadcast + smooth opponent interpolation
+    // Online avatar broadcast (25Hz active / 2.2Hz idle delta-suppressed) + time-buffered snapshot interpolation
     const localCueAnimating = (this.strikeAnim?.active && this.strikeAnim.shooterIsLocal) ?? false;
+    const remoteCueAnimating = (this.strikeAnim?.active && !this.strikeAnim.shooterIsLocal) ?? false;
     if (
       !this.inMenu &&
       this.matchState?.matchMode === 'online' &&
-      this.oppTarget.receivedAt > 0
+      this.oppSnapshots.length > 0
     ) {
-      const lerpAlpha = 1 - Math.exp(-15 * dt);
-      this.oppVisual.x += (this.oppTarget.x - this.oppVisual.x) * lerpAlpha;
-      this.oppVisual.z += (this.oppTarget.z - this.oppVisual.z) * lerpAlpha;
-      let dyaw = this.oppTarget.yaw - this.oppVisual.yaw;
-      while (dyaw > Math.PI) dyaw -= Math.PI * 2;
-      while (dyaw < -Math.PI) dyaw += Math.PI * 2;
-      this.oppVisual.yaw += dyaw * lerpAlpha;
-      this.oppVisual.aimAngle = this.oppTarget.aimAngle;
-      this.oppVisual.elevationDeg = this.oppTarget.elevationDeg;
-      if (!(this.strikeAnim?.active && !this.strikeAnim.shooterIsLocal)) {
-        this.oppVisual.pullback += (this.oppTarget.pullback - this.oppVisual.pullback) * lerpAlpha;
+      const renderTime = this.totalTime - 0.065; // 65ms jitter buffer for 25Hz stream
+      const snaps = this.oppSnapshots;
+      const latest = snaps[snaps.length - 1];
+
+      if (snaps.length >= 2 && renderTime <= latest.recvTime) {
+        let idx = snaps.length - 2;
+        while (idx > 0 && snaps[idx].recvTime > renderTime) {
+          idx--;
+        }
+        const s0 = snaps[idx];
+        const s1 = snaps[idx + 1];
+        const span = Math.max(0.001, s1.recvTime - s0.recvTime);
+        const u = Math.max(0, Math.min(1, (renderTime - s0.recvTime) / span));
+
+        this.oppVisual.x = s0.x + (s1.x - s0.x) * u;
+        this.oppVisual.z = s0.z + (s1.z - s0.z) * u;
+        this.oppVisual.yaw = lerpAngle(s0.yaw, s1.yaw, u);
+        if (!remoteCueAnimating) {
+          this.oppVisual.aimAngle = lerpAngle(s0.aimAngle, s1.aimAngle, u);
+          this.oppVisual.elevationDeg = s0.elevationDeg + (s1.elevationDeg - s0.elevationDeg) * u;
+          this.oppVisual.pullback = s0.pullback + (s1.pullback - s0.pullback) * u;
+          this.remoteTip.tipOffsetX = s0.tipX + (s1.tipX - s0.tipX) * u;
+          this.remoteTip.tipOffsetY = s0.tipY + (s1.tipY - s0.tipY) * u;
+          this.oppVisual.mode = u < 0.5 ? s0.mode : s1.mode;
+          this.oppVisual.speed = (s0.speed ?? 0) + ((s1.speed ?? 0) - (s0.speed ?? 0)) * u;
+        }
+      } else {
+        const settle = 1 - Math.exp(-22 * dt);
+        const extrap = Math.max(0, Math.min(0.08, renderTime - latest.recvTime));
+        let targetX = latest.x;
+        let targetZ = latest.z;
+        if (latest.mode === 'walk' && (latest.speed ?? 0) > 0.08 && extrap > 0) {
+          const clamped = clampAvatarPosition(
+            latest.x - Math.sin(latest.yaw) * (latest.speed ?? 0) * extrap,
+            latest.z - Math.cos(latest.yaw) * (latest.speed ?? 0) * extrap,
+            this.spec
+          );
+          targetX = clamped.x;
+          targetZ = clamped.z;
+        }
+        this.oppVisual.x += (targetX - this.oppVisual.x) * settle;
+        this.oppVisual.z += (targetZ - this.oppVisual.z) * settle;
+        this.oppVisual.yaw = lerpAngle(this.oppVisual.yaw, latest.yaw, settle);
+        if (!remoteCueAnimating) {
+          this.oppVisual.aimAngle = lerpAngle(this.oppVisual.aimAngle, latest.aimAngle, settle);
+          this.oppVisual.elevationDeg += (latest.elevationDeg - this.oppVisual.elevationDeg) * settle;
+          this.oppVisual.pullback += (latest.pullback - this.oppVisual.pullback) * settle;
+          this.remoteTip.tipOffsetX += (latest.tipX - this.remoteTip.tipOffsetX) * settle;
+          this.remoteTip.tipOffsetY += (latest.tipY - this.remoteTip.tipOffsetY) * settle;
+          const staleWalk =
+            latest.mode === 'walk' && this.totalTime - latest.recvTime > 0.4;
+          this.oppVisual.mode = staleWalk ? 'idle' : latest.mode;
+          this.oppVisual.speed = staleWalk ? 0 : latest.speed ?? 0;
+        }
       }
-      const staleWalk =
-        this.oppTarget.mode === 'walk' && this.totalTime - this.oppTarget.receivedAt > 0.45;
-      this.oppVisual.mode = staleWalk ? 'idle' : this.oppTarget.mode;
-      this.oppVisual.speed = staleWalk ? 0 : this.oppTarget.speed;
     }
 
+    const isApproaching = this.localApproach !== null;
     if (!this.inMenu && this.matchState?.matchMode === 'online' && this.net.isConnected()) {
-      const isAim = (this.ctrl.cameraMode !== 'walk' && this.canLocalAct()) || localCueAnimating;
+      const isAim =
+        !isApproaching && ((this.ctrl.cameraMode !== 'walk' && this.canLocalAct()) || localCueAnimating);
       const avatarMode: 'idle' | 'walk' | 'aim' = isAim
         ? 'aim'
         : this.ctrl.walkSpeed > 0.08
         ? 'walk'
         : 'idle';
       const avatarSpeed = avatarMode === 'walk' ? this.ctrl.walkSpeed : 0;
-      const modeChanged = avatarMode !== this.lastSentAvatarMode;
-      const sendInterval = avatarMode === 'idle' && !modeChanged ? 0.35 : 0.055;
+      const cue = this.balls.find((b) => b.id === getActiveCueBallId(this.matchState));
+      const aimStand =
+        isAim && cue
+          ? computeStandingPosBehindCueBall(this.shotAnchorPos ?? cue.pos, this.ctrl.aimAngle, this.spec)
+          : null;
+      const x = aimStand ? aimStand.x : this.ctrl.walkX;
+      const z = aimStand ? aimStand.z : this.ctrl.walkZ;
+      const yaw = aimStand ? aimStand.yaw : this.ctrl.walkYaw;
 
-      if (modeChanged || this.totalTime - this.lastNetSyncTime > sendInterval) {
+      const prevSent = this.lastSentAvatarState;
+      const hasDelta =
+        avatarMode !== this.lastSentAvatarMode ||
+        Math.hypot(x - prevSent.x, z - prevSent.z) > 0.004 ||
+        Math.abs(angleDelta(prevSent.yaw, yaw)) > 0.006 ||
+        Math.abs(angleDelta(prevSent.aimAngle, this.ctrl.aimAngle)) > 0.0015 ||
+        Math.abs(this.ctrl.tipOffsetX - prevSent.tipX) > 0.008 ||
+        Math.abs(this.ctrl.tipOffsetY - prevSent.tipY) > 0.008 ||
+        Math.abs(this.ctrl.elevationDeg - prevSent.elevationDeg) > 0.15 ||
+        Math.abs(animPullNorm - prevSent.pullback) > 0.008;
+
+      const modeChanged = avatarMode !== this.lastSentAvatarMode;
+      const sendInterval = hasDelta ? 0.04 : 0.45; // 25Hz while moving/aiming, ~2.2Hz idle keepalive
+
+      if (modeChanged || this.totalTime - this.lastNetSyncTime >= sendInterval) {
         this.lastNetSyncTime = this.totalTime;
         this.lastSentAvatarMode = avatarMode;
-        const cue = this.balls.find((b) => b.id === getActiveCueBallId(this.matchState));
-        const aimStand =
-          isAim && cue
-            ? computeStandingPosBehindCueBall(cue.pos, this.ctrl.aimAngle, this.spec)
-            : null;
-        const x = aimStand ? aimStand.x : this.ctrl.walkX;
-        const z = aimStand ? aimStand.z : this.ctrl.walkZ;
-        const yaw = aimStand ? aimStand.yaw : this.ctrl.walkYaw;
+        this.lastSentAvatarState = {
+          x,
+          z,
+          yaw,
+          aimAngle: this.ctrl.aimAngle,
+          tipX: this.ctrl.tipOffsetX,
+          tipY: this.ctrl.tipOffsetY,
+          elevationDeg: this.ctrl.elevationDeg,
+          pullback: animPullNorm,
+        };
+        const r4 = (v: number) => Math.round(v * 10000) / 10000;
         this.net.send({
           type: 'avatar_state',
           state: {
-            x,
-            z,
-            yaw,
+            x: r4(x),
+            z: r4(z),
+            yaw: r4(yaw),
             mode: avatarMode,
-            speed: avatarSpeed,
-            aimAngle: this.ctrl.aimAngle,
-            tipX: this.ctrl.tipOffsetX,
-            tipY: this.ctrl.tipOffsetY,
-            elevationDeg: this.ctrl.elevationDeg,
-            pullback: animPullNorm,
+            speed: Math.round(avatarSpeed * 100) / 100,
+            aimAngle: r4(this.ctrl.aimAngle),
+            tipX: r4(this.ctrl.tipOffsetX),
+            tipY: r4(this.ctrl.tipOffsetY),
+            elevationDeg: Math.round(this.ctrl.elevationDeg * 10) / 10,
+            pullback: r4(animPullNorm),
+            sentAtMs: Math.round(this.net.getServerNow()),
+            seq: ++this.avatarSendSeq,
           },
         });
       }
@@ -1516,11 +2417,12 @@ class BilliardsGameApp {
     const cueBall = this.balls.find((b) => b.id === cueId);
     const localCanSeeCue =
       !this.inMenu &&
+      !isApproaching &&
       this.canLocalAct() &&
       !this.matchState.ballInHand &&
       this.ctrl.cameraMode !== 'walk';
 
-    const cueVisualOffset = animPullNorm * 0.34 - this.localStrikeThrust * 0.16;
+    const cueVisualOffset = cueTravel(animPullNorm, this.localStrikeThrust);
 
     // During strike & follow-through, anchor cue stick to pre-shot ball position so it NEVER flies with the cue ball!
     const cueForStick =
@@ -1567,11 +2469,17 @@ class BilliardsGameApp {
 
     if (cueBall) {
       const showOpp = !this.inMenu && this.matchState?.matchMode !== 'practice';
+      const opponentShot = this.strikeAnim?.active && !this.strikeAnim.shooterIsLocal
+        ? this.strikeAnim : null;
+      const opponentAim = opponentShot?.params ?? this.aiTimeline?.plannedShot ??
+        { ...this.remoteTip, aimAngle: this.oppVisual.aimAngle, elevationDeg: this.oppVisual.elevationDeg };
       this.scene3d.updateChampions({
-        activeIndex: this.matchState?.activePlayerIndex ?? 0,
+        activeIndex: this.focusSeat(),
+        remotePoses: this.remotePoses,
         localPlayerIndex: this.localPlayerIndex,
-        cameraMode: this.inMenu ? 'walk' : this.ctrl.cameraMode,
-        thirdPerson: !this.inMenu && this.ctrl.thirdPerson,
+        cameraMode: this.inMenu || isApproaching ? 'walk' : this.ctrl.cameraMode,
+        thirdPerson: !this.inMenu && (this.ctrl.thirdPerson || isApproaching || this.localEmote !== null),
+        localApproaching: isApproaching,
         spec: this.spec,
         localWalkPos: {
           x: this.ctrl.walkX,
@@ -1587,7 +2495,7 @@ class BilliardsGameApp {
           elevationDeg: this.ctrl.elevationDeg,
           isAiming: localCanSeeCue || localCueAnimating,
         },
-        localEmote: this.localEmote
+        localEmote: this.localEmote && this.localEmote.timer > 0
           ? {
               id: this.localEmote.id,
               progress: this.localEmote.timer / this.localEmote.duration,
@@ -1596,7 +2504,13 @@ class BilliardsGameApp {
           : null,
         opponentState: {
           ...this.oppVisual,
-          emote: this.oppEmote
+          approaching: this.aiTimeline?.stage === 'walking' || this.oppVisual.mode === 'walk',
+          mode: opponentShot ? 'aim' : this.oppVisual.mode,
+          worldCue: opponentShot || this.oppVisual.mode === 'aim'
+            ? cueLine(opponentShot?.anchor ?? cueBall, opponentAim,
+                cueTravel(this.oppVisual.pullback, this.oppVisual.strikeThrust))
+            : null,
+          emote: this.oppEmote && this.oppEmote.timer > 0
             ? {
                 id: this.oppEmote.id,
                 progress: this.oppEmote.timer / this.oppEmote.duration,
@@ -1634,7 +2548,8 @@ class BilliardsGameApp {
 
       this.scene3d.updateCamera({
         cameraMode: effectiveCamMode,
-        thirdPerson: this.ctrl.thirdPerson,
+        thirdPerson: this.ctrl.thirdPerson || this.localEmote !== null,
+        approaching: isApproaching,
         walkPos: {
           x: this.ctrl.walkX,
           z: this.ctrl.walkZ,

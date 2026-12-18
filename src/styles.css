@@ -1283,6 +1283,170 @@ dialog.bw-dialog::backdrop {
   flex: none;
 }
 
+.hud-center-stack {
+  justify-self: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.24rem;
+}
+
+.hud-clock-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+}
+
+.hud-clock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.26rem;
+  padding: 0.14rem 0.52rem;
+  border-radius: 999px;
+  background: rgba(15, 18, 22, 0.72);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #d4d4d8;
+  font-size: 0.72rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.hud-clock-pill svg {
+  width: 12px;
+  height: 12px;
+  stroke-width: 2;
+}
+
+.hud-clock-pill.is-urgent {
+  background: #fafafa;
+  color: #09090b;
+  border-color: #fafafa;
+}
+
+.hud-clock-ext {
+  padding: 0.14rem 0.48rem;
+  min-block-size: 22px;
+  border-radius: 999px;
+  background: rgba(250, 250, 250, 0.92);
+  border: 1px solid #fafafa;
+  color: #09090b;
+  font-size: 0.68rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}
+
+.hud-clock-ext:hover {
+  background: #ffffff;
+}
+
+.hud-ping-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.22rem 0.5rem;
+  border-radius: 999px;
+  background: rgba(15, 18, 22, 0.65);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #d4d4d8;
+  font-size: 0.7rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.hud-ping-pill.is-warn {
+  border-color: rgba(250, 204, 21, 0.6);
+  color: #fef08a;
+}
+
+.hud-replay-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  padding: 0.24rem 0.45rem 0.24rem 0.68rem;
+  border-radius: 999px;
+  background: rgba(9, 9, 11, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  pointer-events: auto;
+}
+
+.hud-replay-tag {
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #fafafa;
+  margin-right: 0.2rem;
+}
+
+.hud-replay-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.22rem;
+  padding: 0.18rem 0.48rem;
+  min-block-size: 24px;
+  border-radius: 999px;
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #d4d4d8;
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.hud-replay-chip svg {
+  width: 12px;
+  height: 12px;
+}
+
+.hud-replay-chip.is-on,
+.hud-replay-chip:hover {
+  background: #fafafa;
+  color: #09090b;
+  border-color: #fafafa;
+}
+
+.hud-quickchat-menu {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.28rem;
+  padding: 0.42rem;
+  margin-bottom: 0.2rem;
+  border-radius: 10px;
+  background: rgba(9, 9, 11, 0.9);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  max-width: min(310px, 78vw);
+}
+
+.hud-quickchat-item {
+  padding: 0.34rem 0.54rem;
+  min-block-size: 30px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #e4e4e7;
+  font-size: 0.72rem;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-quickchat-item:hover {
+  background: #fafafa;
+  color: #09090b;
+  border-color: #fafafa;
+}
+
+.hud-emote-btn.is-on {
+  background: #fafafa;
+  color: #09090b;
+  border-color: #fafafa;
+}
+
 .hud-tools {
   justify-self: end;
   display: inline-flex;
@@ -1477,72 +1641,50 @@ dialog.bw-dialog::backdrop {
   border-color: rgba(255, 255, 255, 0.4);
 }
 
-/* ---- Radial Hold-and-Drag Emote Wheel ---- */
-.emote-wheel-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 45;
-  touch-action: none;
-}
-
-.emote-wheel {
-  position: fixed;
-  width: 0;
-  height: 0;
-  pointer-events: none;
-}
-
-.emote-wheel-hub {
-  position: absolute;
-  left: 0;
-  top: 0;
-  transform: translate(-50%, -50%);
-  min-width: 64px;
-  padding: 0.32rem 0.6rem;
-  border-radius: 999px;
-  background: rgba(9, 9, 11, 0.9);
-  border: 1px solid rgba(255, 255, 255, 0.24);
-  color: #fafafa;
-  font-size: 0.72rem;
-  font-weight: 700;
-  text-align: center;
-  white-space: nowrap;
-}
-
-.emote-wheel-item {
-  position: absolute;
-  left: 0;
-  top: 0;
-  pointer-events: auto;
+/* ---- Vertical Click-Toggle Emote Action Menu ---- */
+.hud-emote-menu {
   display: flex;
   flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 0.12rem;
-  width: 64px;
-  height: 54px;
-  padding: 0.25rem;
-  border-radius: 12px;
-  background: rgba(15, 18, 22, 0.88);
-  backdrop-filter: blur(10px);
+  gap: 0.24rem;
+  padding: 0.38rem;
+  margin-bottom: 0.2rem;
+  border-radius: 10px;
+  background: rgba(9, 9, 11, 0.92);
+  backdrop-filter: blur(12px);
   border: 1px solid rgba(255, 255, 255, 0.2);
-  color: #e4e4e7;
-  font-size: 0.62rem;
-  font-weight: 600;
-  line-height: 1.05;
-  text-align: center;
-  transition: transform 90ms ease, background-color 90ms ease, border-color 90ms ease, color 90ms ease;
+  min-width: 158px;
+  max-height: min(268px, calc(100dvh - 132px));
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 
-.emote-wheel-item svg {
-  width: 17px;
-  height: 17px;
+.hud-emote-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  min-block-size: 32px;
+  padding: 0.36rem 0.62rem;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #e4e4e7;
+  font-size: 0.76rem;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  transition: background-color 100ms ease, border-color 100ms ease, color 100ms ease;
+}
+
+.hud-emote-item svg {
+  width: 15px;
+  height: 15px;
   stroke-width: 1.9;
+  flex: none;
   pointer-events: none;
 }
 
-.emote-wheel-item.is-hot,
-.emote-wheel-item:hover {
+.hud-emote-item:hover {
   background: #fafafa;
   color: #09090b;
   border-color: #fafafa;

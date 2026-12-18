@@ -192,69 +192,128 @@ function segmentIntersectsRect(
   );
 }
 
-/**
- * Generates clean collision-free perimeter waypoints around the billiards table
- * so AI champions walk gracefully around the outside instead of scraping/clipping the rails.
- */
+type Point = { x: number; z: number };
+
+function segmentDistance(a: Point, b: Point, p: Point) {
+  const dx = b.x - a.x, dz = b.z - a.z;
+  const u = clampVal(((p.x - a.x) * dx + (p.z - a.z) * dz) /
+    Math.max(1e-12, dx * dx + dz * dz), 0, 1);
+  return Math.hypot(p.x - a.x - u * dx, p.z - a.z - u * dz);
+}
+
+/** Shortest visible path around the rail and the spectator. Both endpoints
+ * use walking clearance. Only the final step into stance may cross it. */
 export function computeTableSafeWalkWaypoints(
-  start: { x: number; z: number },
-  goal: { x: number; z: number },
-  spec: TableSpec
-): Array<{ x: number; z: number }> {
-  const b = getTableOuterBounds(spec);
-  const blockX = b.outerHalfX + PLAYER_BODY_RADIUS - 0.04;
-  const blockZ = b.outerHalfZ + PLAYER_BODY_RADIUS - 0.04;
-
-  if (!segmentIntersectsRect(start.x, start.z, goal.x, goal.z, blockX, blockZ)) {
-    return [goal];
+  start: Point, goal: Point, spec: TableSpec, spectator?: Point
+): Point[] {
+  const { outerHalfX: x, outerHalfZ: z, roomHalfX, roomHalfZ } = getTableOuterBounds(spec);
+  const end = clampAvatarPosition(goal.x, goal.z, spec);
+  const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.z - b.z);
+  const corners = [{x,z}, {x:-x,z}, {x:-x,z:-z}, {x,z:-z}];
+  // Match clampAvatarPosition's rounded perimeter: two strips and four discs.
+  const r = PLAYER_BODY_RADIUS - 1e-6;
+  // A spectator can move onto the shot mark. Keep the mark fixed on the cue
+  // axis and use as much separation as the endpoints actually allow.
+  const gap = spectator ? Math.min(MIN_PLAYER_SEPARATION,
+    distance(start, spectator), distance(end, spectator)) - 1e-6 : 0;
+  function visible(a: Point, b: Point) {
+    return !segmentIntersectsRect(a.x, a.z, b.x, b.z, x + r, z) &&
+      !segmentIntersectsRect(a.x, a.z, b.x, b.z, x, z + r) &&
+      corners.every(c => segmentDistance(a, b, c) >= r) &&
+      (!spectator || segmentDistance(a, b, spectator) >= gap);
   }
+  if (visible(start, end)) return [end];
 
-  // 4 outer corners in counter-clockwise order (well outside wooden rail!)
-  const wx = b.outerHalfX + 0.68;
-  const wz = b.outerHalfZ + 0.68;
-  const corners = [
-    { x: wx, z: wz },
-    { x: -wx, z: wz },
-    { x: -wx, z: -wz },
-    { x: wx, z: -wz },
-  ];
-
-  // Pick shortest collision-free route via 1 or 2 corners around the perimeter
-  let bestPath: Array<{ x: number; z: number }> | null = null;
-  let bestLen = Infinity;
-
-  const evalPath = (pts: Array<{ x: number; z: number }>) => {
-    let prev = start;
-    let total = 0;
-    for (const p of pts) {
-      if (segmentIntersectsRect(prev.x, prev.z, p.x, p.z, blockX, blockZ)) return;
-      total += Math.hypot(p.x - prev.x, p.z - prev.z);
-      prev = p;
+  const nodes = [start, end];
+  // Slightly oversize the arcs so chords between adjacent points clear the rail.
+  corners.forEach((c, i) => {
+    for (let j = 0; j <= 4; j++) {
+      const angle = (i + j / 4) * Math.PI / 2;
+      nodes.push({ x: c.x + Math.cos(angle) * (r + .045),
+                   z: c.z + Math.sin(angle) * (r + .045) });
     }
-    if (total < bestLen) {
-      bestLen = total;
-      bestPath = pts;
-    }
-  };
-
-  // Try single-corner routes
-  for (let i = 0; i < 4; i++) {
-    evalPath([corners[i], goal]);
-  }
-  // Try two-corner routes (both CW and CCW)
-  for (let i = 0; i < 4; i++) {
-    evalPath([corners[i], corners[(i + 1) % 4], goal]);
-    evalPath([corners[i], corners[(i + 3) % 4], goal]);
-  }
-  // Fallback three-corner routes if opposite corners
-  if (!bestPath) {
-    for (let i = 0; i < 4; i++) {
-      evalPath([corners[i], corners[(i + 1) % 4], corners[(i + 2) % 4], goal]);
-      evalPath([corners[i], corners[(i + 3) % 4], corners[(i + 2) % 4], goal]);
+  });
+  if (spectator) {
+    for (let i = 0; i < 16; i++) {
+      const angle = i * Math.PI / 8;
+      const px = spectator.x + Math.cos(angle) * (gap + .065);
+      const pz = spectator.z + Math.sin(angle) * (gap + .065);
+      if (Math.abs(px) <= roomHalfX && Math.abs(pz) <= roomHalfZ)
+        nodes.push({x: px, z: pz});
     }
   }
 
-  return bestPath ?? [goal];
+  const cost = nodes.map(() => Infinity);
+  const prev = nodes.map(() => -1);
+  const done = new Set<number>();
+  cost[0] = 0;
+  while (true) {
+    let i = -1;
+    for (let j = 0; j < nodes.length; j++) {
+      if (!done.has(j) && cost[j] < (i < 0 ? Infinity : cost[i])) i = j;
+    }
+    if (i < 0 || i === 1) break;
+    done.add(i);
+    for (let j = 1; j < nodes.length; j++) {
+      if (done.has(j)) continue;
+      const next = cost[i] + distance(nodes[i], nodes[j]);
+      if (next < cost[j] && visible(nodes[i], nodes[j])) {
+        cost[j] = next;
+        prev[j] = i;
+      }
+    }
+  }
+  if (prev[1] < 0 && spectator) return computeTableSafeWalkWaypoints(start, goal, spec);
+  const route: Point[] = [];
+  for (let j = 1; j > 0; j = prev[j]) route.unshift(nodes[j]);
+  return route;
+}
+
+export interface AIWalk {
+  route: Point[];
+  spectator: Point;
+  stand: Point & { yaw: number };
+}
+
+/** Follow each segment without skipping corners, then take the short step
+ * from walking clearance to the actual cue stance. */
+export function advanceAIWalk(
+  walk: AIWalk, actor: Point & {yaw: number; speed: number; mode: 'idle' | 'walk' | 'aim'},
+  spectator: Point | null, spec: TableSpec, dt: number, speedScale = 1
+): boolean {
+  if (dt <= 0) return false;
+  if (spectator && walk.route.length && Math.hypot(spectator.x - walk.spectator.x,
+      spectator.z - walk.spectator.z) > .25) {
+    walk.route = computeTableSafeWalkWaypoints(actor, walk.stand, spec, spectator);
+    walk.spectator = spectator;
+  }
+  const fromX = actor.x, fromZ = actor.z;
+  let time = dt;
+  const routeSpeed = 2.05 * speedScale;
+  const settleSpeed = 0.95 * Math.max(1, speedScale * 0.85);
+  while (time > 0) {
+    const target = walk.route[0] ?? walk.stand;
+    const dx = target.x - actor.x, dz = target.z - actor.z;
+    const dist = Math.hypot(dx, dz);
+    const speed = walk.route.length ? routeSpeed : settleSpeed;
+    const step = Math.min(dist, speed * time);
+    if (dist > 0) {
+      actor.x += dx * (step / dist);
+      actor.z += dz * (step / dist);
+    }
+    if (step < dist || !walk.route.length) break;
+    time -= step / speed;
+    walk.route.shift();
+  }
+  const dx = actor.x - fromX, dz = actor.z - fromZ;
+  actor.speed = Math.hypot(dx, dz) / dt;
+  actor.mode = actor.speed > .08 ? 'walk' : 'idle';
+  const remaining = Math.hypot(actor.x - walk.stand.x, actor.z - walk.stand.z);
+  const turnRate = 9 * Math.max(1, speedScale * 0.9);
+  const yaw = remaining < .38 || actor.mode === 'idle' ? walk.stand.yaw : Math.atan2(-dx, -dz);
+  const delta = Math.atan2(Math.sin(yaw - actor.yaw), Math.cos(yaw - actor.yaw));
+  actor.yaw += clampVal(delta, -turnRate * dt, turnRate * dt);
+  return !walk.route.length && remaining < 1e-6 && Math.abs(delta) <= turnRate * dt;
 }
 
 /**

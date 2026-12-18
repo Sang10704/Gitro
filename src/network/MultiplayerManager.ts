@@ -1,4 +1,5 @@
-import Peer, { type DataConnection } from 'peerjs';
+import type Peer from 'peerjs';
+import type { DataConnection } from 'peerjs';
 import type {
   AssistLevel,
   ChampionId,
@@ -15,11 +16,40 @@ export interface MultiplayerEvents {
   onPacket: (packet: NetPacket) => void;
   onPeerClosed: (who: 'host' | 'guest', reason?: string) => void;
   onLobbyUpdated?: () => void;
+  onLobbyRoomsPush?: (rooms: RoomListing[], backendOnline: boolean) => void;
 }
 
 const LOCAL_ROOMS_KEY = 'bida3d_local_rooms_v1';
 const LOCAL_TTL_MS = 18_000;
 const CLIENT_ID_KEY = 'bida3d_tab_client_id_v1';
+const ACTIVE_SESSION_KEY = 'bida3d_active_session_v1';
+const PEER_RECONNECT_GRACE_MS = 46_000;
+
+export interface SavedRoomSession {
+  code: string;
+  role: 'host' | 'guest';
+  password?: string;
+  savedAt: number;
+}
+
+const RAW_BACKEND_ORIGIN =
+  (import.meta.env.VITE_BACKEND_ORIGIN as string | undefined)?.trim().replace(/\/+$/, '') || '';
+
+function buildApiUrl(path: string): string {
+  const clean = path.startsWith('/') ? path : `/${path}`;
+  return RAW_BACKEND_ORIGIN ? `${RAW_BACKEND_ORIGIN}${clean}` : `.${clean}`;
+}
+
+function buildWsUrl(pathWithQuery: string): string {
+  const clean = pathWithQuery.startsWith('/') ? pathWithQuery : `/${pathWithQuery}`;
+  if (RAW_BACKEND_ORIGIN) {
+    const u = new URL(RAW_BACKEND_ORIGIN, window.location.href);
+    const proto = u.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${u.host}${clean}`;
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}${clean}`;
+}
 
 function getOrCreateClientId(): string {
   try {
@@ -38,11 +68,25 @@ function getOrCreateClientId(): string {
 
 function makeRoomCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(6);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+    let out = '';
+    for (let i = 0; i < 6; i++) out += chars[bytes[i] % chars.length];
+    return out;
+  }
   let out = '';
   for (let i = 0; i < 6; i++) {
     out += chars[Math.floor(Math.random() * chars.length)];
   }
   return out;
+}
+
+function sortRoomList(rooms: RoomListing[]): RoomListing[] {
+  return [...rooms].sort((a, b) => {
+    if (a.status !== b.status) return a.status === 'waiting' ? -1 : 1;
+    return b.createdAt - a.createdAt;
+  });
 }
 
 function readLocalRooms(): Record<string, RoomListing & { _pwd?: string }> {
@@ -103,13 +147,28 @@ export class MultiplayerManager {
   private bc: BroadcastChannel | null = null;
   private lobbyBus: BroadcastChannel | null = null;
 
+  // Real-time /ws/lobby watcher state
+  private lobbyWs: WebSocket | null = null;
+  private lobbyWatchDesired = false;
+  private lobbySnapshotReady = false;
+  private lobbyRoomsMap = new Map<string, RoomListing>();
+  private lobbyPingTimer: number | null = null;
+  private lobbyReconnectTimer: number | null = null;
+
+  // NTP-style server clock offset & RTT estimator
+  private serverClockOffsetMs = 0;
+  private pingMs = 0;
+  private clockSamples: Array<{ rtt: number; offset: number }> = [];
+  private keepaliveTickCount = 0;
+  private timeSyncTimers: number[] = [];
+
   private readonly clientId = getOrCreateClientId();
   private role: NetRole = 'offline';
   private roomCode = '';
   private currentRoom: RoomListing | null = null;
   private hostPassword = '';
   private useBroadcastFallback = false;
-  private heartbeatTimer: number | null = null;
+  private fallbackHeartbeatTimer: number | null = null;
   private wsPingTimer: number | null = null;
   private wsReconnectTimer: number | null = null;
   private peerGraceTimer: number | null = null;
@@ -126,7 +185,6 @@ export class MultiplayerManager {
         this.events.onLobbyUpdated?.();
       };
     }
-    window.addEventListener('pagehide', this.onPageHide);
     window.addEventListener('online', this.onBrowserOnline);
     document.addEventListener('visibilitychange', this.onDocVisible);
   }
@@ -135,43 +193,28 @@ export class MultiplayerManager {
     if (!this.manualDisconnect && this.role !== 'offline' && this.roomCode) {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
         this.reconnectAttempts = 0;
-        this.scheduleWsReconnect(150);
+        this.scheduleWsReconnect(120);
       }
+    }
+    if (this.lobbyWatchDesired && (!this.lobbyWs || this.lobbyWs.readyState !== WebSocket.OPEN)) {
+      this.connectLobbyStream();
     }
   };
 
   private onDocVisible = () => {
-    if (document.hidden || this.manualDisconnect || this.role === 'offline' || !this.roomCode) return;
+    if (document.hidden) return;
+    if (this.lobbyWatchDesired && (!this.lobbyWs || this.lobbyWs.readyState !== WebSocket.OPEN)) {
+      this.connectLobbyStream();
+    }
+    if (this.manualDisconnect || this.role === 'offline' || !this.roomCode) return;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       this.reconnectAttempts = 0;
-      this.scheduleWsReconnect(120);
+      this.scheduleWsReconnect(80);
     } else {
       try {
-        this.ws.send('{"__sys":"ping"}');
+        this.ws.send(JSON.stringify({ __sys: 'time_ping', t0: Date.now() }));
       } catch {
-        this.scheduleWsReconnect(120);
-      }
-    }
-  };
-
-  private onPageHide = (e: PageTransitionEvent) => {
-    if (e.persisted || !this.roomCode) return;
-    // Never kill an active 'playing' room prematurely on quick mobile app switch;
-    // server grace timer will reap dead hosts/guests cleanly.
-    if (this.currentRoom?.status === 'playing') return;
-
-    if (this.role === 'host') {
-      writeLocalRoom(this.roomCode, null);
-      try {
-        navigator.sendBeacon?.(`./api/rooms/${encodeURIComponent(this.roomCode)}/close`, '');
-      } catch {
-        // ignore
-      }
-    } else if (this.role === 'guest') {
-      try {
-        navigator.sendBeacon?.(`./api/rooms/${encodeURIComponent(this.roomCode)}/leave`, '');
-      } catch {
-        // ignore
+        this.scheduleWsReconnect(80);
       }
     }
   };
@@ -188,6 +231,92 @@ export class MultiplayerManager {
     return this.currentRoom;
   }
 
+  getClientId(): string {
+    return this.clientId;
+  }
+
+  private saveActiveSession(code: string, role: 'host' | 'guest', password?: string) {
+    try {
+      const payload: SavedRoomSession = {
+        code,
+        role,
+        password: password || undefined,
+        savedAt: Date.now(),
+      };
+      sessionStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore privacy mode
+    }
+  }
+
+  clearSavedSession() {
+    try {
+      sessionStorage.removeItem(ACTIVE_SESSION_KEY);
+    } catch {
+      // ignore
+    }
+  }
+
+  getSavedSession(): SavedRoomSession | null {
+    try {
+      const raw = sessionStorage.getItem(ACTIVE_SESSION_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as SavedRoomSession;
+      if (!parsed?.code || (parsed.role !== 'host' && parsed.role !== 'guest')) return null;
+      // Expire stale saved sessions older than 2 hours
+      if (Date.now() - (parsed.savedAt || 0) > 2 * 3600_000) {
+        this.clearSavedSession();
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  async resumeSavedSession(): Promise<{ ok: boolean; role?: 'host' | 'guest'; room?: RoomListing }> {
+    const saved = this.getSavedSession();
+    if (!saved) return { ok: false };
+    const info = await this.fetchRoomInfo(saved.code);
+    if (!info) {
+      this.clearSavedSession();
+      return { ok: false };
+    }
+    if (saved.role === 'guest') {
+      const res = await this.joinRoom(saved.code, saved.password || '');
+      if (!res.ok) {
+        this.clearSavedSession();
+        return { ok: false };
+      }
+      return { ok: true, role: 'guest', room: res.room };
+    }
+    // Returning host after accidental F5 within 45s grace window
+    this.disconnect({ notifyServer: false, keepSavedSession: true });
+    this.setLobbyWatchActive(false);
+    this.manualDisconnect = false;
+    this.reconnectAttempts = 0;
+    this.role = 'host';
+    this.roomCode = saved.code;
+    this.hostPassword = saved.password || '';
+    this.currentRoom = info;
+    const wsRes = await this.connectWebSocket(saved.code, 'host');
+    if (!wsRes.ok || wsRes.rejectedReason) {
+      this.disconnect({ notifyServer: false });
+      return { ok: false };
+    }
+    this.setupBroadcastChannel(saved.code);
+    this.saveActiveSession(saved.code, 'host', this.hostPassword);
+    return { ok: true, role: 'host', room: this.currentRoom || info };
+  }
+
+  getServerNow(): number {
+    return Date.now() + this.serverClockOffsetMs;
+  }
+
+  getPingMs(): number {
+    return Math.round(this.pingMs);
+  }
+
   isConnected(): boolean {
     return (
       (this.ws !== null && this.ws.readyState === WebSocket.OPEN && this.wsConnectedToPeer) ||
@@ -196,22 +325,212 @@ export class MultiplayerManager {
     );
   }
 
+  isLobbyStreamLive(): boolean {
+    return (
+      this.lobbyWs !== null &&
+      this.lobbyWs.readyState === WebSocket.OPEN &&
+      this.lobbySnapshotReady
+    );
+  }
+
   /**
-   * Lists live public tables from the backend Lobby API (`/api/rooms`).
-   * Uses backend as the single source of truth whenever online so closed/expired
-   * tables NEVER linger as ghost rooms from localStorage.
+   * Enables or disables the instant `/ws/lobby` push connection while viewing the public lobby.
+   */
+  setLobbyWatchActive(active: boolean) {
+    this.lobbyWatchDesired = active;
+    if (!active) {
+      this.closeLobbyStream();
+      return;
+    }
+    if (!this.lobbyWs || this.lobbyWs.readyState > WebSocket.OPEN) {
+      this.connectLobbyStream();
+    }
+  }
+
+  private closeLobbyStream() {
+    if (this.lobbyPingTimer !== null) {
+      window.clearInterval(this.lobbyPingTimer);
+      this.lobbyPingTimer = null;
+    }
+    if (this.lobbyReconnectTimer !== null) {
+      window.clearTimeout(this.lobbyReconnectTimer);
+      this.lobbyReconnectTimer = null;
+    }
+    this.lobbySnapshotReady = false;
+    if (this.lobbyWs) {
+      try {
+        this.lobbyWs.onclose = null;
+        this.lobbyWs.onerror = null;
+        this.lobbyWs.close();
+      } catch {
+        // ignore
+      }
+      this.lobbyWs = null;
+    }
+  }
+
+  private connectLobbyStream() {
+    if (!this.lobbyWatchDesired || typeof WebSocket === 'undefined') return;
+    if (
+      this.lobbyWs &&
+      (this.lobbyWs.readyState === WebSocket.CONNECTING || this.lobbyWs.readyState === WebSocket.OPEN)
+    ) {
+      return;
+    }
+    this.closeLobbyStream();
+    this.lobbyWatchDesired = true;
+
+    try {
+      const ws = new WebSocket(buildWsUrl('/ws/lobby'));
+      this.lobbyWs = ws;
+
+      ws.onopen = () => {
+        if (this.lobbyWs !== ws) return;
+        this.lobbyPingTimer = window.setInterval(() => {
+          if (this.lobbyWs === ws && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send('{"__sys":"ping"}');
+            } catch {
+              // ignore
+            }
+          }
+        }, 20_000);
+      };
+
+      ws.onmessage = (ev) => {
+        if (this.lobbyWs !== ws) return;
+        try {
+          const msg = JSON.parse(String(ev.data)) as {
+            __sys?: string;
+            rooms?: RoomListing[];
+            room?: RoomListing;
+            code?: string;
+            serverTime?: number;
+          };
+          if (msg.__sys === 'pong') return;
+          if (typeof msg.serverTime === 'number' && this.clockSamples.length === 0) {
+            this.serverClockOffsetMs = msg.serverTime - Date.now();
+          }
+
+          if (msg.__sys === 'lobby_snapshot' && Array.isArray(msg.rooms)) {
+            this.lobbyRoomsMap.clear();
+            for (const r of msg.rooms) {
+              if (r && r.code) this.lobbyRoomsMap.set(r.code, r);
+            }
+            this.lobbySnapshotReady = true;
+            pruneLocalRoomsExcept(this.role === 'host' && this.roomCode ? this.roomCode : null);
+            this.events.onLobbyRoomsPush?.(sortRoomList([...this.lobbyRoomsMap.values()]), true);
+            return;
+          }
+
+          if (msg.__sys === 'lobby_upsert' && msg.room?.code) {
+            if (msg.room.isPublic) {
+              this.lobbyRoomsMap.set(msg.room.code, msg.room);
+            } else {
+              this.lobbyRoomsMap.delete(msg.room.code);
+            }
+            this.lobbySnapshotReady = true;
+            this.events.onLobbyRoomsPush?.(sortRoomList([...this.lobbyRoomsMap.values()]), true);
+            return;
+          }
+
+          if (msg.__sys === 'lobby_remove' && msg.code) {
+            this.lobbyRoomsMap.delete(msg.code);
+            this.events.onLobbyRoomsPush?.(sortRoomList([...this.lobbyRoomsMap.values()]), true);
+          }
+        } catch {
+          // ignore malformed frame
+        }
+      };
+
+      const scheduleRetry = () => {
+        if (this.lobbyWs !== ws) return;
+        this.lobbyWs = null;
+        this.lobbySnapshotReady = false;
+        if (this.lobbyPingTimer !== null) {
+          window.clearInterval(this.lobbyPingTimer);
+          this.lobbyPingTimer = null;
+        }
+        if (this.lobbyWatchDesired && this.lobbyReconnectTimer === null) {
+          this.lobbyReconnectTimer = window.setTimeout(() => {
+            this.lobbyReconnectTimer = null;
+            this.connectLobbyStream();
+          }, 3000);
+        }
+      };
+
+      ws.onerror = scheduleRetry;
+      ws.onclose = scheduleRetry;
+    } catch {
+      // fallback to HTTP listPublicRooms
+    }
+  }
+
+  private recordClockSample(t0: number, serverTs: number) {
+    const now = Date.now();
+    const rtt = Math.max(1, now - t0);
+    if (rtt > 4000) return; // discard extreme tab-freeze outlier
+    const offset = serverTs - (t0 + rtt * 0.5);
+    this.clockSamples.push({ rtt, offset });
+    if (this.clockSamples.length > 6) {
+      this.clockSamples.shift();
+    }
+    // Best NTP sample is the one with minimum RTT (minimum Asymmetric Queue Delay)
+    let best = this.clockSamples[0];
+    for (const s of this.clockSamples) {
+      if (s.rtt < best.rtt) best = s;
+    }
+    this.serverClockOffsetMs = best.offset;
+    this.pingMs = this.pingMs === 0 ? rtt : this.pingMs * 0.7 + rtt * 0.3;
+  }
+
+  private sendTimePing() {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(JSON.stringify({ __sys: 'time_ping', t0: Date.now() }));
+    } catch {
+      // ignore
+    }
+  }
+
+  private triggerInitialTimeSyncBurst() {
+    for (const id of this.timeSyncTimers) window.clearTimeout(id);
+    this.timeSyncTimers = [];
+    this.sendTimePing();
+    for (const delay of [260, 650, 1400]) {
+      this.timeSyncTimers.push(
+        window.setTimeout(() => {
+          this.sendTimePing();
+        }, delay)
+      );
+    }
+  }
+
+  /**
+   * Lists live public tables from `/ws/lobby` cache when connected, or `/api/rooms` HTTP API.
    */
   async listPublicRooms(modeFilter = 'all'): Promise<{ rooms: RoomListing[]; backendOnline: boolean }> {
+    if (this.isLobbyStreamLive()) {
+      const all = [...this.lobbyRoomsMap.values()].filter(
+        (r) => !modeFilter || modeFilter === 'all' || r.gameMode === modeFilter
+      );
+      return { rooms: sortRoomList(all), backendOnline: true };
+    }
+
     try {
       const qs = modeFilter && modeFilter !== 'all' ? `?mode=${encodeURIComponent(modeFilter)}` : '';
-      const res = await fetch(`./api/rooms${qs}`, { cache: 'no-store' });
+      const res = await fetch(buildApiUrl(`/api/rooms${qs}`), { cache: 'no-store' });
       const ct = res.headers.get('content-type') || '';
       if (res.ok && ct.includes('application/json')) {
-        const data = (await res.json()) as { rooms?: RoomListing[] };
-        const serverRooms = (data.rooms || []).sort((a, b) => {
-          if (a.status !== b.status) return a.status === 'waiting' ? -1 : 1;
-          return b.createdAt - a.createdAt;
-        });
+        const data = (await res.json()) as { rooms?: RoomListing[]; serverTime?: number };
+        if (typeof data.serverTime === 'number' && this.clockSamples.length === 0) {
+          this.serverClockOffsetMs = data.serverTime - Date.now();
+        }
+        const serverRooms = sortRoomList(data.rooms || []);
+        if (!modeFilter || modeFilter === 'all') {
+          this.lobbyRoomsMap.clear();
+          for (const r of serverRooms) this.lobbyRoomsMap.set(r.code, r);
+        }
         pruneLocalRoomsExcept(this.role === 'host' && this.roomCode ? this.roomCode : null);
         return { rooms: serverRooms, backendOnline: true };
       }
@@ -228,19 +547,16 @@ export class MultiplayerManager {
       merged.set(r.code, pub);
     }
 
-    const list = [...merged.values()].sort((a, b) => {
-      if (a.status !== b.status) return a.status === 'waiting' ? -1 : 1;
-      return b.createdAt - a.createdAt;
-    });
-
-    return { rooms: list, backendOnline: false };
+    return { rooms: sortRoomList([...merged.values()]), backendOnline: false };
   }
 
   async fetchRoomInfo(codeRaw: string): Promise<RoomListing | null> {
     const code = codeRaw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (!code) return null;
     try {
-      const res = await fetch(`./api/rooms/${encodeURIComponent(code)}`, { cache: 'no-store' });
+      const res = await fetch(buildApiUrl(`/api/rooms/${encodeURIComponent(code)}`), {
+        cache: 'no-store',
+      });
       const ct = res.headers.get('content-type') || '';
       if (ct.includes('application/json')) {
         if (!res.ok) return null;
@@ -264,7 +580,7 @@ export class MultiplayerManager {
   ): Promise<{ ok: boolean; error?: string; room?: RoomListing }> {
     const code = codeRaw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     try {
-      const res = await fetch(`./api/rooms/${encodeURIComponent(code)}/verify`, {
+      const res = await fetch(buildApiUrl(`/api/rooms/${encodeURIComponent(code)}/verify`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password, clientId: this.clientId }),
@@ -288,6 +604,7 @@ export class MultiplayerManager {
 
   async createRoom(opts: RoomCreateOptions): Promise<RoomListing> {
     this.disconnect();
+    this.setLobbyWatchActive(false);
     this.manualDisconnect = false;
     this.reconnectAttempts = 0;
     this.role = 'host';
@@ -307,7 +624,7 @@ export class MultiplayerManager {
       hasPassword: Boolean(this.hostPassword),
       status: 'waiting',
       players: 1,
-      maxPlayers: 2,
+      maxPlayers: opts.maxPlayers,
       createdAt: now,
       updatedAt: now,
     };
@@ -315,15 +632,16 @@ export class MultiplayerManager {
 
     this.events.onStatusChange(`Đang mở bàn ${this.roomCode}...`, false);
 
-    // 1. Register room on live Lobby API
+    // 1. Register room on dedicated GameRoom Durable Object
     let registeredOnBackend = false;
     try {
-      const res = await fetch('./api/rooms', {
+      const res = await fetch(buildApiUrl('/api/rooms'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Client-Id': this.clientId },
         body: JSON.stringify({
           code: this.roomCode,
           name: listing.name,
+          maxPlayers: listing.maxPlayers,
           hostName: listing.hostName,
           hostChampion: listing.hostChampion,
           clientId: this.clientId,
@@ -345,6 +663,10 @@ export class MultiplayerManager {
     }
 
     // 2. Only publish to localStorage fallback when running without backend
+    if (!registeredOnBackend && opts.maxPlayers > 2) {
+      this.disconnect({notifyServer:false});
+      throw new Error('Cần kết nối máy chủ để mở bàn trên 2 người.');
+    }
     if (!registeredOnBackend) {
       writeLocalRoom(this.roomCode, { ...this.currentRoom, _pwd: this.hostPassword || undefined });
       this.lobbyBus?.postMessage({ type: 'refresh' });
@@ -354,13 +676,18 @@ export class MultiplayerManager {
     const wsRes = await this.connectWebSocket(this.roomCode, 'host');
     this.setupBroadcastChannel(this.roomCode);
     if (!wsRes.ok) {
-      this.startPeerHost(this.roomCode);
+      void this.startPeerHost(this.roomCode);
     }
+    this.saveActiveSession(this.roomCode, 'host', this.hostPassword);
 
-    // 4. Heartbeat every 4s to keep room alive in public lobby (both waiting and playing)
-    this.heartbeatTimer = window.setInterval(() => {
-      void this.sendHostHeartbeat();
-    }, 4000);
+    // 4. Fallback heartbeat timer ONLY acts if WebSocket is closed or using localStorage fallback
+    // (Zero 4-second HTTP polling spam when WebSocket is open!)
+    this.fallbackHeartbeatTimer = window.setInterval(() => {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN && !this.useBroadcastFallback) {
+        return;
+      }
+      void this.sendHostHttpHeartbeat();
+    }, 6000);
 
     this.events.onStatusChange(
       listing.isPublic
@@ -393,20 +720,46 @@ export class MultiplayerManager {
       writeLocalRoom(this.roomCode, { ...this.currentRoom, _pwd: this.hostPassword || undefined });
       this.lobbyBus?.postMessage({ type: 'refresh' });
     }
-    await this.sendHostHeartbeat();
+
+    // Fast path: push room metadata directly over the open WebSocket (0 HTTP overhead)
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(
+          JSON.stringify({
+            __sys: 'room_meta',
+            name: this.currentRoom.name,
+            hostName: this.currentRoom.hostName,
+            hostChampion: this.currentRoom.hostChampion,
+            guestName: this.currentRoom.guestName ?? '',
+            guestChampion: this.currentRoom.guestChampion ?? '',
+            gameMode: this.currentRoom.gameMode,
+            assistLevel: this.currentRoom.assistLevel,
+            targetScore: this.currentRoom.targetScore,
+            status: this.currentRoom.status,
+            players: this.currentRoom.players,
+          })
+        );
+        return;
+      } catch {
+        // fall through to HTTP heartbeat fallback
+      }
+    }
+
+    await this.sendHostHttpHeartbeat();
   }
 
-  private async sendHostHeartbeat() {
+  private async sendHostHttpHeartbeat() {
     if (this.manualDisconnect || this.role !== 'host' || !this.roomCode || !this.currentRoom) return;
     this.currentRoom.updatedAt = Date.now();
     if (this.useBroadcastFallback) {
       writeLocalRoom(this.roomCode, { ...this.currentRoom, _pwd: this.hostPassword || undefined });
     }
     try {
-      const res = await fetch(`./api/rooms/${encodeURIComponent(this.roomCode)}/heartbeat`, {
+      const res = await fetch(buildApiUrl(`/api/rooms/${encodeURIComponent(this.roomCode)}/heartbeat`), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Client-Id': this.clientId },
         body: JSON.stringify({
+          clientId: this.clientId,
           name: this.currentRoom.name,
           hostName: this.currentRoom.hostName,
           hostChampion: this.currentRoom.hostChampion,
@@ -420,10 +773,9 @@ export class MultiplayerManager {
         }),
       });
       if (res.status === 404 && !this.manualDisconnect && this.role === 'host') {
-        // Server restarted or pruned briefly -> re-register this live host room cleanly
-        await fetch('./api/rooms', {
+        await fetch(buildApiUrl('/api/rooms'), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-Client-Id': this.clientId },
           body: JSON.stringify({
             code: this.roomCode,
             name: this.currentRoom.name,
@@ -444,7 +796,7 @@ export class MultiplayerManager {
         }
       }
     } catch {
-      // ignore transient heartbeat error
+      // ignore transient error
     }
   }
 
@@ -458,6 +810,7 @@ export class MultiplayerManager {
     }
 
     this.disconnect();
+    this.setLobbyWatchActive(false);
     this.manualDisconnect = false;
     this.reconnectAttempts = 0;
     this.role = 'guest';
@@ -474,6 +827,7 @@ export class MultiplayerManager {
     }
 
     if (wsRes.ok) {
+      this.saveActiveSession(code, 'guest', password);
       return { ok: true, room: this.currentRoom || undefined };
     }
 
@@ -483,10 +837,15 @@ export class MultiplayerManager {
       this.disconnect();
       return { ok: false, error: 'Không thể kết nối vào bàn này.' };
     }
+    this.saveActiveSession(code, 'guest', password);
     return { ok: true, room: this.currentRoom || undefined };
   }
 
   private clearWsTimers() {
+    for (const id of this.timeSyncTimers) {
+      window.clearTimeout(id);
+    }
+    this.timeSyncTimers = [];
     if (this.wsPingTimer !== null) {
       window.clearInterval(this.wsPingTimer);
       this.wsPingTimer = null;
@@ -506,13 +865,14 @@ export class MultiplayerManager {
       window.clearInterval(this.wsPingTimer);
     }
     this.lastPongAt = Date.now();
+    this.keepaliveTickCount = 0;
     this.wsPingTimer = window.setInterval(() => {
       if (this.manualDisconnect || this.role === 'offline' || !this.roomCode) return;
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        if (this.wsReconnectTimer === null) this.scheduleWsReconnect(400);
+        if (this.wsReconnectTimer === null) this.scheduleWsReconnect(350);
         return;
       }
-      if (Date.now() - this.lastPongAt > 14_000) {
+      if (Date.now() - this.lastPongAt > 16_000) {
         try {
           this.ws.close(4000, 'keepalive_timeout');
         } catch {
@@ -520,10 +880,16 @@ export class MultiplayerManager {
         }
         return;
       }
+      this.keepaliveTickCount += 1;
       try {
-        this.ws.send('{"__sys":"ping"}');
+        // Every 3rd tick (12s) send time_ping to keep server clock synced AND wake DO activity timer
+        if (this.keepaliveTickCount % 3 === 0) {
+          this.sendTimePing();
+        } else {
+          this.ws.send('{"__sys":"ping"}');
+        }
       } catch {
-        this.scheduleWsReconnect(400);
+        this.scheduleWsReconnect(350);
       }
     }, 4000);
   }
@@ -531,12 +897,11 @@ export class MultiplayerManager {
   private scheduleWsReconnect(delayMs?: number) {
     if (this.manualDisconnect || this.role === 'offline' || !this.roomCode) return;
     if (this.wsReconnectTimer !== null) return;
-    if (this.reconnectAttempts >= 18) {
+    if (this.reconnectAttempts >= 24) {
       this.events.onStatusChange('Mất kết nối quá lâu — Vui lòng thử lại', false);
       return;
     }
-    const wait =
-      delayMs ?? Math.min(4500, 750 * Math.pow(1.45, this.reconnectAttempts));
+    const wait = delayMs ?? Math.min(4000, 500 * Math.pow(1.4, this.reconnectAttempts));
     this.reconnectAttempts += 1;
     const code = this.roomCode;
     const role = this.role;
@@ -564,8 +929,9 @@ export class MultiplayerManager {
         resolve({ ok: false });
         return;
       }
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${proto}//${window.location.host}/ws?room=${encodeURIComponent(code)}&role=${role}&cid=${encodeURIComponent(this.clientId)}`;
+      const wsUrl = buildWsUrl(
+        `/ws?room=${encodeURIComponent(code)}&role=${role}&cid=${encodeURIComponent(this.clientId)}`
+      );
       let settled = false;
       const done = (val: { ok: boolean; rejectedReason?: string }) => {
         if (!settled) {
@@ -606,8 +972,7 @@ export class MultiplayerManager {
           this.reconnectAttempts = 0;
           this.lastPongAt = Date.now();
           this.startWsKeepalive();
-          // Resolve slightly after next microtask/frame? No, onmessage handles rejectedReason even after onopen,
-          // and initial verification already checked password/occupancy. Wait 45ms so immediate server close/reject is caught during join!
+          this.triggerInitialTimeSyncBurst();
           window.setTimeout(() => {
             if (!settled) done({ ok: this.ws === ws && ws.readyState === WebSocket.OPEN });
           }, 45);
@@ -618,14 +983,28 @@ export class MultiplayerManager {
           try {
             const msg = JSON.parse(String(ev.data));
             if (msg?.__sys === 'pong') return;
+            if (msg?.__sys === 'time_pong') {
+              if (typeof msg.t0 === 'number' && typeof msg.ts === 'number') {
+                this.recordClockSample(msg.t0, msg.ts);
+              }
+              return;
+            }
+            if (msg?.type === 'table_state') {
+              this.currentRoom = msg.room;
+              this.wsConnectedToPeer = msg.seats.length > 1;
+            }
             if (msg?.__sys === 'room_rejected') {
-              const reason = String(msg.reason || 'Bàn này đã đủ 2 người chơi.');
+              const reason = String(msg.reason || 'Bàn này đã đủ người chơi.');
               this.manualDisconnect = true;
+              this.clearSavedSession();
               done({ ok: false, rejectedReason: reason });
               this.events.onStatusChange(reason, false);
               return;
             }
             if (msg?.__sys === 'peer_connected') {
+              if (typeof msg.serverTime === 'number' && this.clockSamples.length === 0) {
+                this.serverClockOffsetMs = msg.serverTime - Date.now();
+              }
               done({ ok: true });
               if (this.peerGraceTimer !== null) {
                 window.clearTimeout(this.peerGraceTimer);
@@ -633,13 +1012,13 @@ export class MultiplayerManager {
               }
               this.wsConnectedToPeer = true;
               this.useBroadcastFallback = false;
-              if (this.currentRoom) this.currentRoom.players = 2;
+              if (this.currentRoom) this.currentRoom.players = Math.max(2, this.currentRoom.players);
               this.events.onStatusChange(`Đã kết nối bàn ${code}`, true);
               return;
             }
             if (msg?.__sys === 'peer_reconnecting') {
               this.wsConnectedToPeer = false;
-              this.events.onStatusChange('Đối thủ tạm mất mạng · Đang chờ kết nối lại...', false);
+              this.events.onStatusChange('Đối thủ tạm rời màn hình · Đang chờ quay lại...', false);
               if (this.peerGraceTimer !== null) window.clearTimeout(this.peerGraceTimer);
               this.peerGraceTimer = window.setTimeout(() => {
                 this.peerGraceTimer = null;
@@ -658,7 +1037,7 @@ export class MultiplayerManager {
                   );
                   this.events.onPeerClosed(whoLeft);
                 }
-              }, 19_000);
+              }, PEER_RECONNECT_GRACE_MS);
               return;
             }
             if (msg?.__sys === 'peer_closed') {
@@ -683,6 +1062,7 @@ export class MultiplayerManager {
               }
               if (whoClosed === 'host' && this.role === 'guest') {
                 this.manualDisconnect = true;
+                this.clearSavedSession();
                 this.clearWsTimers();
                 try {
                   ws.close();
@@ -729,10 +1109,12 @@ export class MultiplayerManager {
     });
   }
 
-  private startPeerHost(code: string) {
+  private async startPeerHost(code: string) {
     try {
+      const { default: PeerCtor } = await import('peerjs');
+      if (this.manualDisconnect || this.role !== 'host' || this.roomCode !== code) return;
       const peerId = `runeterra-bida-${code}`;
-      this.peer = new Peer(peerId, { debug: 0 });
+      this.peer = new PeerCtor(peerId, { debug: 0 });
       this.peer.on('connection', (conn) => {
         if (this.wsConnectedToPeer) {
           conn.close();
@@ -749,7 +1131,13 @@ export class MultiplayerManager {
     }
   }
 
-  private connectPeerGuest(code: string): Promise<boolean> {
+  private async connectPeerGuest(code: string): Promise<boolean> {
+    let PeerCtor: typeof Peer;
+    try {
+      ({ default: PeerCtor } = await import('peerjs'));
+    } catch {
+      return false;
+    }
     return new Promise((resolve) => {
       let settled = false;
       const done = (ok: boolean) => {
@@ -761,7 +1149,7 @@ export class MultiplayerManager {
 
       try {
         const hostPeerId = `runeterra-bida-${code}`;
-        this.peer = new Peer({ debug: 0 });
+        this.peer = new PeerCtor({ debug: 0 });
         const timeout = window.setTimeout(() => {
           this.useBroadcastFallback = true;
           this.events.onStatusChange(`Đã kết nối bàn ${code} (nội bộ)`, true);
@@ -828,7 +1216,7 @@ export class MultiplayerManager {
   }
 
   send(packet: NetPacket) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.wsConnectedToPeer) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
         this.ws.send(JSON.stringify(packet));
         return;
@@ -853,23 +1241,34 @@ export class MultiplayerManager {
     }
   }
 
-  disconnect(opts?: { notifyServer?: boolean }) {
+  disconnect(opts?: { notifyServer?: boolean; keepSavedSession?: boolean }) {
     const notifyServer = opts?.notifyServer !== false;
+    if (!opts?.keepSavedSession && notifyServer) {
+      this.clearSavedSession();
+    }
     this.manualDisconnect = true;
     this.clearWsTimers();
-    if (this.heartbeatTimer !== null) {
-      window.clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
+    if (this.fallbackHeartbeatTimer !== null) {
+      window.clearInterval(this.fallbackHeartbeatTimer);
+      this.fallbackHeartbeatTimer = null;
     }
 
     if (notifyServer && this.role === 'host' && this.roomCode) {
       const closingCode = this.roomCode;
       writeLocalRoom(closingCode, null);
       this.lobbyBus?.postMessage({ type: 'refresh' });
-      fetch(`./api/rooms/${encodeURIComponent(closingCode)}`, { method: 'DELETE' }).catch(() => {});
+      fetch(buildApiUrl(`/api/rooms/${encodeURIComponent(closingCode)}`), {
+        method: 'DELETE',
+        headers: { 'X-Client-Id': this.clientId },
+        keepalive: true,
+      }).catch(() => {});
     } else if (notifyServer && this.role === 'guest' && this.roomCode) {
       const leavingCode = this.roomCode;
-      fetch(`./api/rooms/${encodeURIComponent(leavingCode)}/leave`, { method: 'POST' }).catch(() => {});
+      fetch(buildApiUrl(`/api/rooms/${encodeURIComponent(leavingCode)}/leave`), {
+        method: 'POST',
+        headers: { 'X-Client-Id': this.clientId },
+        keepalive: true,
+      }).catch(() => {});
     }
 
     if (this.ws) {

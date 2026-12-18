@@ -10,7 +10,7 @@ import {
 
 export function getActiveCueBallId(state: MatchState): number {
   if (state.gameMode === 'carom3c' || state.gameMode === 'libre') {
-    return state.activePlayerIndex === 0 ? 0 : 101;
+    return state.turnNumber % 2 ? 0 : 101;
   }
   return 0;
 }
@@ -41,7 +41,12 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
     strokeStyle: config.strokeStyle,
     autoChalk: config.autoChalk,
     targetScore: config.targetScore,
-    players: [
+    players: config.matchMode === 'online' && config.seats?.length
+      ? config.seats.map(({name, champion}, index) => ({
+          name, champion, index, isRemote: index !== 0, isAI: false,
+          score: 0, highRun: 0, currentRun: 0, poolGroup: 'none', fouls: 0,
+        }))
+      : [
       {
         index: 0,
         name: config.p1Name || p1Champ.name,
@@ -175,10 +180,9 @@ export function getCornerZoneId(x: number, z: number, spec: TableSpec): string |
 export function getLegalTargetBallIds(
   state: MatchState,
   balls: BallState[],
-  playerIndex: 0 | 1 = state.activePlayerIndex
+  playerIndex: number = state.activePlayerIndex
 ): number[] {
-  const cueId = playerIndex === 0 ? 0 : state.gameMode === 'carom3c' || state.gameMode === 'libre' ? 101 : 0;
-
+  const cueId = getActiveCueBallId(state);
   if (state.gameMode === 'carom3c' || state.gameMode === 'libre') {
     return balls.filter((b) => !b.pocketed && b.id !== cueId).map((b) => b.id);
   }
@@ -216,7 +220,7 @@ export function evaluateShotRules(
   ballsBefore: BallState[]
 ): void {
   const active = state.players[state.activePlayerIndex];
-  const opponentIndex: 0 | 1 = state.activePlayerIndex === 0 ? 1 : 0;
+  const opponentIndex = (state.activePlayerIndex + 1) % state.players.length;
   const opponent = state.players[opponentIndex];
   const isPractice = state.matchMode === 'practice';
 
@@ -418,6 +422,15 @@ export function evaluateShotRules(
     respotBall(cueBall, spec.headStringX, 0, balls, spec);
   }
 
+  // Open multiplayer table: no groups. An early or fouled 8 is respotted.
+  if (state.players.length > 2 && eightPotted && (foul || legalTargetsBefore[0] !== 8)) {
+    respotBall(balls.find(b => b.id === 8)!, spec.footSpotX, 0, balls, spec);
+    active.fouls++;
+    state.isBreakShot = false;
+    switchTurn(true, false, 'Bi 8 chưa hợp lệ · ' + opponent.name + ' đặt bi cái');
+    return;
+  }
+
   // Check 8-ball potted
   if (eightPotted) {
     const wasShootingForEight =
@@ -479,7 +492,7 @@ export function evaluateShotRules(
 
   // Group assignment (Open table -> Solids / Stripes after first legal post-break pot)
   const nonEightPotted = outcome.pottedBallIds.filter((id) => id !== 8);
-  if (!wasBreak && active.poolGroup === 'none' && nonEightPotted.length > 0) {
+  if (state.players.length === 2 && !wasBreak && active.poolGroup === 'none' && nonEightPotted.length > 0) {
     const firstPot = nonEightPotted[0];
     if (firstPot >= 1 && firstPot <= 7) {
       active.poolGroup = 'solid';

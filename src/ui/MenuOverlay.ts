@@ -1,1267 +1,630 @@
-import {
-  Check,
-  Copy,
-  Lock,
-  LogOut,
-  Plus,
-  RefreshCw,
-  Send,
-  X,
-  createIcons,
-} from 'lucide';
+import './menu.css';
+import { ArrowLeft, Check, Copy, Crown, Lock, LogOut, MessageCircle, Plus, RefreshCw, Settings, Smile, User, X, createIcons } from 'lucide';
 import type { LoadedGameAssets } from '../assets/AssetLoader';
-import {
-  CHAMPIONS,
-  type AIDifficulty,
-  type AssistLevel,
-  type ChampionId,
-  type GameMode,
-  type MatchConfig,
-  type MatchMode,
-  type RoomCreateOptions,
-  type RoomListing,
-} from '../types/game';
+import type { ProfileManager, UserProfile } from '../network/ProfileManager';
+import { CHAMPIONS, EMOTES, type EmoteId, type ChampionId, type GameMode, type MatchConfig, type NetPacket,
+  type RoomCreateOptions, type RoomListing, type Seat, type TableState } from '../types/game';
 import { ChampionPreview3D } from './ChampionPreview3D';
 
-export interface MenuCallbacks {
-  onStartMatch: (config: MatchConfig) => void;
-  onFetchPublicRooms: (modeFilter: string) => Promise<{ rooms: RoomListing[]; backendOnline: boolean }>;
-  onCreateOnlineRoom: (opts: RoomCreateOptions) => Promise<RoomListing>;
-  onJoinOnlineRoom: (code: string, password?: string) => Promise<{ ok: boolean; error?: string; room?: RoomListing }>;
+interface MenuCallbacks {
+  onStartMatch: (config:MatchConfig) => Promise<void>;
+  onFetchPublicRooms: (filter:string) => Promise<{rooms:RoomListing[]; backendOnline:boolean}>;
+  onCreateOnlineRoom: (opts:RoomCreateOptions) => Promise<RoomListing>;
+  onJoinOnlineRoom: (code:string,password?:string) => Promise<{ok:boolean;error?:string;room?:RoomListing}>;
   onLeaveOnlineRoom: () => void;
-  onOnlineConfigChange: (config: MatchConfig) => void;
-  onGuestPickChange: (champ: ChampionId, name: string, ready: boolean) => void;
-  onSendChat: (sender: string, text: string) => void;
-  onRefreshApp: () => void;
-  onExitApp: () => void;
+  onSetLobbyWatch: (active:boolean) => void;
+  isLobbyStreamLive: () => boolean;
+  send: (packet:NetPacket) => void;
+  mute: (value:boolean) => void;
 }
-
-const MODE_LABELS: Record<GameMode, string> = {
-  pool8: '8-Ball',
-  pool9: '9-Ball',
-  carom3c: '3 Băng',
-  libre: 'Líp',
-};
-
-const ASSIST_LABELS: Record<AssistLevel, string> = {
-  full: 'Đầy đủ',
-  short: 'Ngắn',
-  realistic: 'Không tia',
-};
-
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
+type Page = 'home'|'wardrobe'|'profile'|'settings'|'offline'|'setup'|'online'|'room';
+const modes = {pool8:'8 bi',pool9:'9 bi',libre:'Líp',carom3c:'3 băng'};
+const assists = {short:'Ngắn',full:'Đầy đủ',realistic:'Không tia'};
+const champions = Object.keys(CHAMPIONS) as ChampionId[];
+const carom = (mode:GameMode) => mode === 'libre' || mode === 'carom3c';
+const esc = (s:string) => s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const icon = (name:string) => `<i data-lucide="${name}" aria-hidden="true"></i>`;
+const icons = () => createIcons({icons:{ArrowLeft,Check,Copy,Crown,Lock,LogOut,MessageCircle,Plus,RefreshCw,Settings,Smile,User,X}});
+const options = (items:Record<string,string>, value:string) => Object.entries(items).map(([key,label])=>
+  `<option value="${key}" ${key===value?'selected':''}>${label}</option>`).join('');
+function get(key:string) { try { return localStorage.getItem('bida3d_'+key) || ''; } catch { return ''; } }
+function save(key:string,value:string) { try { localStorage.setItem('bida3d_'+key,value); } catch {} }
 
 export class MenuOverlay {
-  private root: HTMLElement;
-  private cb: MenuCallbacks;
-  private preview: ChampionPreview3D | null = null;
-  private assets: LoadedGameAssets;
-
-  // Player's own character selected directly in the lobby (persists across modes & room creation)
-  private myChampion: ChampionId = 'ekko';
-
-  config: MatchConfig = {
-    gameMode: 'pool8',
-    matchMode: 'online',
-    aiDifficulty: 'medium',
-    assistLevel: 'short',
-    strokeStyle: 'pullRelease',
-    autoChalk: false,
-    p1Champion: 'ekko',
-    p2Champion: 'braum',
-    p1Name: 'Cơ thủ',
-    p2Name: 'AI',
-    targetScore: 12,
-    roomName: '',
-    isPublic: true,
-    hasPassword: false,
+  private page: Page = 'home';
+  private preview: ChampionPreview3D;
+  private pane: HTMLElement;
+  private dialog: HTMLDialogElement;
+  private toast: HTMLElement;
+  private timer = 0;
+  private polling = 0;
+  private visible = true;
+  private busy = false;
+  private equipped = champions.find(c=>c===get('champ')) ?? 'braum';
+  private selected = this.equipped;
+  private nick = get('nick') || 'Cơ thủ';
+  private muted = get('muted') === '1';
+  private reduced = get('motion') ? get('motion') === 'off' : matchMedia('(prefers-reduced-motion: reduce)').matches;
+  private rooms:RoomListing[] = [];
+  private filter = 'all';
+  private search = '';
+  private loading = false;
+  private room?: RoomListing;
+  private messages:string[] = [];
+  private seats:Seat[] = [];
+  private modelVersion = 0;
+  private modelsReady = false;
+  private serverTable = false;
+  private connected = false;
+  private recentlyClosed = new Map<string, number>();
+  seat = 0;
+  config:MatchConfig = {
+    gameMode:'pool8',matchMode:'online',aiDifficulty:'medium',assistLevel:'short',
+    strokeStyle:'pullRelease',autoChalk:false,p1Champion:this.equipped,p2Champion:'ekko',
+    p1Name:this.nick,p2Name:'AI',targetScore:12,
   };
 
-  private visible = true;
-
-  // Online lobby browser state
-  private rooms: RoomListing[] = [];
-  private backendOnline = false;
-  private lobbyFilter: 'all' | GameMode = 'all';
-  private lobbySearch = '';
-  private quickCodeInput = '';
-  private playerNickname = 'Cơ thủ';
-  private lobbyError = '';
-  private pollTimer: number | null = null;
-
-  // Active room staging state
-  private roomCode = '';
-  private activeRoom: RoomListing | null = null;
-  private onlineRole: 'none' | 'host' | 'guest' = 'none';
-  private onlineStatus = '';
-  private onlineConnected = false;
-  private guestReady = false;
-  private copied = false;
-  private chatMessages: Array<{ sender: string; text: string }> = [];
-
-  // Create-room modal draft (room settings ONLY — character comes from lobby selector!)
-  private draftRoomName = 'Bàn 01 · Giao lưu';
-  private draftGameMode: GameMode = 'pool8';
-  private draftAssist: AssistLevel = 'short';
-  private draftTargetScore = 12;
-  private draftIsPublic = true;
-  private draftPassword = '';
-
-  // Password join modal target
-  private pendingLockedRoom: RoomListing | null = null;
-  private exitNotice = '';
-
-  constructor(
-    root: HTMLElement,
-    assets: LoadedGameAssets,
-    cb: MenuCallbacks,
-    initialJoinCode = ''
-  ) {
-    this.root = root;
-    this.assets = assets;
-    this.cb = cb;
-
-    const savedName = this.loadStorage('bida3d_nick');
-    if (savedName) {
-      this.playerNickname = savedName;
-      this.config.p1Name = savedName;
+  constructor(private root:HTMLElement, assets:LoadedGameAssets, private cb:MenuCallbacks, code='', private profileMgr?: ProfileManager) {
+    root.innerHTML = `<div class="club"><canvas class="cast"></canvas><main></main>
+      <dialog aria-labelledby="panel-title"></dialog><output role="status"></output></div>`;
+    if (this.profileMgr) {
+      const initial = this.profileMgr.getProfile();
+      if (initial.displayName) this.nick = initial.displayName;
+      if (champions.includes(initial.selectedChampion)) {
+        this.equipped = initial.selectedChampion;
+        this.selected = initial.selectedChampion;
+      }
+      this.config.p1Name = this.nick;
+      this.config.p1Champion = this.equipped;
+      this.profileMgr.subscribe((u) => this.onProfileSynced(u));
     }
-
-    const savedChamp = this.loadStorage('bida3d_champ') as ChampionId;
-    if (savedChamp && savedChamp in CHAMPIONS) {
-      this.myChampion = savedChamp;
-      this.config.p1Champion = savedChamp;
-    }
-
-    if (initialJoinCode) {
-      this.config.matchMode = 'online';
-      this.quickCodeInput = initialJoinCode.toUpperCase();
-    }
-
-    this.render();
-    this.startLobbyPolling();
+    this.preview = new ChampionPreview3D(root.querySelector('canvas')!,assets);
+    this.preview.reduced = this.reduced;
+    this.cb.mute(this.muted);
+    this.pane = root.querySelector('main')!;
+    this.toast = root.querySelector('output')!;
+    this.dialog = root.querySelector('dialog')!;
+    root.onclick = e => {
+      const button = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-do]');
+      if (button && !button.disabled) this.action(button.dataset.do!,button.dataset.id || '');
+    };
+    root.onsubmit = e => {
+      e.preventDefault();
+      void this.submit(e.target as HTMLFormElement);
+    };
+    root.onchange = e => this.changed(e.target as HTMLSelectElement);
+    root.oninput = e => {
+      const input = e.target as HTMLInputElement;
+      if (input.name==='search') { this.search=input.value; this.rows(); }
+    };
+    window.addEventListener('keydown',e=>{
+      if (!this.visible || this.dialog.open) return;
+      if (e.key==='Escape') {e.preventDefault(); this.back();}
+      if (!['ArrowDown','ArrowUp'].includes(e.key) || !['home','offline'].includes(this.page)) return;
+      const buttons = [...this.pane.querySelectorAll<HTMLButtonElement>('nav button')];
+      const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+      buttons[(index+(e.key==='ArrowDown'?1:-1)+buttons.length)%buttons.length]?.focus();
+      e.preventDefault();
+    });
+    this.go(code?'online':'home');
+    if (code) this.join(code);
   }
 
-  private loadStorage(key: string): string {
-    try {
-      return localStorage.getItem(key) || '';
-    } catch {
-      return '';
-    }
-  }
-
-  private saveStorage(key: string, val: string) {
-    try {
-      localStorage.setItem(key, val);
-    } catch {
-      // ignore
-    }
-  }
-
+  get cameraSpeed() { return this.reduced ? 0 : this.page==='home' ? 1 : .25; }
+  get managed() { return this.serverTable; }
+  get profile() { return {name:this.nick,champion:this.equipped}; }
   show() {
     this.visible = true;
-    this.render();
-    this.startLobbyPolling();
+    this.root.hidden = false;
+    this.go(this.room?'room':'home');
   }
-
   hide() {
     this.visible = false;
-    this.stopLobbyPolling();
-    this.preview?.dispose();
-    this.preview = null;
-    this.root.innerHTML = '';
+    this.dialog.close();
+    this.root.hidden = true;
+    this.preview.hide();
+    this.watch(false);
   }
-
-  private startLobbyPolling() {
-    this.stopLobbyPolling();
-    void this.refreshRooms();
-    this.pollTimer = window.setInterval(() => {
-      if (this.visible && this.config.matchMode === 'online' && this.onlineRole === 'none') {
-        void this.refreshRooms();
-      }
-    }, 3000);
+  showExitNotice(text:string) {
+    this.toast.textContent = text;
+    clearTimeout(this.timer);
+    this.timer = window.setTimeout(()=>this.toast.textContent='',3500);
   }
-
-  private stopLobbyPolling() {
-    if (this.pollTimer !== null) {
-      window.clearInterval(this.pollTimer);
-      this.pollTimer = null;
+  private watch(active:boolean) {
+    clearInterval(this.polling);
+    this.cb.onSetLobbyWatch(active);
+    if (active) {
+      void this.refreshRooms();
+      this.polling = window.setInterval(()=>{if (!this.cb.isLobbyStreamLive()) void this.refreshRooms();},5000);
     }
   }
-
-  async refreshRooms() {
+  private go(page:Page) {
+    this.dialog.close();
+    this.preview.clearGestures();
+    this.page=page;
+    this.root.firstElementChild!.setAttribute('data-page',page);
+    this.root.classList.toggle('still',this.reduced);
+    this.pane.scrollTop=0;
+    this.pane.innerHTML=this.screen();
+    if (page==='online') this.rows();
+    if (page==='profile') this.mountGoogleAuthIfNeeded();
+    this.watch(page==='online');
+    this.refreshModels();
+    icons();
+  }
+  private onProfileSynced(u: UserProfile) {
+    const champChanged = !this.room && u.selectedChampion !== this.equipped && champions.includes(u.selectedChampion);
+    if (!this.room) {
+      this.nick = u.displayName || 'Cơ thủ';
+      if (champions.includes(u.selectedChampion)) {
+        this.equipped = u.selectedChampion;
+        if (this.page !== 'wardrobe') this.selected = u.selectedChampion;
+      }
+      this.config.p1Name = this.nick;
+      this.config.p1Champion = this.equipped;
+    }
     if (!this.visible) return;
-    const prevHash = JSON.stringify(this.rooms);
-    const { rooms, backendOnline } = await this.cb.onFetchPublicRooms('all');
-    this.rooms = rooms;
-    this.backendOnline = backendOnline;
-    const nextHash = JSON.stringify(this.rooms);
-
-    if (
-      this.visible &&
-      this.config.matchMode === 'online' &&
-      this.onlineRole === 'none' &&
-      prevHash !== nextHash
-    ) {
-      this.updateLobbyTableDOM();
-    } else if (this.visible && this.config.matchMode === 'online' && this.onlineRole === 'none') {
-      const badge = this.root.querySelector('#lobby-srv-badge');
-      if (badge) {
-        badge.textContent = this.backendOnline
-          ? `Trực tuyến · ${this.rooms.length} bàn`
-          : `Nội bộ · ${this.rooms.length} bàn`;
+    if (this.page === 'home') {
+      const pill = this.pane.querySelector<HTMLElement>('[data-account-pill]');
+      if (pill) {
+        pill.outerHTML = this.accountPill();
+        icons();
       }
+      if (champChanged) this.refreshModels();
+    } else if (this.page === 'profile') {
+      const activeInput = document.activeElement;
+      const editingNick = activeInput instanceof HTMLInputElement && activeInput.name === 'nick';
+      if (!editingNick) {
+        this.pane.innerHTML = this.screen();
+        this.mountGoogleAuthIfNeeded();
+        icons();
+      }
+      if (champChanged) this.refreshModels();
     }
   }
-
-  appendChat(sender: string, text: string) {
-    this.chatMessages.push({ sender, text });
-    if (this.chatMessages.length > 30) this.chatMessages.shift();
-    if (this.visible && this.onlineRole !== 'none') {
-      const log = this.root.querySelector('#room-chat-log');
-      if (log) {
-        log.innerHTML = this.renderChatLines();
-        log.scrollTop = log.scrollHeight;
+  private mountGoogleAuthIfNeeded() {
+    if (!this.profileMgr) return;
+    const slot = this.pane.querySelector<HTMLElement>('[data-google-slot]');
+    if (!slot) return;
+    void this.profileMgr.mountGoogleButton(slot, (res) => {
+      if (res.ok) {
+        this.showExitNotice('Đã liên kết tài khoản Google');
+      } else if (res.error) {
+        this.showExitNotice(res.error);
       }
-    }
-  }
-
-  setOnlineState(opts: {
-    role?: 'none' | 'host' | 'guest';
-    roomCode?: string;
-    room?: RoomListing | null;
-    status?: string;
-    connected?: boolean;
-    guestReady?: boolean;
-    p2Champion?: ChampionId;
-    p2Name?: string;
-    syncedConfig?: MatchConfig;
-    error?: string;
-  }) {
-    if (opts.role !== undefined) this.onlineRole = opts.role;
-    if (opts.roomCode !== undefined) this.roomCode = opts.roomCode;
-    if (opts.room !== undefined) this.activeRoom = opts.room;
-    if (opts.status !== undefined) this.onlineStatus = opts.status;
-    if (opts.connected !== undefined) this.onlineConnected = opts.connected;
-    if (opts.guestReady !== undefined) this.guestReady = opts.guestReady;
-    if (opts.p2Champion) this.config.p2Champion = opts.p2Champion;
-    if (opts.p2Name) this.config.p2Name = opts.p2Name;
-    if (opts.error !== undefined) this.lobbyError = opts.error;
-    if (opts.syncedConfig) {
-      this.config = { ...opts.syncedConfig };
-      if (this.onlineRole === 'guest') {
-        this.config.p2Champion = this.myChampion;
-      }
-    }
-    if (this.visible) this.render();
-  }
-
-  private getFilteredRooms(): RoomListing[] {
-    const q = this.lobbySearch.trim().toLowerCase();
-    return this.rooms.filter((r) => {
-      if (this.lobbyFilter !== 'all' && r.gameMode !== this.lobbyFilter) return false;
-      if (!q) return true;
-      return (
-        r.name.toLowerCase().includes(q) ||
-        r.code.toLowerCase().includes(q) ||
-        r.hostName.toLowerCase().includes(q)
-      );
     });
   }
-
-  private renderLobbyRowsHTML(): string {
-    const filtered = this.getFilteredRooms();
-    if (filtered.length === 0) {
-      return `
-        <div class="empty-lobby">
-          <div>${this.rooms.length === 0 ? 'Chưa có bàn nào đang mở.' : 'Không có bàn phù hợp bộ lọc.'}</div>
-          <button type="button" class="btn-primary" id="btn-empty-create">
-            <i data-lucide="plus" style="width:15px;height:15px;"></i> Tạo bàn mới
-          </button>
-        </div>
-      `;
+  private accountPill() {
+    const u = this.profileMgr?.getProfile();
+    const isGoogle = u?.authProvider === 'google';
+    const avatar = u?.avatarUrl
+      ? `<img class="acct-avatar" src="${esc(u.avatarUrl)}" alt="" referrerpolicy="no-referrer">`
+      : icon('user');
+    const sub = isGoogle ? 'Google' : 'Hồ sơ';
+    return `<button type="button" class="account-pill" data-do="profile" data-account-pill aria-label="Hồ sơ tài khoản">
+      ${avatar}<span class="acct-name">${esc(this.nick)}</span><small class="acct-tag">${sub}</small></button>`;
+  }
+  private refreshModels() {
+    const page = this.page;
+    const version = ++this.modelVersion;
+    const show = ['home','wardrobe','profile','offline','settings','setup','room'].includes(page);
+    if (!show) {
+      this.preview.hide();
+      return;
     }
-
-    return `
-      <table class="lobby-table">
-        <thead>
-          <tr>
-            <th scope="col">Bàn</th>
-            <th scope="col">Thể loại</th>
-            <th scope="col">Chủ bàn</th>
-            <th scope="col">Người chơi</th>
-            <th scope="col">Trạng thái</th>
-            <th scope="col" style="text-align:right;">Thao tác</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${filtered
-            .map((r) => {
-              const modeTxt =
-                r.gameMode === 'carom3c' || r.gameMode === 'libre'
-                  ? `${MODE_LABELS[r.gameMode]} · ${r.targetScore}đ`
-                  : MODE_LABELS[r.gameMode];
-              const isFull = r.players >= r.maxPlayers || r.status === 'playing';
-              const hostChampName = CHAMPIONS[r.hostChampion]?.name || r.hostChampion;
-              return `
-                <tr>
-                  <th scope="row" class="lobby-col-room">
-                    <div class="lobby-room-title-row">
-                      ${r.hasPassword ? '<i data-lucide="lock" class="lobby-lock-ico" aria-label="Có mật khẩu"></i>' : ''}
-                      <span class="lobby-room-name">${escapeHtml(r.name)}</span>
-                    </div>
-                    <div class="lobby-room-sub mono">
-                      #${escapeHtml(r.code)} · Tia: ${ASSIST_LABELS[r.assistLevel]}
-                    </div>
-                  </th>
-                  <td class="lobby-col-mode">${modeTxt}</td>
-                  <td class="lobby-col-host">
-                    <div class="lobby-host-name">${escapeHtml(r.hostName)}</div>
-                    <div class="lobby-host-champ">${escapeHtml(hostChampName)}</div>
-                  </td>
-                  <td class="lobby-col-players mono">${r.players}/${r.maxPlayers}</td>
-                  <td class="lobby-col-status">
-                    <span class="status-tag ${isFull ? '' : 'is-open'}">
-                      ${isFull ? 'Đang đấu' : 'Đang chờ'}
-                    </span>
-                  </td>
-                  <td class="lobby-col-action">
-                    <button
-                      type="button"
-                      class="${isFull ? 'btn-ghost' : 'btn-primary'} lobby-join-btn"
-                      data-join-code="${escapeHtml(r.code)}"
-                      ${isFull ? 'disabled' : ''}
-                    >
-                      ${isFull ? 'Đủ người' : 'Vào bàn'}
-                    </button>
-                  </td>
-                </tr>
-              `;
-            })
-            .join('')}
-        </tbody>
-      </table>
-    `;
-  }
-
-  showExitNotice(msg: string) {
-    this.exitNotice = msg;
-    if (this.visible) this.render();
-  }
-
-  private updateLobbyTableDOM() {
-    const wrap = this.root.querySelector('#lobby-table-wrap');
-    if (!wrap) return;
-    wrap.innerHTML = this.renderLobbyRowsHTML();
-    const badge = this.root.querySelector('#lobby-srv-badge');
-    if (badge) {
-      badge.textContent = this.backendOnline
-        ? `Trực tuyến · ${this.rooms.length} bàn`
-        : `Nội bộ · ${this.rooms.length} bàn`;
-    }
-    createIcons({ icons: { Check, Copy, Lock, LogOut, Plus, RefreshCw, Send, X } });
-    this.bindLobbyRowEvents();
-  }
-
-  private renderChatLines(): string {
-    if (this.chatMessages.length === 0) {
-      return '<div style="color:var(--text-dim);">Chưa có tin nhắn trong bàn.</div>';
-    }
-    return this.chatMessages
-      .map((m) => `<div><strong>${escapeHtml(m.sender)}:</strong> ${escapeHtml(m.text)}</div>`)
-      .join('');
-  }
-
-  private renderCharacterPanel(): string {
-    const current = CHAMPIONS[this.myChampion];
-    return `
-      <aside class="lobby-character-panel" aria-label="Chọn nhân vật của bạn">
-        <div class="block-head">
-          <p class="section-title">Nhân vật của bạn</p>
-          <span id="preview-champ-tag" class="status-tag mono">
-            ${this.assets.nativeMixamoChampions.has(this.myChampion) ? 'Mixamo' : current.region}
-          </span>
-        </div>
-
-        <div class="preview-stage-wrap">
-          <canvas id="champ-preview-canvas" class="preview-canvas"></canvas>
-          <div class="preview-labels">
-            <strong id="preview-champ-name">${current.name}</strong>
-            <span>${current.badgeText}</span>
-          </div>
-        </div>
-
-        <div class="champ-grid" id="lobby-champ-grid">
-          ${Object.values(CHAMPIONS)
-            .map((c) => {
-              const isSel = this.myChampion === c.id;
-              const tag = this.assets.nativeMixamoChampions.has(c.id) ? 'Mixamo' : c.region;
-              return `
-                <button type="button" class="champ-btn ${isSel ? 'is-selected' : ''}" data-my-champ="${c.id}">
-                  <span class="champ-btn-name">${c.name}</span>
-                  <span class="champ-btn-tag">${tag}</span>
-                </button>
-              `;
-            })
-            .join('')}
-        </div>
-      </aside>
-    `;
-  }
-
-  private renderOnlineLeft(): string {
-    if (this.onlineRole !== 'none') {
-      return this.renderRoomStagingLeft();
-    }
-
-    return `
-      <div class="lobby-left">
-        <div class="lobby-toolbar lobby-toolbar-top">
-          <div class="seg-row lobby-filter-row" role="group" aria-label="Lọc thể loại bida">
-            ${(['all', 'pool8', 'pool9', 'carom3c', 'libre'] as const)
-              .map(
-                (f) => `
-                  <button type="button" class="seg-btn ${this.lobbyFilter === f ? 'is-active' : ''}" data-lobby-filter="${f}">
-                    ${f === 'all' ? 'Tất cả' : MODE_LABELS[f]}
-                  </button>
-                `
-              )
-              .join('')}
-          </div>
-
-          <div class="lobby-search-row">
-            <input
-              type="search"
-              id="lobby-search"
-              class="field-input lobby-search-input"
-              placeholder="Tìm tên bàn / mã..."
-              value="${escapeHtml(this.lobbySearch)}"
-              aria-label="Tìm tên bàn hoặc mã phòng"
-            />
-            <button type="button" id="btn-refresh-rooms" class="btn-secondary lobby-compact-btn" title="Làm mới danh sách bàn">
-              <i data-lucide="refresh-cw" style="width:14px;height:14px;"></i>
-              <span class="hide-compact-label">Làm mới</span>
-            </button>
-            <button type="button" id="btn-open-create-dialog" class="btn-primary lobby-compact-btn">
-              <i data-lucide="plus" style="width:15px;height:15px;"></i>
-              <span>Tạo bàn</span>
-            </button>
-          </div>
-        </div>
-
-        ${this.lobbyError ? `<div class="error-inline" role="alert">${escapeHtml(this.lobbyError)}</div>` : ''}
-
-        <div tabindex="0" role="region" aria-label="Danh sách bàn đang mở" class="lobby-table-wrap" id="lobby-table-wrap">
-          ${this.renderLobbyRowsHTML()}
-        </div>
-
-        <div class="lobby-toolbar lobby-toolbar-bottom">
-          <div class="lobby-nick-row">
-            <label class="lobby-nick-label">
-              <span>Tên bạn:</span>
-              <input
-                type="text"
-                id="input-player-nick"
-                class="field-input lobby-nick-input"
-                maxlength="24"
-                value="${escapeHtml(this.playerNickname)}"
-              />
-            </label>
-            <span id="lobby-srv-badge" class="status-tag mono">
-              ${this.backendOnline ? `Trực tuyến · ${this.rooms.length} bàn` : `Nội bộ · ${this.rooms.length} bàn`}
-            </span>
-          </div>
-
-          <div class="lobby-quick-row">
-            <input
-              type="text"
-              id="input-quick-code"
-              class="field-input mono lobby-quick-code"
-              placeholder="Mã bàn..."
-              maxlength="10"
-              value="${escapeHtml(this.quickCodeInput)}"
-              aria-label="Nhập mã bàn để vào trực tiếp"
-            />
-            <button type="button" id="btn-quick-join" class="btn-secondary">Vào mã</button>
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
-  private renderRoomStagingLeft(): string {
-    const isHost = this.onlineRole === 'host';
-    const isCarom = this.config.gameMode === 'carom3c' || this.config.gameMode === 'libre';
-    const roomTitle = this.activeRoom?.name || this.config.roomName || `Bàn #${this.roomCode}`;
-    const isPublic = this.activeRoom ? this.activeRoom.isPublic : this.config.isPublic !== false;
-    const hasPwd = this.activeRoom ? this.activeRoom.hasPassword : Boolean(this.config.hasPassword);
-
-    return `
-      <div class="lobby-left lobby-staging-left">
-        <div class="room-header-bar">
-          <div class="room-head-info">
-            <div class="room-title-row">
-              <strong class="room-title-text">${escapeHtml(roomTitle)}</strong>
-              <span class="status-tag mono">#${escapeHtml(this.roomCode)}</span>
-              <span class="status-tag">${isPublic ? 'Công khai' : 'Riêng tư'}</span>
-              ${hasPwd ? '<span class="status-tag"><i data-lucide="lock" style="width:11px;height:11px;"></i> Mật khẩu</span>' : ''}
-            </div>
-            <div class="room-status-sub">
-              ${escapeHtml(this.onlineStatus || (this.onlineConnected ? 'Đã đủ 2 người chơi' : 'Đang chờ đối thủ vào bàn...'))}
-            </div>
-          </div>
-
-          <div class="room-head-actions">
-            <button type="button" id="btn-copy-link" class="btn-secondary">
-              <i data-lucide="${this.copied ? 'check' : 'copy'}" style="width:14px;height:14px;"></i>
-              <span>${this.copied ? 'Đã sao chép' : 'Link mời'}</span>
-            </button>
-            <button type="button" id="btn-leave-room" class="btn-ghost">Rời bàn</button>
-          </div>
-        </div>
-
-        <div class="seat-grid">
-          <div class="seat-card is-ready">
-            <div class="block-head">
-              <span class="section-title">Chủ bàn (P1)</span>
-              <span class="status-tag is-open">Sẵn sàng</span>
-            </div>
-            <div class="seat-player-name">${escapeHtml(this.config.p1Name)}</div>
-            <div id="seat-p1-champ" class="seat-champ-line">Tướng: ${CHAMPIONS[this.config.p1Champion].name}</div>
-          </div>
-
-          <div class="seat-card ${this.onlineConnected && this.guestReady ? 'is-ready' : ''}">
-            <div class="block-head">
-              <span class="section-title">Khách (P2)</span>
-              <span class="status-tag ${this.onlineConnected && this.guestReady ? 'is-open' : ''}">
-                ${!this.onlineConnected ? 'Trống' : this.guestReady ? 'Sẵn sàng' : 'Chưa sẵn sàng'}
-              </span>
-            </div>
-            <div class="seat-player-name">${this.onlineConnected ? escapeHtml(this.config.p2Name) : 'Đang chờ đối thủ...'}</div>
-            <div id="seat-p2-champ" class="seat-champ-line">
-              ${this.onlineConnected ? `Tướng: ${CHAMPIONS[this.config.p2Champion].name}` : 'Bàn đã hiện trên sảnh công khai'}
-            </div>
-          </div>
-        </div>
-
-        <div class="block">
-          <div class="block-head">
-            <p class="section-title">Luật bàn</p>
-            ${!isHost ? '<span style="font-size:0.72rem;color:var(--text-dim);">Do chủ bàn điều chỉnh</span>' : ''}
-          </div>
-          <div class="seg-row">
-            ${(['pool8', 'pool9', 'carom3c', 'libre'] as GameMode[])
-              .map(
-                (m) => `
-                  <button
-                    type="button"
-                    class="seg-btn ${this.config.gameMode === m ? 'is-active' : ''}"
-                    data-game-mode="${m}"
-                    ${!isHost ? 'disabled' : ''}
-                  >
-                    ${MODE_LABELS[m]}
-                  </button>
-                `
-              )
-              .join('')}
-          </div>
-          <div class="form-grid-2">
-            <label class="field-label">
-              <span>Tia ngắm</span>
-              <select id="sel-assist" class="field-select" ${!isHost ? 'disabled' : ''}>
-                <option value="full" ${this.config.assistLevel === 'full' ? 'selected' : ''}>Đầy đủ</option>
-                <option value="short" ${this.config.assistLevel === 'short' ? 'selected' : ''}>Ngắn</option>
-                <option value="realistic" ${this.config.assistLevel === 'realistic' ? 'selected' : ''}>Không tia</option>
-              </select>
-            </label>
-            ${
-              isCarom
-                ? `<label class="field-label">
-                     <span>Điểm thắng</span>
-                     <select id="target-pts" class="field-select" ${!isHost ? 'disabled' : ''}>
-                       ${[10, 12, 15, 20, 25]
-                         .map((n) => `<option value="${n}" ${this.config.targetScore === n ? 'selected' : ''}>${n} điểm</option>`)
-                         .join('')}
-                     </select>
-                   </label>`
-                : `<div class="field-label"><span>Đấu trường</span><div style="padding:0.45rem 0;color:var(--text);">Bàn 6 lỗ tiêu chuẩn</div></div>`
-            }
-          </div>
-        </div>
-
-        <div class="chat-box">
-          <div class="chat-log" id="room-chat-log">${this.renderChatLines()}</div>
-          <form id="room-chat-form" style="display:flex;gap:0.4rem;">
-            <input type="text" id="room-chat-input" class="field-input" placeholder="Nhắn tin trong bàn..." maxlength="120" />
-            <button type="submit" class="btn-secondary" aria-label="Gửi tin nhắn">
-              <i data-lucide="send" style="width:14px;height:14px;"></i>
-            </button>
-          </form>
-        </div>
-
-        ${
-          isHost
-            ? `<button type="button" id="btn-start-match" class="btn-primary" style="width:100%;padding:0.75rem;" ${!this.onlineConnected ? 'disabled' : ''}>
-                 ${!this.onlineConnected ? 'Đang chờ đối thủ vào bàn...' : 'Bắt đầu trận đấu'}
-               </button>`
-            : `<button type="button" id="btn-guest-ready" class="${this.guestReady ? 'btn-secondary' : 'btn-primary'}" style="width:100%;padding:0.75rem;">
-                 ${this.guestReady ? 'Đã sẵn sàng · Chờ chủ bàn bắt đầu' : 'Xác nhận sẵn sàng'}
-               </button>`
-        }
-      </div>
-    `;
-  }
-
-  private renderOfflineLeft(): string {
-    const isCarom = this.config.gameMode === 'carom3c' || this.config.gameMode === 'libre';
-    const isAI = this.config.matchMode === 'ai';
-
-    return `
-      <div class="lobby-left lobby-offline-left">
-        <div class="lobby-offline-main">
-          <div class="block">
-            <p class="section-title">Thể loại</p>
-            <div class="seg-row">
-              ${(['pool8', 'pool9', 'carom3c', 'libre'] as GameMode[])
-                .map(
-                  (m) => `
-                    <button type="button" class="seg-btn ${this.config.gameMode === m ? 'is-active' : ''}" data-game-mode="${m}">
-                      ${MODE_LABELS[m]}
-                    </button>
-                  `
-                )
-                .join('')}
-            </div>
-          </div>
-
-          <div class="block">
-            <p class="section-title">Thiết lập</p>
-            <div class="${isAI && isCarom ? 'form-grid-3' : 'form-grid-2'}">
-              <label class="field-label">
-                <span>Tia ngắm</span>
-                <select id="sel-assist" class="field-select">
-                  <option value="full" ${this.config.assistLevel === 'full' ? 'selected' : ''}>Đầy đủ</option>
-                  <option value="short" ${this.config.assistLevel === 'short' ? 'selected' : ''}>Ngắn</option>
-                  <option value="realistic" ${this.config.assistLevel === 'realistic' ? 'selected' : ''}>Không tia</option>
-                </select>
-              </label>
-
-              ${
-                isAI
-                  ? `<label class="field-label">
-                       <span>Trình độ AI</span>
-                       <select id="ai-diff" class="field-select">
-                         <option value="easy" ${this.config.aiDifficulty === 'easy' ? 'selected' : ''}>Dễ</option>
-                         <option value="medium" ${this.config.aiDifficulty === 'medium' ? 'selected' : ''}>Trung bình</option>
-                         <option value="pro" ${this.config.aiDifficulty === 'pro' ? 'selected' : ''}>Cao thủ</option>
-                       </select>
-                     </label>`
-                  : isCarom
-                  ? `<label class="field-label">
-                       <span>Điểm thắng</span>
-                       <select id="target-pts" class="field-select">
-                         ${[10, 12, 15, 20, 25]
-                           .map((n) => `<option value="${n}" ${this.config.targetScore === n ? 'selected' : ''}>${n} điểm</option>`)
-                           .join('')}
-                       </select>
-                     </label>`
-                  : `<div class="field-label"><span>Chế độ</span><div class="field-static-val">Tự do · Có hoàn tác</div></div>`
-              }
-
-              ${
-                isAI && isCarom
-                  ? `<label class="field-label">
-                       <span>Điểm thắng</span>
-                       <select id="target-pts" class="field-select">
-                         ${[10, 12, 15, 20, 25]
-                           .map((n) => `<option value="${n}" ${this.config.targetScore === n ? 'selected' : ''}>${n} điểm</option>`)
-                           .join('')}
-                       </select>
-                     </label>`
-                  : ''
-              }
-            </div>
-
-            ${
-              isAI
-                ? `<div class="offline-hint">Đối thủ AI được chọn ngẫu nhiên khi bắt đầu trận.</div>`
-                : ''
-            }
-          </div>
-        </div>
-
-        <button type="button" id="btn-start-match" class="btn-primary lobby-start-cta">
-          Vào bàn
-        </button>
-      </div>
-    `;
-  }
-
-  private renderDialogs(): string {
-    const isCaromDraft = this.draftGameMode === 'carom3c' || this.draftGameMode === 'libre';
-    return `
-      <!-- Native <dialog> Modal: Tạo bàn chi tiết (không chọn sẵn nhân vật trong dialog) -->
-      <dialog id="dlg-create-room" class="bw-dialog" closedby="any" aria-labelledby="dlg-create-title">
-        <div class="dialog-head">
-          <h1 id="dlg-create-title" class="dialog-title">Tạo bàn Multiplayer</h1>
-          <button type="button" class="btn-ghost dialog-close-btn" data-close-dialog="dlg-create-room" aria-label="Đóng">
-            <i data-lucide="x" style="width:16px;height:16px;"></i>
-          </button>
-        </div>
-        <form id="form-create-room">
-          <div class="dialog-body">
-            <div class="form-grid-2">
-              <label class="field-label">
-                <span>Tên bàn</span>
-                <input type="text" id="cr-name" class="field-input" required maxlength="42" value="${escapeHtml(this.draftRoomName)}" autofocus />
-              </label>
-              <label class="field-label">
-                <span>Tên chủ bàn</span>
-                <input type="text" id="cr-host-name" class="field-input" required maxlength="24" value="${escapeHtml(this.playerNickname)}" />
-              </label>
-            </div>
-
-            <div class="field-label">
-              <span>Thể loại bida</span>
-              <div class="seg-row" id="cr-mode-group">
-                ${(['pool8', 'pool9', 'carom3c', 'libre'] as GameMode[])
-                  .map(
-                    (m) => `
-                      <button type="button" class="seg-btn ${this.draftGameMode === m ? 'is-active' : ''}" data-cr-mode="${m}">
-                        ${MODE_LABELS[m]}
-                      </button>
-                    `
-                  )
-                  .join('')}
-              </div>
-            </div>
-
-            <div class="form-grid-2">
-              <label class="field-label">
-                <span>Tia ngắm</span>
-                <select id="cr-assist" class="field-select">
-                  <option value="full" ${this.draftAssist === 'full' ? 'selected' : ''}>Đầy đủ</option>
-                  <option value="short" ${this.draftAssist === 'short' ? 'selected' : ''}>Ngắn</option>
-                  <option value="realistic" ${this.draftAssist === 'realistic' ? 'selected' : ''}>Không tia</option>
-                </select>
-              </label>
-
-              <label class="field-label" id="cr-target-wrap" style="${isCaromDraft ? '' : 'display:none;'}">
-                <span>Điểm thắng</span>
-                <select id="cr-target" class="field-select">
-                  ${[10, 12, 15, 20, 25]
-                    .map((n) => `<option value="${n}" ${this.draftTargetScore === n ? 'selected' : ''}>${n} điểm</option>`)
-                    .join('')}
-                </select>
-              </label>
-            </div>
-
-            <div class="form-grid-2">
-              <label class="field-label">
-                <span>Hiển thị trên sảnh</span>
-                <select id="cr-visibility" class="field-select">
-                  <option value="public" ${this.draftIsPublic ? 'selected' : ''}>Công khai (mọi người thấy bàn)</option>
-                  <option value="private" ${!this.draftIsPublic ? 'selected' : ''}>Riêng tư (chỉ vào bằng mã/link)</option>
-                </select>
-              </label>
-
-              <label class="field-label">
-                <span>Mật khẩu bàn (tuỳ chọn)</span>
-                <input type="text" id="cr-password" class="field-input" maxlength="24" placeholder="Để trống nếu không khóa" value="${escapeHtml(this.draftPassword)}" />
-              </label>
-            </div>
-          </div>
-
-          <div class="dialog-foot">
-            <button type="button" class="btn-ghost" data-close-dialog="dlg-create-room">Hủy</button>
-            <button type="submit" class="btn-primary">Tạo bàn & Mở phòng</button>
-          </div>
-        </form>
-      </dialog>
-
-      <!-- Native <dialog> Modal: Nhập mật khẩu vào bàn -->
-      <dialog id="dlg-room-password" class="bw-dialog" closedby="any" aria-labelledby="dlg-pwd-title" style="width:min(380px, calc(100vw - 2rem));">
-        <div class="dialog-head">
-          <h1 id="dlg-pwd-title" class="dialog-title">Nhập mật khẩu bàn</h1>
-          <button type="button" class="btn-ghost dialog-close-btn" data-close-dialog="dlg-room-password" aria-label="Đóng">
-            <i data-lucide="x" style="width:16px;height:16px;"></i>
-          </button>
-        </div>
-        <form id="form-room-password">
-          <div class="dialog-body">
-            <div id="dlg-pwd-room-name" style="font-size:0.84rem;color:var(--text-muted);"></div>
-            <label class="field-label">
-              <span>Mật khẩu</span>
-              <input type="password" id="input-room-pwd" class="field-input" required autofocus />
-            </label>
-            <div id="dlg-pwd-error" class="error-inline" style="display:none;"></div>
-          </div>
-          <div class="dialog-foot">
-            <button type="button" class="btn-ghost" data-close-dialog="dlg-room-password">Hủy</button>
-            <button type="submit" class="btn-primary">Vào bàn</button>
-          </div>
-        </form>
-      </dialog>
-    `;
-  }
-
-  private render() {
-    if (!this.visible) return;
-    this.preview?.dispose();
-    this.preview = null;
-
-    const tabs: Array<{ id: MatchMode; label: string }> = [
-      { id: 'online', label: 'Multiplayer' },
-      { id: 'ai', label: 'Đấu AI' },
-      { id: 'practice', label: 'Tập luyện' },
-    ];
-
-    this.root.innerHTML = `
-      <div class="menu-backdrop">
-        <div class="menu-shell">
-          <header class="menu-topbar">
-            <div class="brand-mark">
-              <h1 class="brand-title">BIDA 3D</h1>
-              <span class="brand-meta">6 Lỗ · 3 Băng · Líp</span>
-            </div>
-
-            <div class="menu-topbar-right">
-              <div class="mode-tablist" role="tablist" aria-label="Chế độ chơi">
-                ${tabs
-                  .map(
-                    (t) => `
-                      <button
-                        type="button"
-                        role="tab"
-                        class="mode-tab"
-                        aria-selected="${this.config.matchMode === t.id ? 'true' : 'false'}"
-                        data-match-mode="${t.id}"
-                      >
-                        ${t.label}
-                      </button>
-                    `
-                  )
-                  .join('')}
-              </div>
-
-              <div class="menu-sys-actions" role="group" aria-label="Điều khiển ứng dụng">
-                <button type="button" id="btn-app-refresh" class="sys-icon-btn" title="Làm mới ứng dụng" aria-label="Làm mới ứng dụng">
-                  <i data-lucide="refresh-cw" aria-hidden="true"></i>
-                </button>
-                <button type="button" id="btn-app-exit" class="sys-icon-btn" title="Thoát ứng dụng" aria-label="Thoát ứng dụng">
-                  <i data-lucide="log-out" aria-hidden="true"></i>
-                </button>
-              </div>
-            </div>
-          </header>
-
-          <main class="menu-body">
-            ${
-              this.exitNotice
-                ? `<div class="menu-exit-notice" role="status">
-                     <span>${escapeHtml(this.exitNotice)}</span>
-                     <button type="button" id="btn-dismiss-exit-notice" class="btn-ghost" style="padding:0.2rem 0.5rem;font-size:0.76rem;">Đóng</button>
-                   </div>`
-                : ''
-            }
-            <div class="split-grid">
-              ${this.config.matchMode === 'online' ? this.renderOnlineLeft() : this.renderOfflineLeft()}
-              ${this.renderCharacterPanel()}
-            </div>
-          </main>
-        </div>
-        ${this.renderDialogs()}
-      </div>
-    `;
-
-    createIcons({ icons: { Check, Copy, Lock, LogOut, Plus, RefreshCw, Send, X } });
-
-    const previewCanvas = this.root.querySelector('#champ-preview-canvas') as HTMLCanvasElement | null;
-    if (previewCanvas) {
-      this.preview = new ChampionPreview3D(previewCanvas, this.assets);
-      this.preview.setChampion(this.myChampion);
-    }
-
-    this.bindEvents();
-  }
-
-  private applyMyChampionSelection(cid: ChampionId) {
-    this.myChampion = cid;
-    this.saveStorage('bida3d_champ', cid);
-
-    const isGuest = this.config.matchMode === 'online' && this.onlineRole === 'guest';
-    if (isGuest) {
-      this.config.p2Champion = cid;
-      const guestName = this.playerNickname.trim() || CHAMPIONS[cid].name;
-      this.config.p2Name = guestName;
-      this.cb.onGuestPickChange(cid, guestName, this.guestReady);
-      const seatP2 = this.root.querySelector('#seat-p2-champ');
-      if (seatP2) seatP2.textContent = `Tướng: ${CHAMPIONS[cid].name}`;
-    } else {
-      this.config.p1Champion = cid;
-      this.config.p1Name = this.playerNickname.trim() || CHAMPIONS[cid].name;
-      if (this.config.matchMode === 'online' && this.onlineRole === 'host') {
-        const seatP1 = this.root.querySelector('#seat-p1-champ');
-        if (seatP1) seatP1.textContent = `Tướng: ${CHAMPIONS[cid].name}`;
-        this.notifyLobbySync();
-      }
-    }
-
-    // Update 3D model on pedestal & buttons cleanly in-place (zero full-page flash!)
-    this.preview?.setChampion(cid);
-    const nameEl = this.root.querySelector('#preview-champ-name');
-    const tagEl = this.root.querySelector('#preview-champ-tag');
-    if (nameEl) nameEl.textContent = CHAMPIONS[cid].name;
-    if (tagEl) {
-      tagEl.textContent = this.assets.nativeMixamoChampions.has(cid)
-        ? 'Mixamo'
-        : CHAMPIONS[cid].region;
-    }
-    this.root.querySelectorAll('[data-my-champ]').forEach((btn) => {
-      btn.classList.toggle('is-selected', btn.getAttribute('data-my-champ') === cid);
+    this.preview.active = true;
+    this.modelsReady = false;
+    const ids = page==='room' ? this.seats.map(s=>s.champion) : [page==='wardrobe'?this.selected:this.equipped];
+    const btn = this.pane.querySelector<HTMLButtonElement>('[data-do="equip"]');
+    if (btn) btn.disabled=true;
+    this.preview.show(ids,page==='room'?this.room?.maxPlayers:1).then(()=>{
+      if (version!==this.modelVersion) return;
+      this.modelsReady=true;
+      if (btn) btn.disabled=false;
+      this.updateAction();
+    }).catch(()=>this.showExitNotice('Không tải được nhân vật. Hãy chọn lại.'));
+    if (page==='wardrobe') this.pane.querySelectorAll<HTMLImageElement>('img[data-face]').forEach(img=>{
+      void this.preview.portrait(img.dataset.face as ChampionId,img).catch(()=>img.hidden=true);
     });
   }
+  private head(title:string) {
+    return `<header><button type="button" data-do="back" aria-label="Quay lại">${icon('arrow-left')}</button><h2>${title}</h2></header>`;
+  }
+  private screen() {
+    const cfg=this.config;
+    switch(this.page) {
+      case 'home': return `<section class="front">
+        <h1 aria-label="Bida 3D">BIDA<span>3D</span></h1>
+        <nav><button data-do="online">Online</button><button data-do="offline">Offline</button>
+        <button data-do="wardrobe">Nhân vật</button><button data-do="settings">Cài đặt</button></nav>
+        ${this.accountPill()}
+        </section>`;
+      case 'profile': {
+        const u = this.profileMgr?.getProfile();
+        const matches = u?.matchesPlayed ?? 0;
+        const wins = u?.wins ?? 0;
+        const highRun = u?.highRun ?? 0;
+        const winRate = matches > 0 ? `${Math.round((wins / matches) * 100)}%` : '—';
+        const isGoogle = u?.authProvider === 'google';
+        const synced = this.profileMgr?.isServerBacked() ?? false;
+        const restrictedWebView = this.profileMgr?.isRestrictedInAppWebView() ?? false;
+        const hasGoogleId = Boolean(this.profileMgr?.getGoogleClientId());
 
-  private bindLobbyRowEvents() {
-    this.root.querySelector('#btn-empty-create')?.addEventListener('click', () => this.openCreateDialog());
-    this.root.querySelectorAll('[data-join-code]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const code = el.getAttribute('data-join-code') || '';
-        const room = this.rooms.find((r) => r.code === code) || null;
-        if (room?.hasPassword) {
-          this.openPasswordDialog(room);
+        let authBlock = '';
+        if (isGoogle && u) {
+          const av = u.avatarUrl
+            ? `<img class="acct-avatar" src="${esc(u.avatarUrl)}" alt="" referrerpolicy="no-referrer">`
+            : icon('user');
+          authBlock = `<div class="profile-auth">
+            <div class="auth-row">${av}<div><strong>${esc(u.email || u.displayName)}</strong><small>Tài khoản Google đã xác thực</small></div></div>
+            <button type="button" class="ghost-btn" data-do="logout">${icon('log-out')} Đăng xuất</button>
+          </div>`;
+        } else if (restrictedWebView) {
+          authBlock = `<div class="profile-auth">
+            <small class="auth-status">${synced ? 'Hồ sơ cơ bản · Đã lưu trên máy chủ' : 'Hồ sơ cơ bản trên thiết bị'}</small>
+            <p class="auth-note">Trình duyệt nhúng chặn đăng nhập Google. Mở bằng Safari hoặc Chrome để liên kết tài khoản.</p>
+            <button type="button" class="ghost-btn" data-do="copy-site">${icon('copy')} Sao chép liên kết trang</button>
+          </div>`;
+        } else if (hasGoogleId) {
+          authBlock = `<div class="profile-auth">
+            <small class="auth-status">${synced ? 'Hồ sơ cơ bản · Đã lưu trên máy chủ' : 'Hồ sơ cơ bản trên thiết bị'}</small>
+            <div class="google-slot" data-google-slot></div>
+          </div>`;
         } else {
-          void this.performJoin(code, '');
+          authBlock = `<div class="profile-auth">
+            <small class="auth-status">${synced ? 'Hồ sơ cơ bản · Đã lưu trên máy chủ' : 'Hồ sơ cơ bản trên thiết bị'}</small>
+            <p class="auth-note">Hồ sơ tự động lưu theo phiên máy chủ. Liên kết Google sẽ bật khi khai báo GOOGLE_CLIENT_ID.</p>
+          </div>`;
         }
-      });
-    });
-  }
 
-  private openCreateDialog() {
-    const dlg = this.root.querySelector('#dlg-create-room') as HTMLDialogElement | null;
-    if (!dlg) return;
-    if (!dlg.open) dlg.showModal();
-  }
-
-  private openPasswordDialog(room: RoomListing) {
-    this.pendingLockedRoom = room;
-    const dlg = this.root.querySelector('#dlg-room-password') as HTMLDialogElement | null;
-    const lbl = this.root.querySelector('#dlg-pwd-room-name');
-    const errEl = this.root.querySelector('#dlg-pwd-error') as HTMLElement | null;
-    const inp = this.root.querySelector('#input-room-pwd') as HTMLInputElement | null;
-    if (lbl) lbl.textContent = `${room.name} (#${room.code})`;
-    if (errEl) errEl.style.display = 'none';
-    if (inp) inp.value = '';
-    if (dlg && !dlg.open) dlg.showModal();
-  }
-
-  private async performJoin(code: string, password: string): Promise<boolean> {
-    this.lobbyError = '';
-    this.config.p2Champion = this.myChampion;
-    this.config.p2Name = this.playerNickname.trim() || CHAMPIONS[this.myChampion].name;
-    const res = await this.cb.onJoinOnlineRoom(code, password);
-    if (!res.ok) {
-      this.lobbyError = res.error || 'Không thể vào bàn này.';
-      if (this.visible && this.onlineRole === 'none') this.render();
-      return false;
-    }
-    this.onlineRole = 'guest';
-    this.roomCode = code.trim().toUpperCase();
-    this.activeRoom = res.room || null;
-    this.chatMessages = [];
-    this.render();
-    return true;
-  }
-
-  private setupDialogLightDismissFallback(dlg: HTMLDialogElement) {
-    if ('closedBy' in HTMLDialogElement.prototype) return;
-    const outside = (e: PointerEvent) => {
-      const r = dlg.getBoundingClientRect();
-      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-    };
-    let pressedOutside = false;
-    dlg.addEventListener('pointerdown', (e) => {
-      pressedOutside = outside(e);
-    });
-    dlg.addEventListener('pointerup', (e) => {
-      if (pressedOutside && outside(e)) dlg.close();
-    });
-  }
-
-  private bindEvents() {
-    const isGuest = this.config.matchMode === 'online' && this.onlineRole === 'guest';
-
-    this.root.querySelector('#btn-app-refresh')?.addEventListener('click', () => {
-      this.cb.onRefreshApp();
-    });
-
-    this.root.querySelector('#btn-app-exit')?.addEventListener('click', () => {
-      this.cb.onExitApp();
-    });
-
-    this.root.querySelector('#btn-dismiss-exit-notice')?.addEventListener('click', () => {
-      this.exitNotice = '';
-      this.render();
-    });
-
-    // Top mode tabs
-    this.root.querySelectorAll('[data-match-mode]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const next = el.getAttribute('data-match-mode') as MatchMode;
-        if (this.config.matchMode === next) return;
-        if (this.config.matchMode === 'online' && this.onlineRole !== 'none') {
-          this.cb.onLeaveOnlineRoom();
-          this.onlineRole = 'none';
-          this.roomCode = '';
-          this.activeRoom = null;
-          this.onlineConnected = false;
-          this.guestReady = false;
-          this.chatMessages = [];
-        }
-        this.config.matchMode = next;
-        this.config.p1Champion = this.myChampion;
-        this.lobbyError = '';
-        this.render();
-        if (next === 'online') void this.refreshRooms();
-      });
-    });
-
-    // Direct 3D Character selector in lobby
-    this.root.querySelectorAll('[data-my-champ]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const cid = el.getAttribute('data-my-champ') as ChampionId;
-        this.applyMyChampionSelection(cid);
-      });
-    });
-
-    // Lobby browser controls
-    this.root.querySelectorAll('[data-lobby-filter]').forEach((el) => {
-      el.addEventListener('click', () => {
-        this.lobbyFilter = (el.getAttribute('data-lobby-filter') || 'all') as 'all' | GameMode;
-        this.root.querySelectorAll('[data-lobby-filter]').forEach((b) => {
-          b.classList.toggle('is-active', b.getAttribute('data-lobby-filter') === this.lobbyFilter);
-        });
-        this.updateLobbyTableDOM();
-      });
-    });
-
-    const searchEl = this.root.querySelector('#lobby-search') as HTMLInputElement | null;
-    searchEl?.addEventListener('input', () => {
-      this.lobbySearch = searchEl.value;
-      this.updateLobbyTableDOM();
-    });
-
-    const nickEl = this.root.querySelector('#input-player-nick') as HTMLInputElement | null;
-    nickEl?.addEventListener('input', () => {
-      this.playerNickname = nickEl.value;
-      this.config.p1Name = nickEl.value.trim() || 'Cơ thủ';
-      this.saveStorage('bida3d_nick', this.playerNickname);
-    });
-
-    const quickCodeEl = this.root.querySelector('#input-quick-code') as HTMLInputElement | null;
-    quickCodeEl?.addEventListener('input', () => {
-      this.quickCodeInput = quickCodeEl.value.toUpperCase();
-    });
-
-    this.root.querySelector('#btn-refresh-rooms')?.addEventListener('click', () => {
-      void this.refreshRooms();
-    });
-
-    this.root.querySelector('#btn-open-create-dialog')?.addEventListener('click', () => {
-      this.openCreateDialog();
-    });
-
-    this.root.querySelector('#btn-quick-join')?.addEventListener('click', () => {
-      const code = this.quickCodeInput.trim().toUpperCase();
-      if (!code) return;
-      const known = this.rooms.find((r) => r.code === code);
-      if (known?.hasPassword) {
-        this.openPasswordDialog(known);
-      } else {
-        void this.performJoin(code, '');
+        return `${this.head('Hồ sơ')}<form id="profile" class="controls profile-panel">
+          <label>Tên trong game<input name="nick" value="${esc(this.nick)}" maxlength="22" required></label>
+          <div class="profile-meta"><span>Nhân vật đang chọn</span><strong>${esc(CHAMPIONS[this.equipped].name)}</strong></div>
+          <div class="profile-stats" aria-label="Thành tích cơ bản">
+            <div><strong>${matches}</strong><span>Số ván</span></div>
+            <div><strong>${wins}</strong><span>Thắng</span></div>
+            <div><strong>${winRate}</strong><span>Tỷ lệ</span></div>
+            <div><strong>${highRun}</strong><span>Cơ cao</span></div>
+          </div>
+          ${authBlock}
+          <button class="gold">Lưu hồ sơ</button></form>`;
       }
-    });
-
-    this.bindLobbyRowEvents();
-
-    // Native <dialog> close buttons & fallbacks
-    this.root.querySelectorAll('dialog.bw-dialog').forEach((d) => {
-      this.setupDialogLightDismissFallback(d as HTMLDialogElement);
-    });
-    this.root.querySelectorAll('[data-close-dialog]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = btn.getAttribute('data-close-dialog') || '';
-        const dlg = this.root.querySelector(`#${id}`) as HTMLDialogElement | null;
-        dlg?.close();
-      });
-    });
-
-    // Create Room dialog interactions (room settings only)
-    this.root.querySelectorAll('[data-cr-mode]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.draftGameMode = btn.getAttribute('data-cr-mode') as GameMode;
-        if (this.draftGameMode === 'carom3c') this.draftTargetScore = 12;
-        if (this.draftGameMode === 'libre') this.draftTargetScore = 25;
-        this.root.querySelectorAll('[data-cr-mode]').forEach((b) => {
-          b.classList.toggle('is-active', b.getAttribute('data-cr-mode') === this.draftGameMode);
-        });
-        const tw = this.root.querySelector('#cr-target-wrap') as HTMLElement | null;
-        const ts = this.root.querySelector('#cr-target') as HTMLSelectElement | null;
-        const isCarom = this.draftGameMode === 'carom3c' || this.draftGameMode === 'libre';
-        if (tw) tw.style.display = isCarom ? '' : 'none';
-        if (ts) ts.value = String(this.draftTargetScore);
-      });
-    });
-
-    this.root.querySelector('#form-create-room')?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const nameIn = (this.root.querySelector('#cr-name') as HTMLInputElement).value.trim();
-      const hostIn = (this.root.querySelector('#cr-host-name') as HTMLInputElement).value.trim();
-      const assistIn = (this.root.querySelector('#cr-assist') as HTMLSelectElement).value as AssistLevel;
-      const targetIn = Number((this.root.querySelector('#cr-target') as HTMLSelectElement).value) || 12;
-      const visIn = (this.root.querySelector('#cr-visibility') as HTMLSelectElement).value === 'public';
-      const pwdIn = (this.root.querySelector('#cr-password') as HTMLInputElement).value.trim();
-
-      this.draftRoomName = nameIn || 'Bàn Bida 3D';
-      this.playerNickname = hostIn || 'Chủ bàn';
-      this.saveStorage('bida3d_nick', this.playerNickname);
-      this.draftAssist = assistIn;
-      this.draftTargetScore = targetIn;
-      this.draftIsPublic = visIn;
-      this.draftPassword = pwdIn;
-
-      // Take the character currently selected in the lobby selector!
-      this.config.gameMode = this.draftGameMode;
-      this.config.assistLevel = this.draftAssist;
-      this.config.targetScore = this.draftTargetScore;
-      this.config.p1Champion = this.myChampion;
-      this.config.p1Name = this.playerNickname;
-      this.config.roomName = this.draftRoomName;
-      this.config.isPublic = this.draftIsPublic;
-      this.config.hasPassword = Boolean(this.draftPassword);
-
-      const dlg = this.root.querySelector('#dlg-create-room') as HTMLDialogElement | null;
-      dlg?.close();
-
-      const listing = await this.cb.onCreateOnlineRoom({
-        roomName: this.draftRoomName,
-        hostName: this.playerNickname,
-        hostChampion: this.myChampion,
-        gameMode: this.draftGameMode,
-        assistLevel: this.draftAssist,
-        targetScore: this.draftTargetScore,
-        isPublic: this.draftIsPublic,
-        password: this.draftPassword,
-      });
-
-      this.onlineRole = 'host';
-      this.roomCode = listing.code;
-      this.activeRoom = listing;
-      this.onlineConnected = false;
-      this.guestReady = false;
-      this.chatMessages = [];
-      this.render();
-    });
-
-    // Password modal submit
-    this.root.querySelector('#form-room-password')?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      if (!this.pendingLockedRoom) return;
-      const pwd = (this.root.querySelector('#input-room-pwd') as HTMLInputElement).value;
-      const ok = await this.performJoin(this.pendingLockedRoom.code, pwd);
-      if (ok) {
-        const dlg = this.root.querySelector('#dlg-room-password') as HTMLDialogElement | null;
-        dlg?.close();
-      } else {
-        const errEl = this.root.querySelector('#dlg-pwd-error') as HTMLElement | null;
-        if (errEl) {
-          errEl.textContent = this.lobbyError || 'Mật khẩu phòng không chính xác.';
-          errEl.style.display = 'block';
-        }
-      }
-    });
-
-    // Room staging controls
-    this.root.querySelector('#btn-leave-room')?.addEventListener('click', () => {
-      this.cb.onLeaveOnlineRoom();
-      this.onlineRole = 'none';
-      this.roomCode = '';
-      this.activeRoom = null;
-      this.onlineConnected = false;
-      this.guestReady = false;
-      this.chatMessages = [];
-      this.render();
-      void this.refreshRooms();
-    });
-
-    this.root.querySelector('#btn-copy-link')?.addEventListener('click', () => {
-      const url = `${window.location.origin}${window.location.pathname}?room=${this.roomCode}`;
-      navigator.clipboard?.writeText(url).catch(() => {});
-      this.copied = true;
-      this.render();
-      window.setTimeout(() => {
-        this.copied = false;
-        if (this.visible) this.render();
-      }, 1800);
-    });
-
-    this.root.querySelector('#room-chat-form')?.addEventListener('submit', (e) => {
-      e.preventDefault();
-      const inp = this.root.querySelector('#room-chat-input') as HTMLInputElement | null;
-      const text = inp?.value.trim() || '';
-      if (!text) return;
-      const sender = this.onlineRole === 'host' ? this.config.p1Name : this.config.p2Name;
-      this.cb.onSendChat(sender, text);
-      this.appendChat(sender, text);
-      if (inp) inp.value = '';
-    });
-
-    // Shared game mode & settings controls
-    this.root.querySelectorAll('[data-game-mode]').forEach((el) => {
-      el.addEventListener('click', () => {
-        if (isGuest) return;
-        this.config.gameMode = el.getAttribute('data-game-mode') as GameMode;
-        if (this.config.gameMode === 'carom3c') this.config.targetScore = 12;
-        if (this.config.gameMode === 'libre') this.config.targetScore = 25;
-        this.notifyLobbySync();
-        this.render();
-      });
-    });
-
-    this.root.querySelector('#ai-diff')?.addEventListener('change', (e) => {
-      this.config.aiDifficulty = (e.target as HTMLSelectElement).value as AIDifficulty;
-    });
-    this.root.querySelector('#target-pts')?.addEventListener('change', (e) => {
-      this.config.targetScore = Number((e.target as HTMLSelectElement).value);
-      this.notifyLobbySync();
-    });
-    this.root.querySelector('#sel-assist')?.addEventListener('change', (e) => {
-      this.config.assistLevel = (e.target as HTMLSelectElement).value as AssistLevel;
-      this.notifyLobbySync();
-    });
-
-    this.root.querySelector('#btn-guest-ready')?.addEventListener('click', () => {
-      this.guestReady = !this.guestReady;
-      const guestName = this.playerNickname.trim() || CHAMPIONS[this.myChampion].name;
-      this.cb.onGuestPickChange(this.myChampion, guestName, this.guestReady);
-      this.render();
-    });
-
-    this.root.querySelector('#btn-start-match')?.addEventListener('click', () => {
-      this.config.p1Champion = this.myChampion;
-      this.cb.onStartMatch({ ...this.config });
-    });
-  }
-
-  private notifyLobbySync() {
-    if (this.config.matchMode === 'online' && this.onlineRole === 'host') {
-      this.cb.onOnlineConfigChange({ ...this.config });
+      case 'offline':return `${this.head('Offline')}<nav class="branch">
+        <button data-do="ai">Đấu với AI</button><button data-do="practice">Tập luyện</button></nav>`;
+      case 'wardrobe':return `${this.head('Nhân vật')}<section class="choices">
+        <div class="faces">${champions.map(id=>`<button data-do="try" data-id="${id}" aria-pressed="${id===this.selected}">
+        <img data-face="${id}" alt=""><span>${CHAMPIONS[id].name}</span></button>`).join('')}</div>
+        <button class="gold" data-do="equip">Chọn</button></section>`;
+      case 'settings':return `${this.head('Cài đặt')}<form id="settings" class="controls">
+        <label>Tên trong game<input name="nick" value="${esc(this.nick)}" maxlength="22" required></label>
+        <label>Âm thanh<input type="checkbox" name="sound" ${this.muted?'':'checked'}></label>
+        <label>Giảm chuyển động<input type="checkbox" name="motion" ${this.reduced?'checked':''}></label>
+        <button class="gold">Lưu</button></form>`;
+      case 'setup':return `${this.head(cfg.matchMode==='ai'?'Đấu với AI':'Tập luyện')}
+        <form class="controls" id="setup">
+        <label>Loại bàn<select name="gameMode">${options(modes,cfg.gameMode)}</select></label>
+        ${cfg.matchMode==='ai'?`<label>Độ khó<select name="level">${options({easy:'Dễ',medium:'Trung bình',pro:'Cao thủ'},cfg.aiDifficulty)}</select></label>`:''}
+        ${this.rules(cfg)}<button class="gold">Chơi</button></form>`;
+      case 'online':return `<section class="browser">${this.head('Online')}
+        <div class="filters"><input name="search" placeholder="Tìm bàn hoặc chủ bàn" value="${esc(this.search)}">
+        <select name="filter" aria-label="Loại bàn">${options({all:'Tất cả',...modes},this.filter)}</select>
+        <button data-do="refresh" aria-label="Làm mới">${icon('refresh-cw')}</button>
+        <button data-do="code">Nhập mã</button><button class="gold" data-do="create">${icon('plus')} Tạo bàn</button></div>
+        <div class="list"></div></section>`;
+      case 'room':return `<section class="stage">${this.head(esc(this.room!.name))}
+        <div class="stage-tools"><span class="summary"></span>
+        <button data-do="copy">#${esc(this.room!.code)} ${icon('copy')}</button>
+        <button data-do="rules" aria-label="Cài đặt bàn">${icon('settings')}</button></div>
+        <div class="seats"></div><footer><button data-do="chat" aria-label="Trò chuyện">${icon('message-circle')}</button>
+        <button data-do="gestures" aria-label="Hành động" title="Hành động">${icon('smile')}</button>
+        <small></small><button class="gold" data-do="play"></button></footer></section>`;
     }
+  }
+  private rules(cfg:Pick<MatchConfig,'gameMode'|'targetScore'|'assistLevel'>) {
+    return `<label>Tia ngắm<select name="assist">${options(assists,cfg.assistLevel)}</select></label>
+      <label class="points" ${carom(cfg.gameMode)?'':'hidden'}>Điểm thắng<input type="number" name="score" min="5" max="50" value="${cfg.targetScore}"></label>`;
+  }
+  private back() {
+    if(this.busy) return;
+    if(this.page==='room') {
+      this.open('leave',this.seat===0?'Đóng bàn cho tất cả?':'Rời bàn?', '',this.seat===0?'Đóng bàn':'Rời bàn');
+    } else this.go(this.page==='setup'?'offline':'home');
+  }
+  private open(id:string,title:string,body:string,submit:string) {
+    this.dialog.innerHTML=`<form id="${id}" class="controls">
+      <header><h2 id="panel-title">${title}</h2><button type="button" data-do="close" aria-label="Đóng">${icon('x')}</button></header>
+      ${body}<button class="gold">${submit}</button></form>`;
+    icons();
+    this.dialog.showModal();
+  }
+  private settings(edit:boolean) {
+    const cfg=this.room ?? this.config;
+    this.open(edit?'edit':'create',edit?'Cài đặt bàn':'Tạo bàn',`
+      ${edit?'':'<label>Tên bàn<input name="title" maxlength="42" required value="Giao lưu"></label>'}
+      <label>Loại bàn<select name="gameMode">${options(modes,cfg.gameMode)}</select></label>
+      <label>Số người<select name="capacity"></select></label>
+      <details ${edit?'open':''}><summary>Tùy chỉnh</summary>${this.rules(cfg)}
+      ${edit?'':'<label>Phòng riêng<input name="private" type="checkbox"></label><label>Mật khẩu<input name="pass" type="password" maxlength="24" autocomplete="new-password"></label>'}
+      </details>`,edit?'Lưu':'Tạo bàn');
+    this.capacity(cfg.gameMode,this.room?.maxPlayers ?? 2);
+  }
+  private capacity(mode:GameMode,n:number) {
+    const values=(carom(mode)?[1,2,3]:[2,3,4]).filter(i=>i>=this.seats.length);
+    const input=this.dialog.querySelector<HTMLSelectElement>('[name=capacity]')!;
+    input.innerHTML=values.map(i=>`<option ${i===n?'selected':''}>${i}</option>`).join('');
+    this.dialog.querySelector<HTMLButtonElement>('.gold')!.disabled=!values.length;
+  }
+  private changed(input:HTMLSelectElement) {
+    if(input.name==='filter') {this.filter=input.value; this.rows();}
+    if(input.name==='gameMode') {
+      const mode=input.value as GameMode;
+      input.form!.querySelector<HTMLElement>('.points')!.hidden=!carom(mode);
+      if(this.dialog.open) this.capacity(mode,Number(input.form!.elements.namedItem('capacity') instanceof HTMLSelectElement ?
+        (input.form!.elements.namedItem('capacity') as HTMLSelectElement).value:2));
+    }
+  }
+  private action(action:string,id:string) {
+    if (this.busy) return;
+    switch(action) {
+      case 'back':this.back(); break;
+      case 'close':this.dialog.close(); break;
+      case 'wardrobe':this.selected=this.equipped; this.go('wardrobe'); break;
+      case 'try':
+        this.selected=id as ChampionId;
+        this.pane.querySelectorAll<HTMLElement>('[data-do="try"]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.id===id)));
+        this.refreshModels();break;
+      case 'equip':
+        this.equipped=this.selected; this.config.p1Champion=this.equipped;
+        save('champ',this.equipped);
+        void this.profileMgr?.saveProfile({selectedChampion:this.equipped});
+        this.go('home');break;
+      case 'profile':case 'settings':case 'offline':case 'online':this.go(action);break;
+      case 'logout':
+        this.busy=true;
+        void this.profileMgr?.logout().then(({user})=>{
+          this.nick=user.displayName;
+          this.equipped=user.selectedChampion;
+          this.selected=this.equipped;
+          this.config.p1Name=this.nick;
+          this.config.p1Champion=this.equipped;
+          this.showExitNotice('Đã đăng xuất về hồ sơ khách');
+          this.go('profile');
+        }).finally(()=>{this.busy=false;});
+        break;
+      case 'copy-site': {
+        const href = location.href;
+        if (!navigator.clipboard) { this.showExitNotice(href); break; }
+        navigator.clipboard.writeText(href).then(
+          ()=>this.showExitNotice('Đã sao chép liên kết để mở trên trình duyệt'),
+          ()=>this.showExitNotice(href)
+        );
+        break;
+      }
+      case 'ai':case 'practice':this.config.matchMode=action; this.go('setup');break;
+      case 'refresh':void this.refreshRooms();break;
+      case 'create':this.settings(false);break;
+      case 'rules':
+        if (!this.seat && this.serverTable) this.settings(true);
+        else this.open('view','Luật bàn',`<p>${modes[this.room!.gameMode]} · ${this.room!.maxPlayers} chỗ · ${assists[this.room!.assistLevel]}${carom(this.room!.gameMode)?' · '+this.room!.targetScore+' điểm':''}</p>`,'Đóng');
+        break;
+      case 'code':this.open('join','Vào bằng mã','<input aria-label="Mã bàn" name="code" required placeholder="Mã bàn" maxlength="16">','Vào bàn');break;
+      case 'join':
+        if(this.rooms.find(r=>r.code===id)?.hasPassword) this.password(id);
+        else void this.join(id);
+        break;
+      case 'copy': {
+        const link = new URL(location.pathname,location.origin);
+        link.searchParams.set('room',this.room!.code);
+        if(!navigator.clipboard) {this.showExitNotice(link.href);break;}
+        navigator.clipboard.writeText(link.href).then(()=>this.showExitNotice('Đã sao chép liên kết'),()=>this.showExitNotice(link.href));
+        break;
+      }
+      case 'gestures':
+        this.open('gestures','Hành động', '<div class="gestures">'+EMOTES.map(e=>
+          '<button type="button" data-do="gesture" data-id="'+e.id+'">'+e.label+'</button>'
+        ).join('')+'</div>', 'Đóng');
+        break;
+      case 'gesture': {
+        this.dialog.close();
+        const emoteId=id as EmoteId;
+        this.playGesture(this.seat,emoteId);
+        this.cb.send({type:'lobby_emote',emoteId});
+        break;
+      }
+      case 'chat':
+        this.open('chat','Trò chuyện','<div class="chat-lines"></div><input aria-label="Tin nhắn" name="message" maxlength="160" required>','Gửi');
+        this.chatLines();break;
+      case 'play':
+        if (this.seat) {
+          const ready=!this.seats[this.seat].ready;
+          this.cb.send({type:'guest_pick',...this.profile,ready});
+          if (!this.serverTable) { this.seats[this.seat].ready=ready;this.updateAction(); }
+        } else void this.start();
+        break;
+    }
+  }
+  private password(code:string) {
+    this.open('join','Bàn có mật khẩu',`<input type="hidden" name="code" value="${esc(code)}"><input name="pass" type="password" placeholder="Mật khẩu" required maxlength="24">`,'Vào bàn');
+  }
+  private async submit(form:HTMLFormElement) {
+    if(this.busy) return;
+    const data=new FormData(form);
+    const value=(key:string)=>String(data.get(key)??'').trim();
+    const gameMode=value('gameMode') as GameMode;
+    const assistLevel=value('assist') as MatchConfig['assistLevel'];
+    const targetScore=Number(value('score'))||12;
+    const maxPlayers=Number(value('capacity'));
+    if(form.id==='chat') {
+      const text=value('message');
+      if(text) {this.cb.send({type:'chat_ping',text,sender:this.nick});this.appendChat(this.nick,text);}
+      form.reset(); return;
+    }
+    this.dialog.close();
+    switch(form.id) {
+      case 'profile': {
+        this.nick=value('nick').replace(/[<>&]/g,'') || 'Cơ thủ';
+        this.config.p1Name=this.nick;
+        save('nick',this.nick);
+        const res = await this.profileMgr?.saveProfile({displayName:this.nick,selectedChampion:this.equipped});
+        this.showExitNotice(res?.synced ? 'Đã lưu hồ sơ lên máy chủ' : 'Đã lưu hồ sơ trên thiết bị');
+        this.go('home');
+        break;
+      }
+      case 'settings':
+        this.nick=value('nick').replace(/[<>&]/g,'') || 'Cơ thủ';
+        this.config.p1Name=this.nick;
+        this.muted=!data.has('sound');this.reduced=data.has('motion');
+        this.preview.reduced=this.reduced;
+        this.cb.mute(this.muted);
+        save('nick',this.nick);save('muted',this.muted?'1':'0');save('motion',this.reduced?'off':'on');
+        void this.profileMgr?.saveProfile({displayName:this.nick});
+        this.go('home');break;
+      case 'setup':
+        Object.assign(this.config,{gameMode,assistLevel,targetScore,aiDifficulty:value('level')||'medium',
+          p1Name:this.nick,p1Champion:this.equipped,seats:undefined});
+        await this.start(); break;
+      case 'join':await this.join(value('code'),value('pass'));break;
+      case 'leave':this.leave();break;
+      case 'edit':this.cb.send({type:'table_settings',gameMode,maxPlayers,assistLevel,targetScore});break;
+      case 'create':
+        this.busy=true;
+        try {
+          const room=await this.cb.onCreateOnlineRoom({gameMode,maxPlayers,assistLevel,targetScore,
+            hostName:this.nick,hostChampion:this.equipped,roomName:value('title'),
+            isPublic:!data.has('private'),password:value('pass')});
+          if(!this.serverTable) this.fallback(room,0);
+        } catch(e) {this.showExitNotice(String(e));this.go('online');}
+        finally {this.busy=false;this.updateAction();}
+        break;
+    }
+  }
+  private async start() {
+    if (this.busy) return;
+    this.busy=true;
+    this.updateAction();
+    try {
+      const cfg={...this.config};
+      if (this.room && this.room.maxPlayers===1) {
+        this.cb.onLeaveOnlineRoom();
+        this.clearRoom();
+        cfg.matchMode='practice'; cfg.seats=undefined;
+        this.config=cfg;
+      }
+      await this.cb.onStartMatch(cfg);
+    } catch { this.showExitNotice('Không thể bắt đầu. Hãy thử lại.'); }
+    finally {this.busy=false; this.updateAction();}
+  }
+  private async join(code:string,password='') {
+    this.busy=true;
+    try {
+      const res=await this.cb.onJoinOnlineRoom(code,password);
+      if (!res.ok || !res.room) {
+        this.showExitNotice(res.error||'Không thể vào bàn');
+        if(/mật khẩu/i.test(res.error||'')) this.password(code);
+        return;
+      }
+      if(!this.serverTable) this.fallback(res.room,1);
+    } finally {this.busy=false;this.updateAction();}
+  }
+  private fallback(room:RoomListing,seat:number) {
+    const seats=[{name:room.hostName,champion:room.hostChampion,ready:true}];
+    if (seat) seats.push({...this.profile,ready:false});
+    this.setTable({type:'table_state',seat,room,seats},false);
+  }
+  setTable(state:TableState,managed=true) {
+    const {seat,seats,room}=state;
+    this.serverTable=managed;
+    this.room=room;this.seat=seat;this.seats=seats;
+    Object.assign(this.config,{matchMode:'online',gameMode:room.gameMode,assistLevel:room.assistLevel,
+      targetScore:room.targetScore,roomName:room.name,seats,
+      p1Name:seats[0].name,p1Champion:seats[0].champion,
+      p2Name:seats[1]?.name || 'AI',p2Champion:seats[1]?.champion || 'ekko'});
+    if(!this.visible) return;
+    if(this.page!=='room') this.go('room');
+    else {this.updateAction(); this.refreshModels();}
+  }
+  legacyGuest(guest:Seat) {
+    if (!this.serverTable && this.room) this.setTable({type:'table_state',room:this.room,seat:0,seats:[this.seats[0],guest]},false);
+  }
+  private updateAction() {
+    if (!this.visible || this.page!=='room' || !this.room) return;
+    const room=this.room, n=room.maxPlayers;
+    const grid=this.pane.querySelector<HTMLElement>('.seats')!;
+    grid.style.setProperty('--slots',String(n));
+    grid.dataset.count=String(n);
+    this.root.firstElementChild!.setAttribute('data-count',String(n));
+    grid.innerHTML=Array.from({length:n},(_,i)=>{
+      const s=this.seats[i];
+      return s?`<div><span>${!i?icon('crown'):s.ready?icon('check'):''}${esc(s.name)}</span></div>`:
+        `<div><button aria-label="Mời bạn" data-do="copy">${icon('plus')}</button></div>`;
+    }).join('');
+    this.pane.querySelector('.summary')!.textContent=`${modes[room.gameMode]} · ${this.seats.length}/${n}`;
+    const play=this.pane.querySelector<HTMLButtonElement>('[data-do=play]')!;
+    play.textContent=this.seat?(this.seats[this.seat]?.ready?'Hủy sẵn sàng':'Sẵn sàng'):n===1?'Chơi':'Bắt đầu';
+    const reason=this.busy||!this.modelsReady?'Đang tải…':n===1?'':this.seats.length<2?'Chờ người chơi':
+      !this.connected?'Đang kết nối…':!this.seat && this.seats.some(s=>!s.ready)?'Chờ sẵn sàng':'';
+    this.pane.querySelector('small')!.textContent=reason;
+    play.disabled=!!reason;
+    icons();
+  }
+  status(connected:boolean) {this.connected=connected; this.updateAction();}
+  private clearRoom() {
+    this.room=undefined;this.seats=[];this.messages=[];this.seat=0;
+    this.config.seats=undefined;this.connected=false;this.serverTable=false;
+    this.root.firstElementChild?.removeAttribute('data-count');
+    if(location.search.includes('room=')) history.replaceState(null,'',location.pathname);
+  }
+  leave() {
+    if (this.seat === 0 && this.room?.code) {
+      const closingCode = this.room.code;
+      this.recentlyClosed.set(closingCode, Date.now() + 4000);
+      this.rooms = this.rooms.filter(r => r.code !== closingCode);
+    }
+    this.cb.onLeaveOnlineRoom();this.clearRoom();this.go('online');
+  }
+  playGesture(seat:number,id:EmoteId) {
+    if (this.visible && this.page==='room' && this.seats[seat] && EMOTES.some(e=>e.id===id))
+      this.preview.gesture(seat,id);
+  }
+  appendChat(sender:string,text:string) {
+    this.messages.push(sender+' · '+text);
+    this.messages=this.messages.slice(-50);
+    this.chatLines();
+  }
+  private chatLines() {
+    const el=this.dialog.querySelector<HTMLElement>('.chat-lines');
+    if(el) {el.textContent=this.messages.join('\n'); el.scrollTop=el.scrollHeight;}
+  }
+  private filterClosedRooms(list: RoomListing[]): RoomListing[] {
+    if (!this.recentlyClosed.size) return list;
+    const now = Date.now();
+    for (const [code, until] of this.recentlyClosed) {
+      if (until <= now) this.recentlyClosed.delete(code);
+    }
+    return this.recentlyClosed.size ? list.filter(r => !this.recentlyClosed.has(r.code)) : list;
+  }
+  async refreshRooms() {
+    if(!this.visible || this.page!=='online' || this.loading) return;
+    this.loading=true; this.rows();
+    try {const {rooms}=await this.cb.onFetchPublicRooms('all'); this.rooms=this.filterClosedRooms(rooms);}
+    finally {this.loading=false;this.rows();}
+  }
+  applyPushedRooms(rooms:RoomListing[],online:boolean) {
+    if(online) {this.rooms=this.filterClosedRooms(rooms);this.rows();}
+  }
+  private rows() {
+    const list=this.pane.querySelector<HTMLElement>('.list');
+    if(!list) return;
+    const scroll=list.scrollTop;
+    const rooms=this.rooms.filter(r=>(this.filter==='all'||r.gameMode===this.filter) &&
+      (r.name+' '+r.hostName).toLowerCase().includes(this.search.toLowerCase()));
+    list.innerHTML=rooms.map(r=>`<button class="entry" data-do="join" data-id="${esc(r.code)}"
+      ${r.players>=r.maxPlayers||r.status==='playing'?'disabled':''}>
+      <strong>${esc(r.name)} ${r.hasPassword?icon('lock'):''}</strong><span>${esc(r.hostName)}</span>
+      <span>${modes[r.gameMode]}</span><span>${r.players}/${r.maxPlayers}</span>
+      <b>${r.status==='playing'?'Đang chơi':r.players>=r.maxPlayers?'Đầy':'Vào →'}</b></button>`).join('') ||
+      `<p>${this.loading?'Đang tìm bàn…':this.rooms.length?'Không có kết quả':'Chưa có bàn công khai'}</p>`;
+    list.scrollTop=scroll;
+    icons();
   }
 }

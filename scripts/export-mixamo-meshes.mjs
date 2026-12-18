@@ -7,31 +7,33 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 const outRoot = path.join(rootDir, 'mixamo-export');
 
+const legacyDaeDir = path.join(outRoot, 'legacy-dae');
+
 const CHAMPIONS_TO_EXPORT = [
   {
     id: 'braum',
-    daePath: path.join(rootDir, 'public', 'assets', 'champions', 'Braum', 'Braum_Base.dae'),
+    daePath: path.join(legacyDaeDir, 'Braum_Base.dae'),
     texPath: path.join(rootDir, 'public', 'assets', 'champions', 'Braum', 'Braum_Base_TX_CM.png'),
     targetHeight: 1.78,
     stripMaterials: ['Material #37'],
   },
   {
     id: 'ekko',
-    daePath: path.join(rootDir, 'public', 'assets', 'champions', 'Ekko', 'Ekko.dae'),
+    daePath: path.join(legacyDaeDir, 'Ekko.dae'),
     texPath: path.join(rootDir, 'public', 'assets', 'champions', 'Ekko', 'Ekko_Base_TX_CM.png'),
     targetHeight: 1.68,
     stripMaterials: [],
   },
   {
     id: 'masteryi',
-    daePath: path.join(rootDir, 'public', 'assets', 'champions', 'Master Yi', 'MasterYi.dae'),
+    daePath: path.join(legacyDaeDir, 'MasterYi.dae'),
     texPath: path.join(rootDir, 'public', 'assets', 'champions', 'Master Yi', 'MasterYi_2013_TX_CM.png'),
     targetHeight: 1.74,
     stripMaterials: [],
   },
   {
     id: 'nasus',
-    daePath: path.join(rootDir, 'public', 'assets', 'champions', 'Nasus', 'Nasus.dae'),
+    daePath: path.join(legacyDaeDir, 'Nasus.dae'),
     texPath: path.join(rootDir, 'public', 'assets', 'champions', 'Nasus', 'Nasus.png'),
     targetHeight: 1.82,
     stripMaterials: [],

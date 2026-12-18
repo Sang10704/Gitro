@@ -16,6 +16,7 @@ export interface PlayerControllerCallbacks {
   onToggleLookAround: () => void;
   onChalkShortcut: () => void;
   onQuickShoot: () => void;
+  onAimInput?: () => void;
   onHudDirty: () => void;
 }
 
@@ -73,6 +74,7 @@ export class PlayerController {
   private bindEvents() {
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('blur', this.onWindowBlur);
     this.canvas.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
@@ -84,6 +86,7 @@ export class PlayerController {
   dispose() {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('blur', this.onWindowBlur);
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
@@ -106,11 +109,18 @@ export class PlayerController {
     this.walkSpeed = 0;
   }
 
+  private onWindowBlur = () => {
+    this.clearMovementInputs();
+  };
+
   setCameraMode(mode: CameraMode) {
     this.cameraMode = mode;
     if (mode === 'walk') {
-      this.clearMovementInputs();
+      this.joyX = 0;
+      this.joyY = 0;
+      this.walkSpeed = 0;
     } else {
+      this.clearMovementInputs();
       this.exitPointerLock();
     }
     this.cb.onHudDirty();
@@ -122,7 +132,9 @@ export class PlayerController {
     this.walkZ = clamped.z;
     this.walkYaw = Math.atan2(-(lookX - clamped.x), -(lookZ - clamped.z));
     this.walkPitch = Math.max(-0.75, Math.min(0.45, pitch));
-    this.clearMovementInputs();
+    this.joyX = 0;
+    this.joyY = 0;
+    this.walkSpeed = 0;
   }
 
   private onKeyDown = (e: KeyboardEvent) => {
@@ -144,9 +156,11 @@ export class PlayerController {
       this.thirdPerson = !this.thirdPerson;
       this.cb.onHudDirty();
     } else if (k === 'c') {
+      this.cb.onAimInput?.();
       this.crouchedLow = !this.crouchedLow;
       this.cb.onHudDirty();
     } else if (k === 'q') {
+      this.cb.onAimInput?.();
       this.peekUp = true;
     } else if (k === 'k') {
       this.cb.onChalkShortcut();
@@ -158,6 +172,7 @@ export class PlayerController {
         e.preventDefault();
         e.stopPropagation();
         (document.activeElement as HTMLElement | null)?.blur?.();
+        this.cb.onAimInput?.();
         this.cb.onQuickShoot();
       }
     }
@@ -176,6 +191,7 @@ export class PlayerController {
   private onWheel = (e: WheelEvent) => {
     if (this.cameraMode !== 'walk' && this.cb.canLocalAct()) {
       e.preventDefault();
+      this.cb.onAimInput?.();
       const sens = this.fineAim ? 0.00045 : 0.0018;
       this.aimAngle += e.deltaY * sens;
     }
@@ -200,6 +216,8 @@ export class PlayerController {
 
     if (this.cb.isBallInHand() && this.cb.canLocalAct()) {
       this.updateBallPlacementPreview(e.clientX, e.clientY);
+    } else if (this.cameraMode !== 'walk' && this.cb.canLocalAct()) {
+      this.cb.onAimInput?.();
     }
   };
 
@@ -228,6 +246,7 @@ export class PlayerController {
       this.walkYaw -= dx * 0.005;
       this.walkPitch = Math.max(-0.75, Math.min(0.45, this.walkPitch - dy * 0.0035));
     } else if (this.cb.canLocalAct()) {
+      this.cb.onAimInput?.();
       const mult = this.fineAim ? 0.0014 : 0.0052;
       this.aimAngle += dx * mult;
     }
@@ -326,9 +345,11 @@ export class PlayerController {
     if (this.cb.canLocalAct()) {
       const rotSpeed = this.fineAim ? 0.35 : 1.25;
       if (this.keys.has('a') || this.keys.has('arrowleft')) {
+        this.cb.onAimInput?.();
         this.aimAngle -= rotSpeed * dt;
       }
       if (this.keys.has('d') || this.keys.has('arrowright')) {
+        this.cb.onAimInput?.();
         this.aimAngle += rotSpeed * dt;
       }
     }

@@ -8,6 +8,7 @@ import type {
   ShotParams,
   TableSpec,
 } from '../types/game';
+import { getTableOuterBounds } from './TableCollision';
 
 const GRAVITY = 9.81;
 export const FIXED_PHYSICS_DT = 1 / 240; // Strict 240Hz fixed timestep for cross-client determinism & zero tunneling
@@ -18,9 +19,16 @@ function computeShotLaunch(params: ShotParams) {
   const clampedPower = Math.max(0.02, Math.min(1.0, params.power));
   const curvedPower = Math.pow(clampedPower, 1.75);
   const baseSpeed = MIN_SPEED + curvedPower * (MAX_SPEED - MIN_SPEED);
-  const effTipX = Math.max(-0.85, Math.min(0.85, params.tipOffsetX));
-  const effTipY = Math.max(-0.85, Math.min(0.85, params.tipOffsetY));
-  const squirtAngle = 0.022 * effTipX * (0.4 + 0.6 * curvedPower);
+  let effTipX = Math.max(-0.85, Math.min(0.85, params.tipOffsetX));
+  let effTipY = Math.max(-0.85, Math.min(0.85, params.tipOffsetY));
+  // Enforce circular spherical tip contact boundary (prevents >0.52R corner overshoot)
+  const tipRad = Math.hypot(effTipX, effTipY);
+  if (tipRad > 0.85) {
+    const scale = 0.85 / tipRad;
+    effTipX *= scale;
+    effTipY *= scale;
+  }
+  const squirtAngle = 0.021 * effTipX * (0.4 + 0.6 * curvedPower);
   const shotYaw = params.aimAngle - squirtAngle;
   return { baseSpeed, curvedPower, effTipX, effTipY, shotYaw };
 }
@@ -41,7 +49,7 @@ export function createTableSpec(mode: GameMode): TableSpec {
       ballMass: 0.21,
       cushionHeight: 0.037,
       slideFriction: 0.16,
-      rollFriction: 0.0135,
+      rollFriction: 0.0165,
       spinFriction: 0.042,
       railRestitution: 0.84,
       ballRestitution: 0.96,
@@ -104,6 +112,7 @@ function makeBall(
     pocketed: false,
     pocketIndex: -1,
     inAir: false,
+    offTable: false,
   };
 }
 
@@ -187,8 +196,27 @@ export function cloneBalls(balls: BallState[]): BallState[] {
   }));
 }
 
+function sanitizeBallMotion(b: BallState, spec?: TableSpec) {
+  if (!Number.isFinite(b.pos.x)) b.pos.x = 0;
+  if (!Number.isFinite(b.pos.y)) b.pos.y = (spec ? spec.bedY : 0.8) + b.radius;
+  if (!Number.isFinite(b.pos.z)) b.pos.z = 0;
+  if (!Number.isFinite(b.vel.x)) b.vel.x = 0;
+  if (!Number.isFinite(b.vel.y)) b.vel.y = 0;
+  if (!Number.isFinite(b.vel.z)) b.vel.z = 0;
+  if (!Number.isFinite(b.omega.x)) b.omega.x = 0;
+  if (!Number.isFinite(b.omega.y)) b.omega.y = 0;
+  if (!Number.isFinite(b.omega.z)) b.omega.z = 0;
+  if (!Number.isFinite(b.quat.x) || !Number.isFinite(b.quat.y) || !Number.isFinite(b.quat.z) || !Number.isFinite(b.quat.w)) {
+    b.quat.x = 0;
+    b.quat.y = 0;
+    b.quat.z = 0;
+    b.quat.w = 1;
+  }
+}
+
 export function areBallsMoving(balls: BallState[]): boolean {
   for (const b of balls) {
+    sanitizeBallMotion(b);
     if (b.pocketed) continue;
     const speedSq = b.vel.x * b.vel.x + b.vel.y * b.vel.y + b.vel.z * b.vel.z;
     const horizSpinSq = b.omega.x * b.omega.x + b.omega.z * b.omega.z;
@@ -234,15 +262,18 @@ export function applyCueStrike(
   const horizFactor = Math.cos(elevRad);
   const vHoriz = baseSpeed * (0.88 + 0.12 * horizFactor);
 
+  cueBall.offTable = false;
   cueBall.vel.x = dirX * vHoriz;
   cueBall.vel.z = dirZ * vHoriz;
 
-  // Vertical hop only on steep elevated hard strikes (jump/massé)
-  if (params.elevationDeg >= 22 && curvedPower > 0.45 && effTipY < 0.1) {
-    const hopVel = Math.sin(elevRad) * baseSpeed * 0.24;
-    if (hopVel > 0.25) {
-      cueBall.vel.y = Math.min(2.1, hopVel);
+  // Vertical hop on deliberate elevated cue strikes (jump / steep massé)
+  if (params.elevationDeg >= 18 && curvedPower > 0.28 && effTipY <= 0.35) {
+    const hopVel = Math.sin(elevRad) * baseSpeed * 0.36;
+    if (hopVel > 0.26) {
+      cueBall.vel.y = Math.min(2.65, hopVel);
       cueBall.inAir = true;
+    } else {
+      cueBall.vel.y = 0;
     }
   } else {
     cueBall.vel.y = 0;
@@ -263,33 +294,22 @@ export function applyCueStrike(
   const rollAxisX = dirZ;
   const rollAxisZ = -dirX;
 
-  // Spin transfer coefficient (2.5 / R theoretical limit; softened slightly for realistic leather tip slip)
-  const spinGain = (2.45 / R) * vHoriz;
-  // Center-ball strike actually starts near zero spin (stun), sliding into rolling!
-  // Top spin (+effTipY) creates omega in rollAxis direction; Draw (-effTipY) creates negative omega!
+  // Physical chalked leather-tip miscue limit: max contact offset a_max ~= 0.52R -> omega_max = (5/2)*(0.52)*v/R = 1.30*v/R.
+  // Mapping UI boundary |effTip| <= 0.85 to 1.30*v/R gives spinGain = (1.53 / R) * vHoriz.
+  const spinGain = (1.53 / R) * vHoriz;
   const forwardSpinMag = effTipY * spinGain;
 
-  // Sidespin (english) around Y axis:
-  // Right english (+effTipX) hits right side of ball -> pushes right side forward -> seen from above, spins counter-clockwise?
-  // Wait: Cue moving +X hits right side (+Z). Torque r x F: r = (0, 0, +R), F = (+1, 0, 0).
-  // r x F = (0, +R*1 - 0, 0) = +Y! Positive omega_y!
-  // Let's verify +omega_y when hitting a front cushion (+X wall):
-  // Front contact point on +X wall: r_c = (+R, 0, 0). Surface velocity at wall = omega x r_c = (0, wy, 0) x (R, 0, 0) = (0, 0, -wy*R).
-  // If wy > 0 (right english), front of ball moves toward -Z (left!), so wall pushes ball toward +Z (right!!).
-  // YES! Right english (+tipOffsetX) makes the ball rebound to the RIGHT off the front rail! Everything is 100% consistent!
-  const sideSpinMag = effTipX * (2.25 / R) * baseSpeed * (0.7 + 0.3 * Math.cos(elevRad));
+  // Sidespin (english) tilted perpendicular to elevated cue shaft (theta = elevRad):
+  // - Vertical component cos(elevRad) gives standard english around +Y.
+  // - Forward-axis component sin(elevRad) naturally produces subtle level-cue swerve (4-8 deg)
+  //   and seamless full Massé curve at steep elevations (25-70 deg) via 3D cloth slip!
+  const totalEnglishSpin = effTipX * (1.48 / R) * baseSpeed;
+  const sideSpinMag = totalEnglishSpin * Math.cos(elevRad);
+  const axialSwerveSpin = totalEnglishSpin * Math.sin(elevRad);
 
-  cueBall.omega.x = rollAxisX * forwardSpinMag;
-  cueBall.omega.z = rollAxisZ * forwardSpinMag;
+  cueBall.omega.x = rollAxisX * forwardSpinMag + dirX * axialSwerveSpin;
+  cueBall.omega.z = rollAxisZ * forwardSpinMag + dirZ * axialSwerveSpin;
   cueBall.omega.y = sideSpinMag;
-
-  // Steep cue elevation also injects cross-axis spin for true Massé curve
-  if (params.elevationDeg > 14) {
-    const masseFactor = Math.sin(elevRad) * effTipX * (2.4 / R) * baseSpeed * 0.55;
-    // Rotate ball sideways around forward direction (dirX, 0, dirZ)
-    cueBall.omega.x += dirX * masseFactor;
-    cueBall.omega.z += dirZ * masseFactor;
-  }
 
   return { miscued, appliedSpeed: baseSpeed };
 }
@@ -304,6 +324,8 @@ export class ShotRecorder {
   allCushionEvents: CushionEvent[] = [];
   pottedBallIds: number[] = [];
   cueScratched = false;
+  jumpedOffBallIds: number[] = [];
+  cueJumpedOff = false;
   miscued = false;
   anyRailAfterContact = false;
   elapsed = 0;
@@ -348,6 +370,14 @@ export class ShotRecorder {
     }
   }
 
+  recordJumpOff(ballId: number) {
+    if (ballId === this.cueBallId) {
+      this.cueJumpedOff = true;
+    } else if (!this.jumpedOffBallIds.includes(ballId) && !this.pottedBallIds.includes(ballId)) {
+      this.jumpedOffBallIds.push(ballId);
+    }
+  }
+
   toOutcome(): ShotOutcome {
     return {
       cueBallId: this.cueBallId,
@@ -360,6 +390,8 @@ export class ShotRecorder {
       allCushionEvents: [...this.allCushionEvents],
       pottedBallIds: [...this.pottedBallIds],
       cueScratched: this.cueScratched,
+      jumpedOffBallIds: [...this.jumpedOffBallIds],
+      cueJumpedOff: this.cueJumpedOff,
       miscued: this.miscued,
       anyRailAfterContact: this.anyRailAfterContact,
       duration: this.elapsed,
@@ -368,7 +400,8 @@ export class ShotRecorder {
 }
 
 function isInsidePocketMouth(ball: BallState, spec: TableSpec): PocketDef | null {
-  if (spec.isCarom) return null;
+  if (spec.isCarom || ball.offTable) return null;
+  if (ball.pos.y > spec.bedY + ball.radius + spec.cushionHeight * 0.8) return null;
   for (const p of spec.pockets) {
     const dx = ball.pos.x - p.x;
     const dz = ball.pos.z - p.z;
@@ -419,6 +452,7 @@ function resolveBallCollision(
   recorder?: ShotRecorder,
   callbacks?: PhysicsCallbacks
 ) {
+  if (Boolean(a.offTable) !== Boolean(b.offTable)) return;
   const dx = b.pos.x - a.pos.x;
   const dy = b.pos.y - a.pos.y;
   const dz = b.pos.z - a.pos.z;
@@ -443,6 +477,15 @@ function resolveBallCollision(
   b.pos.y += ny * overlap * bRatio;
   b.pos.z += nz * overlap * bRatio;
 
+  if (!a.offTable) {
+    const minYA = spec.bedY + a.radius;
+    if (a.pos.y < minYA) a.pos.y = minYA;
+  }
+  if (!b.offTable) {
+    const minYB = spec.bedY + b.radius;
+    if (b.pos.y < minYB) b.pos.y = minYB;
+  }
+
   // Relative velocity along normal
   const rvx = b.vel.x - a.vel.x;
   const rvy = b.vel.y - a.vel.y;
@@ -450,7 +493,8 @@ function resolveBallCollision(
   const vn = rvx * nx + rvy * ny + rvz * nz;
   if (vn > 0) return; // already separating
 
-  const e = spec.ballRestitution;
+  // Suppress micro-chatter restitution on low-speed vertical resting contact
+  const e = Math.abs(ny) > 0.25 && Math.abs(vn) < 0.2 ? 0 : spec.ballRestitution;
   const jn = (-(1 + e) * vn) / (1 / a.mass + 1 / b.mass);
 
   a.vel.x -= (jn / a.mass) * nx;
@@ -459,6 +503,17 @@ function resolveBallCollision(
   b.vel.x += (jn / b.mass) * nx;
   b.vel.y += (jn / b.mass) * ny;
   b.vel.z += (jn / b.mass) * nz;
+
+  if (!a.offTable) {
+    const minYA = spec.bedY + a.radius;
+    if (a.pos.y <= minYA + 1e-4 && a.vel.y < 0) a.vel.y = -a.vel.y * 0.2;
+    if (a.pos.y > minYA + 0.0015 || a.vel.y > 0.18) a.inAir = true;
+  }
+  if (!b.offTable) {
+    const minYB = spec.bedY + b.radius;
+    if (b.pos.y <= minYB + 1e-4 && b.vel.y < 0) b.vel.y = -b.vel.y * 0.2;
+    if (b.pos.y > minYB + 0.0015 || b.vel.y > 0.18) b.inAir = true;
+  }
 
   // Tangential Throw (Collision-Induced & Spin-Induced Throw!)
   // Contact surface velocity of A relative to B at contact point:
@@ -525,6 +580,89 @@ function isNearPocketGap(ball: BallState, rail: CushionEvent['rail'], spec: Tabl
   return false;
 }
 
+function markBallJumpedOff(
+  b: BallState,
+  spec: TableSpec,
+  outNx: number,
+  outNz: number,
+  rail: CushionEvent['rail'],
+  recorder?: ShotRecorder,
+  callbacks?: PhysicsCallbacks
+) {
+  if (b.offTable) return;
+  b.offTable = true;
+  b.inAir = true;
+  const railTopCenterY = spec.bedY + spec.cushionHeight + b.radius * 0.92;
+  if (b.pos.y < railTopCenterY) {
+    b.pos.y = railTopCenterY;
+  }
+  const outSpeed = b.vel.x * outNx + b.vel.z * outNz;
+  if (outSpeed < 0.72) {
+    const boost = 0.72 - outSpeed;
+    b.vel.x += outNx * boost;
+    b.vel.z += outNz * boost;
+  }
+  if (b.vel.y < 0.18) {
+    b.vel.y = Math.max(b.vel.y, 0.24);
+  }
+  recorder?.recordJumpOff(b.id);
+  callbacks?.onCushionHit?.(b.id, rail, Math.max(0.45, Math.abs(outSpeed) * 0.5));
+}
+
+function resolveOffTableBoundaries(b: BallState, spec: TableSpec, callbacks?: PhysicsCallbacks) {
+  const outer = getTableOuterBounds(spec);
+  const roomMaxX = outer.roomHalfX - b.radius;
+  const roomMaxZ = outer.roomHalfZ - b.radius;
+
+  // Room outer walls
+  if (b.pos.x > roomMaxX) {
+    b.pos.x = roomMaxX;
+    if (b.vel.x > 0) {
+      callbacks?.onCushionHit?.(b.id, 'right', Math.abs(b.vel.x) * 0.5);
+      b.vel.x = -b.vel.x * 0.42;
+    }
+  } else if (b.pos.x < -roomMaxX) {
+    b.pos.x = -roomMaxX;
+    if (b.vel.x < 0) {
+      callbacks?.onCushionHit?.(b.id, 'left', Math.abs(b.vel.x) * 0.5);
+      b.vel.x = -b.vel.x * 0.42;
+    }
+  }
+
+  if (b.pos.z > roomMaxZ) {
+    b.pos.z = roomMaxZ;
+    if (b.vel.z > 0) {
+      callbacks?.onCushionHit?.(b.id, 'bottom', Math.abs(b.vel.z) * 0.5);
+      b.vel.z = -b.vel.z * 0.42;
+    }
+  } else if (b.pos.z < -roomMaxZ) {
+    b.pos.z = -roomMaxZ;
+    if (b.vel.z < 0) {
+      callbacks?.onCushionHit?.(b.id, 'top', Math.abs(b.vel.z) * 0.5);
+      b.vel.z = -b.vel.z * 0.42;
+    }
+  }
+
+  // Solid outer table cabinet collision once ball drops below the wooden rail top
+  if (b.pos.y < spec.bedY + spec.cushionHeight) {
+    const cabX = outer.outerHalfX + b.radius;
+    const cabZ = outer.outerHalfZ + b.radius;
+    if (Math.abs(b.pos.x) < cabX && Math.abs(b.pos.z) < cabZ) {
+      const penX = cabX - Math.abs(b.pos.x);
+      const penZ = cabZ - Math.abs(b.pos.z);
+      if (penX < penZ) {
+        const sx = b.pos.x >= 0 ? 1 : -1;
+        b.pos.x = sx * cabX;
+        if (b.vel.x * sx < 0) b.vel.x = -b.vel.x * 0.45;
+      } else {
+        const sz = b.pos.z >= 0 ? 1 : -1;
+        b.pos.z = sz * cabZ;
+        if (b.vel.z * sz < 0) b.vel.z = -b.vel.z * 0.45;
+      }
+    }
+  }
+}
+
 function resolveRailAndPockets(
   b: BallState,
   spec: TableSpec,
@@ -532,6 +670,10 @@ function resolveRailAndPockets(
   callbacks?: PhysicsCallbacks
 ) {
   if (b.pocketed) return;
+  if (b.offTable) {
+    resolveOffTableBoundaries(b, spec, callbacks);
+    return;
+  }
 
   // Check pocket capture first for Pool modes
   if (!spec.isCarom) {
@@ -581,8 +723,18 @@ function resolveRailAndPockets(
         b.pos.z = jz + nz * minD;
         const vn = b.vel.x * nx + b.vel.z * nz;
         if (vn < 0) {
-          b.vel.x -= (1 + 0.72) * vn * nx;
-          b.vel.z -= (1 + 0.72) * vn * nz;
+          const newVn = -0.72 * vn;
+          b.vel.x += (newVn - vn) * nx;
+          b.vel.z += (newVn - vn) * nz;
+          // Convert jaw-normal roll spin so ball does not fight itself after rattling in pocket jaws
+          const anx = nz;
+          const anz = -nx;
+          const atx = -nx;
+          const atz = -nz;
+          const wRollT = b.omega.x * atx + b.omega.z * atz;
+          const wRollNOut = 0.35 * (newVn / b.radius);
+          b.omega.x = wRollNOut * anx + wRollT * atx;
+          b.omega.z = wRollNOut * anz + wRollT * atz;
           callbacks?.onCushionHit?.(b.id, jx < 0 ? 'left' : 'right', Math.abs(vn));
         }
       }
@@ -617,42 +769,176 @@ function resolveRailAndPockets(
     const tx = nz;
     const tz = -nx;
 
+    const absVn = -vn;
     const vt = b.vel.x * tx + b.vel.z * tz;
-    // Cushion nose sits at ~1.4R height, slight speed-dependent restitution
-    const e = spec.railRestitution * (1 - 0.015 * Math.min(8, Math.abs(vn)));
-    const newVn = -e * vn;
+    // Cushion nose sits at ~1.24R height with slight speed-dependent compression loss
+    const e = spec.railRestitution * (1 - 0.015 * Math.min(8, absVn));
+    const newVn = e * absVn;
+    const normalImpulseDv = (1 + e) * absVn;
 
-    // Tangential interaction: ball surface velocity at cushion contact = vt - omega_y * R
+    // 1. Tangential English & friction bounded by both no-slip rolling (2/7) and Coulomb limit mu_rail * (1+e) * |v_n|
     const vSurfRail = vt - b.omega.y * b.radius;
-    // Cushion rubber grips tangential slip & spin (stronger in Carom rubber cushions!)
-    const cushionGrip = spec.isCarom ? 0.34 : 0.28;
-    const deltaVt = -vSurfRail * cushionGrip;
+    const muRail = spec.isCarom ? 0.29 : 0.24;
+    const maxCoulombDv = muRail * normalImpulseDv;
+    const noSlipDv = -(2 / 7) * vSurfRail;
+    const deltaVt = Math.max(-maxCoulombDv, Math.min(maxCoulombDv, noSlipDv));
     const newVt = vt + deltaVt;
 
     b.vel.x = newVn * nx + newVt * tx;
     b.vel.z = newVn * nz + newVt * tz;
 
-    // Cushion dampens/exchanges sidespin & induces subtle forward/back roll match
-    b.omega.y = b.omega.y * 0.62 + (vt / b.radius) * 0.14;
+    // Angular momentum exchange around Y from tangential rail impulse (dOmega_y = -(5 / 2R) * deltaVt)
+    b.omega.y -= (2.5 / b.radius) * deltaVt * 0.85;
+    b.omega.y *= 0.92;
+
+    // 2. 3D Cushion-Nose Horizontal Spin Conversion (Mathavan 2010):
+    // Decompose (omega.x, omega.z) into outward-normal roll axis a_n = (nz, -nx) and along-rail roll axis a_t = (-nx, -nz).
+    const anx = nz;
+    const anz = -nx;
+    const atx = -nx;
+    const atz = -nz;
+    const wRollN = b.omega.x * anx + b.omega.z * anz;
+    const wRollT = b.omega.x * atx + b.omega.z * atz;
+
+    // Excess topspin (<0) or backspin (>0) relative to natural incoming roll (-absVn / R):
+    // High cushion nose (~1.24R) reverses incoming roll into ~42% outgoing topspin; backspin boosts rebound, heavy follow checks it.
+    const wExcessN = wRollN + absVn / b.radius;
+    const wRollNOut = 0.42 * (newVn / b.radius) + 0.20 * wExcessN;
+    const wRollTOut = 0.80 * wRollT + 0.20 * (newVt / b.radius);
+
+    b.omega.x = wRollNOut * anx + wRollTOut * atx;
+    b.omega.z = wRollNOut * anz + wRollTOut * atz;
 
     recorder?.recordCushion(b.id, rail, b.pos.x, b.pos.z);
-    callbacks?.onCushionHit?.(b.id, rail, Math.abs(vn));
+    callbacks?.onCushionHit?.(b.id, rail, absVn);
   };
 
-  if (b.pos.x > maxX && !isNearPocketGap(b, 'right', spec)) {
-    hitRail('right', -1, 0, b.pos.x - maxX);
-  } else if (b.pos.x < -maxX && !isNearPocketGap(b, 'left', spec)) {
-    hitRail('left', 1, 0, -maxX - b.pos.x);
+  const cushionJumpY = spec.bedY + spec.cushionHeight + b.radius * 0.16;
+  const canVaultCushion =
+    b.pos.y > cushionJumpY ||
+    (b.inAir && b.vel.y > 0.24 && b.pos.y > spec.bedY + b.radius + 0.011);
+
+  // Any ball that cleared the cushion height (3D jump shot) or escaped past a pocket gap onto the outer rail jumps off the table!
+  if (b.pos.x > maxX) {
+    if (canVaultCushion || b.pos.x > spec.halfLength + b.radius * 0.38) {
+      markBallJumpedOff(b, spec, 1, 0, 'right', recorder, callbacks);
+      return;
+    }
+    if (!isNearPocketGap(b, 'right', spec)) {
+      hitRail('right', -1, 0, b.pos.x - maxX);
+    }
+  } else if (b.pos.x < -maxX) {
+    if (canVaultCushion || b.pos.x < -spec.halfLength - b.radius * 0.38) {
+      markBallJumpedOff(b, spec, -1, 0, 'left', recorder, callbacks);
+      return;
+    }
+    if (!isNearPocketGap(b, 'left', spec)) {
+      hitRail('left', 1, 0, -maxX - b.pos.x);
+    }
   }
 
-  if (b.pos.z > maxZ && !isNearPocketGap(b, 'bottom', spec)) {
-    hitRail('bottom', 0, -1, b.pos.z - maxZ);
-  } else if (b.pos.z < -maxZ && !isNearPocketGap(b, 'top', spec)) {
-    hitRail('top', 0, 1, -maxZ - b.pos.z);
+  if (b.pos.z > maxZ) {
+    if (canVaultCushion || b.pos.z > spec.halfWidth + b.radius * 0.38) {
+      markBallJumpedOff(b, spec, 0, 1, 'bottom', recorder, callbacks);
+      return;
+    }
+    if (!isNearPocketGap(b, 'bottom', spec)) {
+      hitRail('bottom', 0, -1, b.pos.z - maxZ);
+    }
+  } else if (b.pos.z < -maxZ) {
+    if (canVaultCushion || b.pos.z < -spec.halfWidth - b.radius * 0.38) {
+      markBallJumpedOff(b, spec, 0, -1, 'top', recorder, callbacks);
+      return;
+    }
+    if (!isNearPocketGap(b, 'top', spec)) {
+      hitRail('top', 0, 1, -maxZ - b.pos.z);
+    }
   }
 }
 
-function stepSingleBallCloth(b: BallState, spec: TableSpec, dt: number) {
+function stepOffTableBall(b: BallState, spec: TableSpec, dt: number, callbacks?: PhysicsCallbacks) {
+  const outer = getTableOuterBounds(spec);
+  const overWoodApron =
+    Math.abs(b.pos.x) <= outer.outerHalfX + b.radius * 0.25 &&
+    Math.abs(b.pos.z) <= outer.outerHalfZ + b.radius * 0.25 &&
+    b.pos.y >= spec.bedY;
+
+  const supportY = overWoodApron
+    ? spec.bedY + spec.cushionHeight + b.radius * 0.95
+    : b.radius; // Room floor at y = 0
+
+  if (b.inAir || b.pos.y > supportY + 1e-4 || b.vel.y > 1e-4) {
+    b.inAir = true;
+    b.vel.y -= GRAVITY * dt;
+    b.pos.x += b.vel.x * dt;
+    b.pos.y += b.vel.y * dt;
+    b.pos.z += b.vel.z * dt;
+    const airDrag = Math.max(0, 1 - 0.25 * dt);
+    b.vel.x *= airDrag;
+    b.vel.z *= airDrag;
+    const spinDrag = Math.max(0, 1 - 1.2 * dt);
+    b.omega.x *= spinDrag;
+    b.omega.y *= spinDrag;
+    b.omega.z *= spinDrag;
+    integrateQuaternion(b, dt);
+
+    if (b.pos.y <= supportY) {
+      b.pos.y = supportY;
+      if (b.vel.y < -0.45) {
+        callbacks?.onCushionHit?.(b.id, 'bottom', Math.min(3.5, Math.abs(b.vel.y) * 0.6));
+        b.vel.y = -b.vel.y * 0.36;
+        b.vel.x *= 0.85;
+        b.vel.z *= 0.85;
+      } else {
+        b.vel.y = 0;
+        if (!overWoodApron) {
+          b.inAir = false;
+        }
+      }
+    }
+    if (overWoodApron && b.pos.y <= supportY + 1e-4) {
+      // Keep skimming outward off the narrow wooden rail so it never balances on top of the rail
+      const outDx = Math.abs(b.pos.x) / Math.max(0.1, outer.outerHalfX);
+      const outDz = Math.abs(b.pos.z) / Math.max(0.1, outer.outerHalfZ);
+      if (Math.hypot(b.vel.x, b.vel.z) < 0.65) {
+        if (outDx >= outDz) {
+          b.vel.x = (b.pos.x >= 0 ? 1 : -1) * 0.72;
+        } else {
+          b.vel.z = (b.pos.z >= 0 ? 1 : -1) * 0.72;
+        }
+      }
+    }
+    return;
+  }
+
+  // Rolling across the room floor after dropping off the table: stronger carpet resistance settles it within ~1-1.6s
+  const sp = Math.hypot(b.vel.x, b.vel.z);
+  if (sp > 0.018) {
+    const floorDecel = 2.35;
+    const drop = Math.min(sp, floorDecel * dt);
+    const factor = (sp - drop) / sp;
+    b.vel.x *= factor;
+    b.vel.z *= factor;
+    b.omega.x = b.vel.z / b.radius;
+    b.omega.z = -b.vel.x / b.radius;
+    b.omega.y *= Math.max(0, 1 - 6.0 * dt);
+    if (Math.abs(b.omega.y) < 0.08) b.omega.y = 0;
+    b.pos.x += b.vel.x * dt;
+    b.pos.z += b.vel.z * dt;
+    integrateQuaternion(b, dt);
+  } else {
+    b.vel.x = 0;
+    b.vel.y = 0;
+    b.vel.z = 0;
+    b.omega.x = 0;
+    b.omega.y = 0;
+    b.omega.z = 0;
+    b.inAir = false;
+  }
+}
+
+function stepSingleBallCloth(b: BallState, spec: TableSpec, dt: number, callbacks?: PhysicsCallbacks) {
+  sanitizeBallMotion(b, spec);
   if (b.pocketed) {
     // Drop slightly into pocket chute & settle
     const dropFloor = spec.bedY - 0.12;
@@ -668,19 +954,36 @@ function stepSingleBallCloth(b: BallState, spec: TableSpec, dt: number) {
         b.vel.z = 0;
       }
     }
+    b.inAir = false;
+    return;
+  }
+
+  if (b.offTable) {
+    stepOffTableBall(b, spec, dt, callbacks);
     return;
   }
 
   const floorY = spec.bedY + b.radius;
 
-  // Handle airborne hop (massé / steep cue elevation)
+  // Handle airborne hop (massé / steep cue elevation) with aerodynamic damping so spin never hangs airborne
   if (b.inAir || b.pos.y > floorY + 1e-4) {
     b.vel.y -= GRAVITY * dt;
     b.pos.x += b.vel.x * dt;
     b.pos.y += b.vel.y * dt;
     b.pos.z += b.vel.z * dt;
+    const airDrag = Math.max(0, 1 - 0.18 * dt);
+    b.vel.x *= airDrag;
+    b.vel.z *= airDrag;
+    const spinDrag = Math.max(0, 1 - 0.85 * dt);
+    b.omega.x *= spinDrag;
+    b.omega.y *= spinDrag;
+    b.omega.z *= spinDrag;
     integrateQuaternion(b, dt);
-    if (b.pos.y <= floorY) {
+    if (b.pos.y <= floorY + 0.0012 && Math.abs(b.vel.y) < 0.14) {
+      b.pos.y = floorY;
+      b.vel.y = 0;
+      b.inAir = false;
+    } else if (b.pos.y <= floorY) {
       b.pos.y = floorY;
       if (b.vel.y < -0.35) {
         b.vel.y = -b.vel.y * 0.35;
@@ -716,22 +1019,20 @@ function stepSingleBallCloth(b: BallState, spec: TableSpec, dt: number) {
     b.omega.x += alphaSlide * uz * slideDt;
     b.omega.z -= alphaSlide * ux * slideDt;
 
-    // Massé / Swerve lateral curve when ball has strong vertical spin + sliding / elevated omega
-    // Curve direction is perpendicular to velocity driven by omega_y & cross-axis spin!
+    // Steep Massé nap boost only when axial spin is strong (normal level-cue swerve already arises
+    // automatically from exact 3D cloth slip v_c = v + omega x (-R j) above!)
     const speedHoriz = Math.hypot(b.vel.x, b.vel.z);
-    if (speedHoriz > 0.05 && Math.abs(b.omega.y) > 2.0) {
-      // Cross-axis spin induced by elevated cue creates real swerve curve:
-      // Projection of omega along velocity direction causes lateral curve!
+    if (speedHoriz > 0.05) {
       const dirX = b.vel.x / speedHoriz;
       const dirZ = b.vel.z / speedHoriz;
       const axialSpin = b.omega.x * dirX + b.omega.z * dirZ;
-      const swerveAccel = axialSpin * b.radius * spec.slideFriction * 1.15;
-      // Perpendicular to velocity (-dirZ, dirX)
-      b.vel.x += -dirZ * swerveAccel * slideDt;
-      b.vel.z += dirX * swerveAccel * slideDt;
-      // Subtle decay of axial spin
-      b.omega.x -= dirX * axialSpin * 1.6 * slideDt;
-      b.omega.z -= dirZ * axialSpin * 1.6 * slideDt;
+      if (Math.abs(axialSpin * b.radius) > 0.45) {
+        const swerveAccel = axialSpin * b.radius * spec.slideFriction * 0.65;
+        b.vel.x += -dirZ * swerveAccel * slideDt;
+        b.vel.z += dirX * swerveAccel * slideDt;
+        b.omega.x -= dirX * axialSpin * 1.1 * slideDt;
+        b.omega.z -= dirZ * axialSpin * 1.1 * slideDt;
+      }
     }
 
     // If sliding finished mid-step, finish remaining time in rolling
@@ -800,7 +1101,7 @@ export function stepPhysicsSubstep(
   if (recorder) recorder.elapsed += dt;
 
   for (const b of balls) {
-    stepSingleBallCloth(b, spec, dt);
+    stepSingleBallCloth(b, spec, dt, callbacks);
     resolveRailAndPockets(b, spec, recorder, callbacks);
   }
 
@@ -979,9 +1280,9 @@ export function computeAimPreview(
       const dot = dirX * tdx + dirZ * tdz;
       let cx = dirX - dot * tdx;
       let cz = dirZ - dot * tdz;
-      // Add follow/draw pull preview!
-      cx += dirX * params.tipOffsetY * 0.35;
-      cz += dirZ * params.tipOffsetY * 0.35;
+      // Add follow/draw pull preview calibrated to 1.30 v/R physical spin limit
+      cx += dirX * params.tipOffsetY * 0.26;
+      cz += dirZ * params.tipOffsetY * 0.26;
       const cLen = Math.hypot(cx, cz);
       if (cLen > 0.02) {
         cueDeflectPath.push({ x: gx, z: gz });
@@ -993,7 +1294,7 @@ export function computeAimPreview(
       curZ += dirZ * railT;
       cuePath.push({ x: curX, z: curZ });
       // Reflect with slight english kick preview!
-      const englishBias = params.tipOffsetX * 0.16;
+      const englishBias = params.tipOffsetX * 0.13;
       if (hitRailX) {
         dirX = -dirX;
         dirZ += (dirX > 0 ? -englishBias : englishBias);

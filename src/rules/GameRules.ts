@@ -44,7 +44,7 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
     players: config.matchMode === 'online' && config.seats?.length
       ? config.seats.map(({name, champion}, index) => ({
           name, champion, index, isRemote: index !== 0, isAI: false,
-          score: 0, highRun: 0, currentRun: 0, poolGroup: 'none', fouls: 0,
+          score: 0, highRun: 0, currentRun: 0, poolGroup: 'none', fouls: 0, pottedBalls: [],
         }))
       : [
       {
@@ -58,6 +58,7 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
         currentRun: 0,
         poolGroup: 'none',
         fouls: 0,
+        pottedBalls: [],
       },
       {
         index: 1,
@@ -70,6 +71,7 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
         currentRun: 0,
         poolGroup: 'none',
         fouls: 0,
+        pottedBalls: [],
       },
     ],
     activePlayerIndex: 0,
@@ -139,11 +141,18 @@ export function findSafeBallSpot(
   return { x: spec.headStringX, z: 0 };
 }
 
-function respotBall(ball: BallState, preferredX: number, preferredZ: number, balls: BallState[], spec: TableSpec) {
+export function respotBall(
+  ball: BallState,
+  preferredX: number,
+  preferredZ: number,
+  balls: BallState[],
+  spec: TableSpec
+) {
   const spot = findSafeBallSpot(preferredX, preferredZ, ball.id, balls, spec, false);
   ball.pocketed = false;
   ball.pocketIndex = -1;
   ball.inAir = false;
+  ball.offTable = false;
   ball.pos.x = spot.x;
   ball.pos.y = spec.bedY + ball.radius;
   ball.pos.z = spot.z;
@@ -224,6 +233,25 @@ export function evaluateShotRules(
   const opponent = state.players[opponentIndex];
   const isPractice = state.matchMode === 'practice';
 
+  const syncPlayerPottedBalls = () => {
+    if (state.gameMode !== 'pool9' && state.gameMode !== 'pool8') return;
+    active.pottedBalls ??= [];
+    for (const id of outcome.pottedBallIds) {
+      if (id < 1 || id > 15) continue;
+      if (balls.some((b) => b.id === id && b.pocketed) && !active.pottedBalls.includes(id)) {
+        active.pottedBalls.push(id);
+      }
+    }
+    for (const pl of state.players) {
+      if (pl.pottedBalls?.length) {
+        pl.pottedBalls = pl.pottedBalls.filter((id) =>
+          balls.some((b) => b.id === id && b.pocketed)
+        );
+      }
+    }
+  };
+
+  try {
   state.lastOutcome = outcome;
   state.shotCount++;
 
@@ -243,9 +271,40 @@ export function evaluateShotRules(
     state.phase = nextBallInHand ? 'ballPlacement' : 'aiming';
   };
 
+  const activeCueId = getActiveCueBallId(state);
+  const cueJumpedOff =
+    Boolean(outcome.cueJumpedOff) ||
+    Boolean(balls.find((b) => b.id === activeCueId && !b.pocketed)?.offTable);
+  const jumpedOffSet = new Set<number>(outcome.jumpedOffBallIds ?? []);
+  for (const b of balls) {
+    if (!b.pocketed && b.offTable && b.id !== activeCueId) {
+      jumpedOffSet.add(b.id);
+    }
+  }
+  const jumpedOffIds = [...jumpedOffSet];
+
   // ======================== CAROM 3-CUSHION & LIBRE ========================
   if (state.gameMode === 'carom3c' || state.gameMode === 'libre') {
-    const cueId = getActiveCueBallId(state);
+    const cueId = activeCueId;
+    if (cueJumpedOff || jumpedOffIds.length > 0) {
+      for (const b of balls) {
+        if (b.offTable || b.pocketed || (b.id === cueId && cueJumpedOff) || jumpedOffSet.has(b.id)) {
+          const prefX = b.id === 102 ? spec.footSpotX : spec.headStringX;
+          const prefZ = b.id === 0 ? 0.182 : 0;
+          respotBall(b, prefX, prefZ, balls, spec);
+        }
+      }
+      active.fouls++;
+      state.balkline.zoneId = null;
+      state.balkline.consecutiveShotsInZone = 0;
+      switchTurn(
+        true,
+        false,
+        `Lỗi (Bi văng khỏi bàn) — ${isPractice ? 'Đặt lại bi cái' : `${opponent.name} đặt bi tự do`}`
+      );
+      return;
+    }
+
     const otherBalls = balls.filter((b) => b.id !== cueId);
     const hitBoth = outcome.hitOrder.length >= 2;
 
@@ -342,10 +401,17 @@ export function evaluateShotRules(
       !state.isBreakShot &&
       outcome.pottedBallIds.length === 0 &&
       !outcome.anyRailAfterContact;
-    const foul = outcome.cueScratched || hitWrongFirst || noRailOrPot;
+    const anyJumpedOff9 = cueJumpedOff || jumpedOffIds.length > 0;
+    const foul = outcome.cueScratched || anyJumpedOff9 || hitWrongFirst || noRailOrPot;
 
-    if (outcome.cueScratched) {
+    if (outcome.cueScratched || cueJumpedOff) {
       respotBall(cueBall, spec.headStringX, 0, balls, spec);
+    }
+    for (const jId of jumpedOffIds) {
+      const jb = balls.find((b) => b.id === jId);
+      if (jb && !jb.pocketed) {
+        respotBall(jb, spec.footSpotX, 0, balls, spec);
+      }
     }
 
     const ninePotted = outcome.pottedBallIds.includes(9);
@@ -380,7 +446,9 @@ export function evaluateShotRules(
     state.isBreakShot = false;
     if (foul) {
       active.fouls++;
-      const reason = outcome.cueScratched
+      const reason = anyJumpedOff9
+        ? 'Bi văng khỏi bàn'
+        : outcome.cueScratched
         ? 'Bi cái rơi lỗ'
         : outcome.firstHitBallId === null
         ? 'Đánh trượt bi'
@@ -416,10 +484,42 @@ export function evaluateShotRules(
     !state.isBreakShot &&
     outcome.pottedBallIds.length === 0 &&
     !outcome.anyRailAfterContact;
-  const foul = outcome.cueScratched || hitWrongFirst || noRailOrPot;
+  const eightJumpedOff = jumpedOffSet.has(8);
+  const anyJumpedOff8 = cueJumpedOff || jumpedOffIds.length > 0;
+  const foul = outcome.cueScratched || anyJumpedOff8 || hitWrongFirst || noRailOrPot;
 
-  if (outcome.cueScratched) {
+  if (outcome.cueScratched || cueJumpedOff) {
     respotBall(cueBall, spec.headStringX, 0, balls, spec);
+  }
+  for (const jId of jumpedOffIds) {
+    if (jId === 8) continue;
+    const jb = balls.find((b) => b.id === jId);
+    if (jb && !jb.pocketed) {
+      respotBall(jb, spec.footSpotX, 0, balls, spec);
+    }
+  }
+
+  if (eightJumpedOff) {
+    const eightBall = balls.find((b) => b.id === 8)!;
+    if (isPractice || state.isBreakShot || state.players.length > 2) {
+      respotBall(eightBall, spec.footSpotX, 0, balls, spec);
+      active.fouls++;
+      state.isBreakShot = false;
+      switchTurn(
+        true,
+        false,
+        `Lỗi (Bi 8 văng khỏi bàn) — Đã đặt lại bi 8, ${isPractice ? 'Đặt lại bi cái' : `${opponent.name} đặt bi tự do`}`
+      );
+      return;
+    }
+    respotBall(eightBall, spec.footSpotX, 0, balls, spec);
+    state.gameOver = true;
+    state.winnerIndex = opponentIndex;
+    state.winReason = `${active.name} đánh bi số 8 văng khỏi bàn!`;
+    state.statusBanner = `${opponent.name} thắng! (${state.winReason})`;
+    state.phase = 'gameOver';
+    state.isBreakShot = false;
+    return;
   }
 
   // Open multiplayer table: no groups. An early or fouled 8 is respotted.
@@ -475,7 +575,9 @@ export function evaluateShotRules(
 
   if (foul) {
     active.fouls++;
-    const reason = outcome.cueScratched
+    const reason = anyJumpedOff8
+      ? 'Bi văng khỏi bàn'
+      : outcome.cueScratched
       ? 'Bi cái rơi lỗ'
       : outcome.firstHitBallId === null
       ? 'Đánh trượt bi'
@@ -484,7 +586,7 @@ export function evaluateShotRules(
       : 'Không chạm băng sau va chạm';
     switchTurn(
       true,
-      wasBreak,
+      wasBreak && !anyJumpedOff8,
       `Lỗi (${reason}) — ${isPractice ? 'Đặt lại bi cái' : `${opponent.name} đặt bi tự do`}`
     );
     return;
@@ -524,5 +626,8 @@ export function evaluateShotRules(
     state.statusBanner = `${active.name} ăn bi ${nonEightPotted.join(', ')}${grpTxt} — Tiếp tục đánh!`;
   } else {
     switchTurn(false, false, `Đổi lượt — Tới ${isPractice ? active.name : opponent.name}`);
+  }
+  } finally {
+    syncPlayerPottedBalls();
   }
 }

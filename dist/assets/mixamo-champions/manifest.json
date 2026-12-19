@@ -3,7 +3,9 @@
     "braum": "./assets/mixamo-champions/braum.fbx",
     "ekko": "./assets/mixamo-champions/ekko.fbx",
     "masteryi": "./assets/mixamo-champions/masteryi.fbx",
-    "nasus": "./assets/mixamo-champions/nasus.fbx"
+    "nasus": "./assets/mixamo-champions/nasus.fbx",
+    "spiderman": "./assets/mixamo-champions/spiderman.glb",
+    "naruto": "./assets/mixamo-champions/naruto.glb"
   },
   "anims": {
     "idle": "./assets/mixamo-anims/idle.fbx",

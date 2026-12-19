@@ -9,25 +9,64 @@ import type {
   RoomListing,
 } from '../types/game';
 
-export type NetRole = 'offline' | 'host' | 'guest';
+export type NetRole = 'offline' | 'host' | 'guest' | 'spectator';
+
+export type NetHealthKind = 'healthy' | 'lagging' | 'reconnecting' | 'peer_reconnecting';
+
+export interface NetHealthSnapshot {
+  kind: NetHealthKind;
+  attempt: number;
+  deadlineAtMs: number | null;
+  title: string;
+  detail: string;
+}
+
+export interface PresenceStats {
+  online: number;
+  inMatch: number;
+}
+
+export interface WorldInvitePayload {
+  code: string;
+  roomName: string;
+  gameMode: GameMode;
+  players: number;
+  maxPlayers: number;
+  hasPassword: boolean;
+}
+
+export interface WorldChatMessage {
+  id: string;
+  kind: 'chat' | 'invite';
+  sender: string;
+  text: string;
+  ts: number;
+  invite?: WorldInvitePayload;
+}
 
 export interface MultiplayerEvents {
   onStatusChange: (status: string, connected: boolean) => void;
   onPacket: (packet: NetPacket) => void;
-  onPeerClosed: (who: 'host' | 'guest', reason?: string) => void;
+  onPeerClosed: (who: 'host' | 'guest', reason?: string, roomClosed?: boolean) => void;
+  onSeatLeft?: (seatIndex: number, name: string, activePlayers: number) => void;
+  onHealthChange?: (health: NetHealthSnapshot) => void;
   onLobbyUpdated?: () => void;
   onLobbyRoomsPush?: (rooms: RoomListing[], backendOnline: boolean) => void;
+  onPresencePush?: (stats: PresenceStats) => void;
+  onWorldChatHistory?: (messages: WorldChatMessage[]) => void;
+  onWorldChatMessage?: (message: WorldChatMessage, isSelf: boolean) => void;
+  onWorldNotice?: (error: string) => void;
 }
 
 const LOCAL_ROOMS_KEY = 'bida3d_local_rooms_v1';
 const LOCAL_TTL_MS = 18_000;
 const CLIENT_ID_KEY = 'bida3d_tab_client_id_v1';
 const ACTIVE_SESSION_KEY = 'bida3d_active_session_v1';
-const PEER_RECONNECT_GRACE_MS = 46_000;
+const PEER_RECONNECT_GRACE_MS = 26_000;
 
 export interface SavedRoomSession {
   code: string;
-  role: 'host' | 'guest';
+  role: 'host' | 'guest' | 'spectator';
   password?: string;
   savedAt: number;
 }
@@ -147,19 +186,40 @@ export class MultiplayerManager {
   private bc: BroadcastChannel | null = null;
   private lobbyBus: BroadcastChannel | null = null;
 
-  // Real-time /ws/lobby watcher state
+  // Real-time /ws/lobby watcher + persistent low-overhead presence state
   private lobbyWs: WebSocket | null = null;
   private lobbyWatchDesired = false;
+  private presenceStreamDesired = true;
+  private presenceUid = '';
+  private presenceInMatch = false;
+  private latestPresence: PresenceStats | null = null;
   private lobbySnapshotReady = false;
   private lobbyRoomsMap = new Map<string, RoomListing>();
   private lobbyPingTimer: number | null = null;
   private lobbyReconnectTimer: number | null = null;
+  private lobbyRetryCount = 0;
+  private worldChatCache: WorldChatMessage[] = [];
+  private pendingLobbyFrames: string[] = [];
+  private lastWorldChatSentAt = 0;
+  private lastWorldInviteSentAt = 0;
 
   // NTP-style server clock offset & RTT estimator
   private serverClockOffsetMs = 0;
   private pingMs = 0;
+  private pendingPingSentAt = 0;
+  private pendingLobbyPingSentAt = 0;
+  private idleEdgePingTimer: number | null = null;
+  private netOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  private health: NetHealthSnapshot = {
+    kind: 'healthy',
+    attempt: 0,
+    deadlineAtMs: null,
+    title: '',
+    detail: '',
+  };
   private clockSamples: Array<{ rtt: number; offset: number }> = [];
   private keepaliveTickCount = 0;
+  private lastTimePingAt = 0;
   private timeSyncTimers: number[] = [];
 
   private readonly clientId = getOrCreateClientId();
@@ -175,35 +235,127 @@ export class MultiplayerManager {
   private lastPongAt = 0;
   private reconnectAttempts = 0;
   private manualDisconnect = false;
+  private pendingReliablePackets: NetPacket[] = [];
   private events: MultiplayerEvents;
 
   constructor(events: MultiplayerEvents) {
     this.events = events;
     if (typeof BroadcastChannel !== 'undefined') {
       this.lobbyBus = new BroadcastChannel('bida3d-lobby-bus');
-      this.lobbyBus.onmessage = () => {
+      this.lobbyBus.onmessage = (ev) => {
+        const data = ev.data as { type?: string; message?: WorldChatMessage } | null;
+        if (data?.type === 'world_chat_local' && data.message) {
+          this.appendWorldChatCache(data.message);
+          this.events.onWorldChatMessage?.(data.message, false);
+          return;
+        }
         this.events.onLobbyUpdated?.();
       };
     }
     window.addEventListener('online', this.onBrowserOnline);
+    window.addEventListener('offline', this.onBrowserOffline);
     document.addEventListener('visibilitychange', this.onDocVisible);
+    this.startEdgePingSampler();
   }
 
+  private setHealth(next: NetHealthSnapshot) {
+    if (
+      this.health.kind === next.kind &&
+      this.health.attempt === next.attempt &&
+      this.health.deadlineAtMs === next.deadlineAtMs &&
+      this.health.title === next.title &&
+      this.health.detail === next.detail
+    ) {
+      return;
+    }
+    this.health = next;
+    this.events.onHealthChange?.(next);
+  }
+
+  getHealth(): NetHealthSnapshot {
+    return this.health;
+  }
+
+  private recordRttSample(rttRaw: number) {
+    const rtt = Math.max(1, Math.min(5000, rttRaw));
+    this.netOffline = false;
+    this.pingMs = this.pingMs <= 0 ? rtt : this.pingMs * 0.62 + rtt * 0.38;
+  }
+
+  private startEdgePingSampler() {
+    if (typeof window === 'undefined') return;
+    const probe = async () => {
+      if (document.hidden) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        this.netOffline = true;
+        return;
+      }
+      if (
+        (this.ws &&
+          (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) ||
+        (this.lobbyWs &&
+          (this.lobbyWs.readyState === WebSocket.OPEN ||
+            this.lobbyWs.readyState === WebSocket.CONNECTING))
+      ) {
+        return;
+      }
+      const t0 = performance.now();
+      try {
+        const res = await fetch('./manifest.webmanifest', {
+          method: 'HEAD',
+          cache: 'no-store',
+        });
+        if (res.ok) {
+          this.recordRttSample(performance.now() - t0);
+        }
+      } catch {
+        // ignore transient offline fetch error
+      }
+    };
+    this.idleEdgePingTimer = window.setInterval(() => {
+      void probe();
+    }, 15_000);
+  }
+
+  private onBrowserOffline = () => {
+    this.netOffline = true;
+    this.pendingPingSentAt = 0;
+    if (!this.manualDisconnect && this.role !== 'offline' && this.roomCode) {
+      this.wsConnectedToPeer = false;
+      this.setHealth({
+        kind: 'reconnecting',
+        attempt: Math.max(1, this.reconnectAttempts),
+        deadlineAtMs: null,
+        title: 'MẤT KẾT NỐI MẠNG',
+        detail: 'Thiết bị đang ngoại tuyến — Đang chờ Wi-Fi / 4G để kết nối lại...',
+      });
+      this.events.onStatusChange('Mất kết nối Internet — Đang chờ mạng...', false);
+      if (this.ws) {
+        try {
+          this.ws.close(4001, 'browser_offline');
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
   private onBrowserOnline = () => {
+    this.netOffline = false;
     if (!this.manualDisconnect && this.role !== 'offline' && this.roomCode) {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
         this.reconnectAttempts = 0;
         this.scheduleWsReconnect(120);
       }
     }
-    if (this.lobbyWatchDesired && (!this.lobbyWs || this.lobbyWs.readyState !== WebSocket.OPEN)) {
+    if ((this.presenceStreamDesired || this.lobbyWatchDesired) && (!this.lobbyWs || this.lobbyWs.readyState !== WebSocket.OPEN)) {
       this.connectLobbyStream();
     }
   };
 
   private onDocVisible = () => {
     if (document.hidden) return;
-    if (this.lobbyWatchDesired && (!this.lobbyWs || this.lobbyWs.readyState !== WebSocket.OPEN)) {
+    if ((this.presenceStreamDesired || this.lobbyWatchDesired) && (!this.lobbyWs || this.lobbyWs.readyState !== WebSocket.OPEN)) {
       this.connectLobbyStream();
     }
     if (this.manualDisconnect || this.role === 'offline' || !this.roomCode) return;
@@ -212,7 +364,11 @@ export class MultiplayerManager {
       this.scheduleWsReconnect(80);
     } else {
       try {
-        this.ws.send(JSON.stringify({ __sys: 'time_ping', t0: Date.now() }));
+        if (Date.now() - this.lastTimePingAt >= 12_000) {
+          this.sendTimePing();
+        } else {
+          this.ws.send('{"__sys":"ping"}');
+        }
       } catch {
         this.scheduleWsReconnect(80);
       }
@@ -235,7 +391,7 @@ export class MultiplayerManager {
     return this.clientId;
   }
 
-  private saveActiveSession(code: string, role: 'host' | 'guest', password?: string) {
+  private saveActiveSession(code: string, role: 'host' | 'guest' | 'spectator', password?: string) {
     try {
       const payload: SavedRoomSession = {
         code,
@@ -262,7 +418,12 @@ export class MultiplayerManager {
       const raw = sessionStorage.getItem(ACTIVE_SESSION_KEY);
       if (!raw) return null;
       const parsed = JSON.parse(raw) as SavedRoomSession;
-      if (!parsed?.code || (parsed.role !== 'host' && parsed.role !== 'guest')) return null;
+      if (
+        !parsed?.code ||
+        (parsed.role !== 'host' && parsed.role !== 'guest' && parsed.role !== 'spectator')
+      ) {
+        return null;
+      }
       // Expire stale saved sessions older than 2 hours
       if (Date.now() - (parsed.savedAt || 0) > 2 * 3600_000) {
         this.clearSavedSession();
@@ -274,7 +435,11 @@ export class MultiplayerManager {
     }
   }
 
-  async resumeSavedSession(): Promise<{ ok: boolean; role?: 'host' | 'guest'; room?: RoomListing }> {
+  async resumeSavedSession(): Promise<{
+    ok: boolean;
+    role?: 'host' | 'guest' | 'spectator';
+    room?: RoomListing;
+  }> {
     const saved = this.getSavedSession();
     if (!saved) return { ok: false };
     const info = await this.fetchRoomInfo(saved.code);
@@ -282,13 +447,17 @@ export class MultiplayerManager {
       this.clearSavedSession();
       return { ok: false };
     }
-    if (saved.role === 'guest') {
-      const res = await this.joinRoom(saved.code, saved.password || '');
+    if (saved.role === 'guest' || saved.role === 'spectator') {
+      const res = await this.joinRoom(
+        saved.code,
+        saved.password || '',
+        saved.role === 'spectator'
+      );
       if (!res.ok) {
         this.clearSavedSession();
         return { ok: false };
       }
-      return { ok: true, role: 'guest', room: res.room };
+      return { ok: true, role: res.spectate ? 'spectator' : 'guest', room: res.room };
     }
     // Returning host after accidental F5 within 45s grace window
     this.disconnect({ notifyServer: false, keepSavedSession: true });
@@ -314,6 +483,18 @@ export class MultiplayerManager {
   }
 
   getPingMs(): number {
+    if (this.netOffline) return -1;
+    if (this.role !== 'offline' && !this.manualDisconnect) {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        return this.useBroadcastFallback ? 1 : -1;
+      }
+      if (this.pendingPingSentAt > 0) {
+        const inflight = performance.now() - this.pendingPingSentAt;
+        if (inflight > this.pingMs && inflight >= 180) {
+          return Math.round(inflight);
+        }
+      }
+    }
     return Math.round(this.pingMs);
   }
 
@@ -333,17 +514,194 @@ export class MultiplayerManager {
     );
   }
 
-  /**
-   * Enables or disables the instant `/ws/lobby` push connection while viewing the public lobby.
-   */
-  setLobbyWatchActive(active: boolean) {
-    this.lobbyWatchDesired = active;
-    if (!active) {
-      this.closeLobbyStream();
+  private emitPresence(onlineRaw: unknown, inMatchRaw: unknown) {
+    if (typeof onlineRaw !== 'number' || !Number.isFinite(onlineRaw)) return;
+    const online = Math.max(1, Math.trunc(onlineRaw));
+    const inMatch =
+      typeof inMatchRaw === 'number' && Number.isFinite(inMatchRaw)
+        ? Math.max(0, Math.min(online, Math.trunc(inMatchRaw)))
+        : 0;
+    if (
+      this.latestPresence &&
+      this.latestPresence.online === online &&
+      this.latestPresence.inMatch === inMatch
+    ) {
       return;
+    }
+    this.latestPresence = { online, inMatch };
+    this.events.onPresencePush?.(this.latestPresence);
+  }
+
+  getLatestPresence(): PresenceStats | null {
+    return this.latestPresence;
+  }
+
+  getWorldChatHistory(): WorldChatMessage[] {
+    return this.worldChatCache;
+  }
+
+  private appendWorldChatCache(msg: WorldChatMessage) {
+    if (!msg || !msg.id) return;
+    if (this.worldChatCache.some((m) => m.id === msg.id)) return;
+    this.worldChatCache.push(msg);
+    if (this.worldChatCache.length > 28) {
+      this.worldChatCache.splice(0, this.worldChatCache.length - 28);
+    }
+  }
+
+  sendWorldChat(senderRaw: string, textRaw: string): { ok: boolean; error?: string } {
+    if (this.presenceInMatch) {
+      return { ok: false, error: 'Đang trong bàn đấu.' };
+    }
+    const text = textRaw.replace(/[\r\n\t<>]/g, '').trim().slice(0, 140);
+    if (!text) {
+      return { ok: false, error: 'Vui lòng nhập nội dung tin nhắn.' };
+    }
+    const now = Date.now();
+    if (now - this.lastWorldChatSentAt < 1500) {
+      return { ok: false, error: 'Chờ 1–2 giây trước khi gửi tin tiếp theo.' };
+    }
+    this.lastWorldChatSentAt = now;
+    const sender = senderRaw.replace(/[\r\n\t<>]/g, '').trim().slice(0, 22) || 'Cơ thủ';
+    const frame = JSON.stringify({ __sys: 'world_chat_send', sender, text });
+
+    if (this.lobbyWs && this.lobbyWs.readyState === WebSocket.OPEN) {
+      try {
+        this.lobbyWs.send(frame);
+        return { ok: true };
+      } catch {
+        // fall through
+      }
+    }
+    if (this.lobbyWs && this.lobbyWs.readyState === WebSocket.CONNECTING) {
+      if (this.pendingLobbyFrames.length < 4) this.pendingLobbyFrames.push(frame);
+      return { ok: true };
+    }
+
+    // Offline / static BroadcastChannel fallback
+    const localEntry: WorldChatMessage = {
+      id: `local_wc_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      kind: 'chat',
+      sender,
+      text,
+      ts: now,
+    };
+    this.appendWorldChatCache(localEntry);
+    this.events.onWorldChatMessage?.(localEntry, true);
+    this.lobbyBus?.postMessage({ type: 'world_chat_local', message: localEntry });
+    this.connectLobbyStream();
+    return { ok: true };
+  }
+
+  sendWorldInvite(opts: {
+    code: string;
+    roomName: string;
+    hostName: string;
+    gameMode: GameMode;
+    players: number;
+    maxPlayers: number;
+    hasPassword: boolean;
+  }): { ok: boolean; waitSec?: number; error?: string } {
+    if (this.presenceInMatch) {
+      return { ok: false, error: 'Đang trong bàn đấu.' };
+    }
+    const code = opts.code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
+    if (!code) return { ok: false, error: 'Mã bàn không hợp lệ.' };
+    const now = Date.now();
+    const remainMs = 12_000 - (now - this.lastWorldInviteSentAt);
+    if (remainMs > 0) {
+      const waitSec = Math.max(1, Math.ceil(remainMs / 1000));
+      return { ok: false, waitSec, error: `Chờ ${waitSec}s trước khi mời lại kênh thế giới.` };
+    }
+    this.lastWorldInviteSentAt = now;
+    const frame = JSON.stringify({
+      __sys: 'world_invite_send',
+      code,
+      roomName: opts.roomName.slice(0, 42),
+      hostName: opts.hostName.slice(0, 22),
+      gameMode: opts.gameMode,
+      players: opts.players,
+      maxPlayers: opts.maxPlayers,
+      hasPassword: opts.hasPassword,
+    });
+
+    if (this.lobbyWs && this.lobbyWs.readyState === WebSocket.OPEN) {
+      try {
+        this.lobbyWs.send(frame);
+        return { ok: true };
+      } catch {
+        // fall through
+      }
     }
     if (!this.lobbyWs || this.lobbyWs.readyState > WebSocket.OPEN) {
       this.connectLobbyStream();
+    }
+    if (this.lobbyWs && this.lobbyWs.readyState === WebSocket.CONNECTING) {
+      if (this.pendingLobbyFrames.length < 4) this.pendingLobbyFrames.push(frame);
+      return { ok: true };
+    }
+
+    const localEntry: WorldChatMessage = {
+      id: `local_wi_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      kind: 'invite',
+      sender: opts.hostName.slice(0, 22) || 'Chủ bàn',
+      text: `mời vào bàn ${opts.roomName.slice(0, 42)}`,
+      ts: now,
+      invite: {
+        code,
+        roomName: opts.roomName.slice(0, 42),
+        gameMode: opts.gameMode,
+        players: opts.players,
+        maxPlayers: opts.maxPlayers,
+        hasPassword: opts.hasPassword,
+      },
+    };
+    this.appendWorldChatCache(localEntry);
+    this.events.onWorldChatMessage?.(localEntry, true);
+    this.lobbyBus?.postMessage({ type: 'world_chat_local', message: localEntry });
+    return { ok: true };
+  }
+
+  setPresenceIdentity(patch: { userId?: string; inMatch?: boolean }) {
+    const nextUid = patch.userId !== undefined ? patch.userId.trim().slice(0, 48) : this.presenceUid;
+    const nextInMatch =
+      typeof patch.inMatch === 'boolean' ? patch.inMatch : this.presenceInMatch;
+    const changed = nextUid !== this.presenceUid || nextInMatch !== this.presenceInMatch;
+    this.presenceUid = nextUid;
+    this.presenceInMatch = nextInMatch;
+    this.presenceStreamDesired = true;
+
+    if (!this.lobbyWs || this.lobbyWs.readyState > WebSocket.OPEN) {
+      this.connectLobbyStream();
+      return;
+    }
+    if (changed && this.lobbyWs.readyState === WebSocket.OPEN) {
+      try {
+        this.lobbyWs.send(
+          JSON.stringify({
+            __sys: 'presence_state',
+            uid: this.presenceUid,
+            inMatch: this.presenceInMatch,
+          })
+        );
+      } catch {
+        // reconnect will sync via query string
+      }
+    }
+  }
+
+  /**
+   * Enables or disables live public room-list UI notifications while keeping the lightweight
+   * `/ws/lobby` hibernatable presence socket alive (0 HTTP polling / 0 reconnect churn).
+   */
+  setLobbyWatchActive(active: boolean) {
+    this.lobbyWatchDesired = active;
+    if (!this.lobbyWs || this.lobbyWs.readyState > WebSocket.OPEN) {
+      this.connectLobbyStream();
+      return;
+    }
+    if (active && this.lobbySnapshotReady) {
+      this.events.onLobbyRoomsPush?.(sortRoomList([...this.lobbyRoomsMap.values()]), true);
     }
   }
 
@@ -370,31 +728,61 @@ export class MultiplayerManager {
   }
 
   private connectLobbyStream() {
-    if (!this.lobbyWatchDesired || typeof WebSocket === 'undefined') return;
+    if ((!this.presenceStreamDesired && !this.lobbyWatchDesired) || typeof WebSocket === 'undefined') {
+      return;
+    }
     if (
       this.lobbyWs &&
       (this.lobbyWs.readyState === WebSocket.CONNECTING || this.lobbyWs.readyState === WebSocket.OPEN)
     ) {
       return;
     }
+    const keepWatch = this.lobbyWatchDesired;
     this.closeLobbyStream();
-    this.lobbyWatchDesired = true;
+    this.lobbyWatchDesired = keepWatch;
 
     try {
-      const ws = new WebSocket(buildWsUrl('/ws/lobby'));
+      const qs = new URLSearchParams({
+        cid: this.clientId,
+        inMatch: this.presenceInMatch ? '1' : '0',
+      });
+      if (this.presenceUid) qs.set('uid', this.presenceUid);
+      const ws = new WebSocket(buildWsUrl(`/ws/lobby?${qs.toString()}`));
       this.lobbyWs = ws;
 
       ws.onopen = () => {
         if (this.lobbyWs !== ws) return;
-        this.lobbyPingTimer = window.setInterval(() => {
+        this.netOffline = false;
+        this.lobbyRetryCount = 0;
+        const sendLobbyPing = () => {
           if (this.lobbyWs === ws && ws.readyState === WebSocket.OPEN) {
             try {
+              this.pendingLobbyPingSentAt = performance.now();
               ws.send('{"__sys":"ping"}');
             } catch {
               // ignore
             }
           }
-        }, 20_000);
+        };
+        sendLobbyPing();
+        // 45s keepalive answered at Cloudflare C++ Edge via setWebSocketAutoResponse (0 DO requests!)
+        this.lobbyPingTimer = window.setInterval(sendLobbyPing, 45_000);
+        // Sync latest state in case user logged in or entered a match while socket was connecting
+        try {
+          ws.send(
+            JSON.stringify({
+              __sys: 'presence_state',
+              uid: this.presenceUid,
+              inMatch: this.presenceInMatch,
+            })
+          );
+          if (this.pendingLobbyFrames.length > 0) {
+            const queued = this.pendingLobbyFrames.splice(0, this.pendingLobbyFrames.length);
+            for (const f of queued) ws.send(f);
+          }
+        } catch {
+          // ignore
+        }
       };
 
       ws.onmessage = (ev) => {
@@ -405,21 +793,68 @@ export class MultiplayerManager {
             rooms?: RoomListing[];
             room?: RoomListing;
             code?: string;
+            online?: number;
+            inMatch?: number;
+            worldChat?: WorldChatMessage[];
+            messages?: WorldChatMessage[];
+            message?: WorldChatMessage;
+            self?: boolean;
+            error?: string;
             serverTime?: number;
           };
-          if (msg.__sys === 'pong') return;
+          if (msg.__sys === 'pong') {
+            if (this.pendingLobbyPingSentAt > 0) {
+              this.recordRttSample(performance.now() - this.pendingLobbyPingSentAt);
+              this.pendingLobbyPingSentAt = 0;
+            }
+            return;
+          }
           if (typeof msg.serverTime === 'number' && this.clockSamples.length === 0) {
             this.serverClockOffsetMs = msg.serverTime - Date.now();
           }
+          if (typeof msg.online === 'number') {
+            this.emitPresence(msg.online, msg.inMatch);
+          }
+          if (msg.__sys === 'presence') {
+            return;
+          }
+          if (msg.__sys === 'world_chat' && msg.message) {
+            this.appendWorldChatCache(msg.message);
+            if (!this.presenceInMatch) {
+              this.events.onWorldChatMessage?.(msg.message, Boolean(msg.self));
+            }
+            return;
+          }
+          if (msg.__sys === 'world_chat_history' && Array.isArray(msg.messages)) {
+            this.worldChatCache = msg.messages.slice(-28);
+            if (!this.presenceInMatch) {
+              this.events.onWorldChatHistory?.(this.worldChatCache);
+            }
+            return;
+          }
+          if (msg.__sys === 'world_notice' && typeof msg.error === 'string') {
+            if (!this.presenceInMatch) {
+              this.events.onWorldNotice?.(msg.error);
+            }
+            return;
+          }
 
           if (msg.__sys === 'lobby_snapshot' && Array.isArray(msg.rooms)) {
+            if (Array.isArray(msg.worldChat)) {
+              this.worldChatCache = msg.worldChat.slice(-28);
+              if (!this.presenceInMatch) {
+                this.events.onWorldChatHistory?.(this.worldChatCache);
+              }
+            }
             this.lobbyRoomsMap.clear();
             for (const r of msg.rooms) {
               if (r && r.code) this.lobbyRoomsMap.set(r.code, r);
             }
             this.lobbySnapshotReady = true;
             pruneLocalRoomsExcept(this.role === 'host' && this.roomCode ? this.roomCode : null);
-            this.events.onLobbyRoomsPush?.(sortRoomList([...this.lobbyRoomsMap.values()]), true);
+            if (this.lobbyWatchDesired) {
+              this.events.onLobbyRoomsPush?.(sortRoomList([...this.lobbyRoomsMap.values()]), true);
+            }
             return;
           }
 
@@ -430,13 +865,17 @@ export class MultiplayerManager {
               this.lobbyRoomsMap.delete(msg.room.code);
             }
             this.lobbySnapshotReady = true;
-            this.events.onLobbyRoomsPush?.(sortRoomList([...this.lobbyRoomsMap.values()]), true);
+            if (this.lobbyWatchDesired) {
+              this.events.onLobbyRoomsPush?.(sortRoomList([...this.lobbyRoomsMap.values()]), true);
+            }
             return;
           }
 
           if (msg.__sys === 'lobby_remove' && msg.code) {
             this.lobbyRoomsMap.delete(msg.code);
-            this.events.onLobbyRoomsPush?.(sortRoomList([...this.lobbyRoomsMap.values()]), true);
+            if (this.lobbyWatchDesired) {
+              this.events.onLobbyRoomsPush?.(sortRoomList([...this.lobbyRoomsMap.values()]), true);
+            }
           }
         } catch {
           // ignore malformed frame
@@ -451,11 +890,13 @@ export class MultiplayerManager {
           window.clearInterval(this.lobbyPingTimer);
           this.lobbyPingTimer = null;
         }
-        if (this.lobbyWatchDesired && this.lobbyReconnectTimer === null) {
+        if ((this.presenceStreamDesired || this.lobbyWatchDesired) && this.lobbyReconnectTimer === null) {
+          const delay = Math.min(10_000, 2500 + this.lobbyRetryCount * 1500);
+          this.lobbyRetryCount += 1;
           this.lobbyReconnectTimer = window.setTimeout(() => {
             this.lobbyReconnectTimer = null;
             this.connectLobbyStream();
-          }, 3000);
+          }, delay);
         }
       };
 
@@ -487,7 +928,9 @@ export class MultiplayerManager {
   private sendTimePing() {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     try {
-      this.ws.send(JSON.stringify({ __sys: 'time_ping', t0: Date.now() }));
+      const now = Date.now();
+      this.lastTimePingAt = now;
+      this.ws.send(JSON.stringify({ __sys: 'time_ping', t0: now }));
     } catch {
       // ignore
     }
@@ -522,9 +965,17 @@ export class MultiplayerManager {
       const res = await fetch(buildApiUrl(`/api/rooms${qs}`), { cache: 'no-store' });
       const ct = res.headers.get('content-type') || '';
       if (res.ok && ct.includes('application/json')) {
-        const data = (await res.json()) as { rooms?: RoomListing[]; serverTime?: number };
+        const data = (await res.json()) as {
+          rooms?: RoomListing[];
+          online?: number;
+          inMatch?: number;
+          serverTime?: number;
+        };
         if (typeof data.serverTime === 'number' && this.clockSamples.length === 0) {
           this.serverClockOffsetMs = data.serverTime - Date.now();
+        }
+        if (typeof data.online === 'number') {
+          this.emitPresence(data.online, data.inMatch);
         }
         const serverRooms = sortRoomList(data.rooms || []);
         if (!modeFilter || modeFilter === 'all') {
@@ -576,17 +1027,23 @@ export class MultiplayerManager {
 
   async verifyRoomPassword(
     codeRaw: string,
-    password: string
-  ): Promise<{ ok: boolean; error?: string; room?: RoomListing }> {
+    password: string,
+    spectate = false
+  ): Promise<{ ok: boolean; error?: string; room?: RoomListing; spectate?: boolean }> {
     const code = codeRaw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     try {
       const res = await fetch(buildApiUrl(`/api/rooms/${encodeURIComponent(code)}/verify`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password, clientId: this.clientId }),
+        body: JSON.stringify({ password, clientId: this.clientId, spectate }),
       });
       if ((res.headers.get('content-type') || '').includes('application/json')) {
-        return (await res.json()) as { ok: boolean; error?: string; room?: RoomListing };
+        return (await res.json()) as {
+          ok: boolean;
+          error?: string;
+          room?: RoomListing;
+          spectate?: boolean;
+        };
       }
     } catch {
       // fallback to local check when offline/static host
@@ -597,7 +1054,8 @@ export class MultiplayerManager {
         return { ok: false, error: 'Mật khẩu phòng không chính xác.' };
       }
       const { _pwd: _, ...pub } = local;
-      return { ok: true, room: pub };
+      const autoSpec = spectate || pub.status === 'playing' || pub.players >= pub.maxPlayers;
+      return { ok: true, room: pub, spectate: autoSpec };
     }
     return { ok: false, error: 'Bàn không tồn tại hoặc đã đóng.' };
   }
@@ -800,26 +1258,36 @@ export class MultiplayerManager {
     }
   }
 
-  async joinRoom(codeRaw: string, password = ''): Promise<{ ok: boolean; error?: string; room?: RoomListing }> {
+  async joinRoom(
+    codeRaw: string,
+    password = '',
+    spectate = false
+  ): Promise<{ ok: boolean; error?: string; room?: RoomListing; spectate?: boolean }> {
     const code = codeRaw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (!code) return { ok: false, error: 'Mã bàn không hợp lệ.' };
 
-    const check = await this.verifyRoomPassword(code, password);
+    const check = await this.verifyRoomPassword(code, password, spectate);
     if (!check.ok) {
       return { ok: false, error: check.error || 'Không thể vào bàn này.' };
     }
+
+    const asSpectator = Boolean(check.spectate || spectate);
+    const targetRole: 'guest' | 'spectator' = asSpectator ? 'spectator' : 'guest';
 
     this.disconnect();
     this.setLobbyWatchActive(false);
     this.manualDisconnect = false;
     this.reconnectAttempts = 0;
-    this.role = 'guest';
+    this.role = targetRole;
     this.roomCode = code;
     this.currentRoom = check.room || null;
-    this.events.onStatusChange(`Đang kết nối vào bàn ${code}...`, false);
+    this.events.onStatusChange(
+      asSpectator ? `Đang vào xem bàn ${code}...` : `Đang kết nối vào bàn ${code}...`,
+      false
+    );
 
     this.setupBroadcastChannel(code);
-    const wsRes = await this.connectWebSocket(code, 'guest');
+    const wsRes = await this.connectWebSocket(code, targetRole);
 
     if (wsRes.rejectedReason) {
       this.disconnect();
@@ -827,8 +1295,13 @@ export class MultiplayerManager {
     }
 
     if (wsRes.ok) {
-      this.saveActiveSession(code, 'guest', password);
-      return { ok: true, room: this.currentRoom || undefined };
+      this.saveActiveSession(code, targetRole, password);
+      return { ok: true, room: this.currentRoom || undefined, spectate: asSpectator };
+    }
+
+    if (asSpectator) {
+      this.disconnect();
+      return { ok: false, error: 'Chế độ khán giả yêu cầu kết nối máy chủ trực tuyến.' };
     }
 
     // Fallback to PeerJS P2P ONLY if no backend WebSocket is mounted (pure static deployment)
@@ -838,7 +1311,7 @@ export class MultiplayerManager {
       return { ok: false, error: 'Không thể kết nối vào bàn này.' };
     }
     this.saveActiveSession(code, 'guest', password);
-    return { ok: true, room: this.currentRoom || undefined };
+    return { ok: true, room: this.currentRoom || undefined, spectate: false };
   }
 
   private clearWsTimers() {
@@ -865,14 +1338,35 @@ export class MultiplayerManager {
       window.clearInterval(this.wsPingTimer);
     }
     this.lastPongAt = Date.now();
+    this.pendingPingSentAt = 0;
     this.keepaliveTickCount = 0;
     this.wsPingTimer = window.setInterval(() => {
       if (this.manualDisconnect || this.role === 'offline' || !this.roomCode) return;
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        if (this.wsReconnectTimer === null) this.scheduleWsReconnect(350);
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        this.onBrowserOffline();
         return;
       }
-      if (Date.now() - this.lastPongAt > 16_000) {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        if (this.wsReconnectTimer === null) this.scheduleWsReconnect(250);
+        return;
+      }
+      const nowMs = Date.now();
+      const perfNow = performance.now();
+      if (this.pendingPingSentAt > 0 && perfNow - this.pendingPingSentAt >= 3200) {
+        const stalledMs = Math.round(perfNow - this.pendingPingSentAt);
+        if (this.health.kind !== 'reconnecting') {
+          this.setHealth({
+            kind: 'lagging',
+            attempt: 1,
+            deadlineAtMs: null,
+            title: 'MẠNG PHẢN HỒI CHẬM — ĐANG KẾT NỐI LẠI...',
+            detail: `Độ trễ vượt ${stalledMs} ms · Đang đồng bộ lại với máy chủ...`,
+          });
+          this.events.onStatusChange('Mạng phản hồi chậm — Đang đồng bộ kết nối...', false);
+        }
+      }
+      if (nowMs - this.lastPongAt > 9_500) {
+        this.pendingPingSentAt = 0;
         try {
           this.ws.close(4000, 'keepalive_timeout');
         } catch {
@@ -882,27 +1376,41 @@ export class MultiplayerManager {
       }
       this.keepaliveTickCount += 1;
       try {
-        // Every 3rd tick (12s) send time_ping to keep server clock synced AND wake DO activity timer
-        if (this.keepaliveTickCount % 3 === 0) {
+        // Zero-cost edge auto-response ping every 2.5s for instant RTT & lag detection;
+        // wake DO for NTP clock drift refresh only once every 60s (24 * 2.5s) once calibrated.
+        const clockSyncMod = this.clockSamples.length >= 3 ? 24 : 4;
+        if (!document.hidden && this.keepaliveTickCount % clockSyncMod === 0) {
           this.sendTimePing();
         } else {
+          if (this.pendingPingSentAt === 0) {
+            this.pendingPingSentAt = perfNow;
+          }
           this.ws.send('{"__sys":"ping"}');
         }
       } catch {
-        this.scheduleWsReconnect(350);
+        this.scheduleWsReconnect(250);
       }
-    }, 4000);
+    }, 2500);
   }
 
   private scheduleWsReconnect(delayMs?: number) {
     if (this.manualDisconnect || this.role === 'offline' || !this.roomCode) return;
     if (this.wsReconnectTimer !== null) return;
-    if (this.reconnectAttempts >= 24) {
-      this.events.onStatusChange('Mất kết nối quá lâu — Vui lòng thử lại', false);
+    if (this.reconnectAttempts >= 18) {
+      const who: 'host' | 'guest' = this.role === 'host' ? 'guest' : 'host';
+      this.events.onStatusChange('Mất kết nối mạng quá lâu — Đã thoát bàn đấu.', false);
+      this.events.onPeerClosed(who, 'Mất kết nối mạng quá lâu — Đã thoát bàn đấu.', true);
       return;
     }
-    const wait = delayMs ?? Math.min(4000, 500 * Math.pow(1.4, this.reconnectAttempts));
+    const wait = delayMs ?? Math.min(3500, 450 * Math.pow(1.35, this.reconnectAttempts));
     this.reconnectAttempts += 1;
+    this.setHealth({
+      kind: 'reconnecting',
+      attempt: this.reconnectAttempts,
+      deadlineAtMs: null,
+      title: 'ĐANG KẾT NỐI LẠI MẠNG...',
+      detail: `Mất kết nối tới bàn ${this.roomCode} · Đang thử lại (lần ${this.reconnectAttempts})...`,
+    });
     const code = this.roomCode;
     const role = this.role;
 
@@ -911,7 +1419,7 @@ export class MultiplayerManager {
       if (this.manualDisconnect || this.role === 'offline' || this.roomCode !== code) return;
       const res = await this.connectWebSocket(code, role);
       if (res.rejectedReason) {
-        this.events.onPeerClosed('host', res.rejectedReason);
+        this.events.onPeerClosed('host', res.rejectedReason, true);
         return;
       }
       if (!res.ok && !this.manualDisconnect && this.roomCode === code) {
@@ -922,7 +1430,7 @@ export class MultiplayerManager {
 
   private connectWebSocket(
     code: string,
-    role: 'host' | 'guest'
+    role: 'host' | 'guest' | 'spectator'
   ): Promise<{ ok: boolean; rejectedReason?: string }> {
     return new Promise((resolve) => {
       if (typeof WebSocket === 'undefined') {
@@ -969,10 +1477,27 @@ export class MultiplayerManager {
         ws.onopen = () => {
           openReceived = true;
           window.clearTimeout(timer);
+          this.netOffline = false;
           this.reconnectAttempts = 0;
           this.lastPongAt = Date.now();
+          this.pendingPingSentAt = performance.now();
+          try {
+            ws.send('{"__sys":"ping"}');
+          } catch {
+            // ignore
+          }
           this.startWsKeepalive();
           this.triggerInitialTimeSyncBurst();
+          this.flushPendingReliablePackets();
+          if (this.health.kind === 'reconnecting' || this.health.kind === 'lagging') {
+            this.setHealth({
+              kind: 'healthy',
+              attempt: 0,
+              deadlineAtMs: null,
+              title: '',
+              detail: '',
+            });
+          }
           window.setTimeout(() => {
             if (!settled) done({ ok: this.ws === ws && ws.readyState === WebSocket.OPEN });
           }, 45);
@@ -980,10 +1505,30 @@ export class MultiplayerManager {
 
         ws.onmessage = (ev) => {
           this.lastPongAt = Date.now();
+          this.netOffline = false;
+          if (this.health.kind === 'lagging') {
+            this.setHealth({
+              kind: 'healthy',
+              attempt: 0,
+              deadlineAtMs: null,
+              title: '',
+              detail: '',
+            });
+            if (this.wsConnectedToPeer) {
+              this.events.onStatusChange(`Đã kết nối bàn ${code}`, true);
+            }
+          }
           try {
             const msg = JSON.parse(String(ev.data));
-            if (msg?.__sys === 'pong') return;
+            if (msg?.__sys === 'pong') {
+              if (this.pendingPingSentAt > 0) {
+                this.recordRttSample(performance.now() - this.pendingPingSentAt);
+                this.pendingPingSentAt = 0;
+              }
+              return;
+            }
             if (msg?.__sys === 'time_pong') {
+              this.pendingPingSentAt = 0;
               if (typeof msg.t0 === 'number' && typeof msg.ts === 'number') {
                 this.recordClockSample(msg.t0, msg.ts);
               }
@@ -991,7 +1536,10 @@ export class MultiplayerManager {
             }
             if (msg?.type === 'table_state') {
               this.currentRoom = msg.room;
-              this.wsConnectedToPeer = msg.seats.length > 1;
+              this.wsConnectedToPeer =
+                msg.seats.length > 1 ||
+                Boolean(msg.spectator) ||
+                (Array.isArray(msg.spectators) && msg.spectators.length > 0);
             }
             if (msg?.__sys === 'room_rejected') {
               const reason = String(msg.reason || 'Bàn này đã đủ người chơi.');
@@ -1012,38 +1560,81 @@ export class MultiplayerManager {
               }
               this.wsConnectedToPeer = true;
               this.useBroadcastFallback = false;
-              if (this.currentRoom) this.currentRoom.players = Math.max(2, this.currentRoom.players);
+              if (this.currentRoom && this.role !== 'spectator') {
+                this.currentRoom.players = Math.max(2, this.currentRoom.players);
+              }
+              this.setHealth({
+                kind: 'healthy',
+                attempt: 0,
+                deadlineAtMs: null,
+                title: '',
+                detail: '',
+              });
               this.events.onStatusChange(`Đã kết nối bàn ${code}`, true);
+              return;
+            }
+            if (msg?.__sys === 'seat_left') {
+              const seatIdx = typeof msg.seat === 'number' ? msg.seat : -1;
+              const departedName = typeof msg.name === 'string' ? msg.name : 'Đối thủ';
+              const activePlayers = typeof msg.activePlayers === 'number' ? msg.activePlayers : 2;
+              if (this.peerGraceTimer !== null) {
+                window.clearTimeout(this.peerGraceTimer);
+                this.peerGraceTimer = null;
+              }
+              if (this.health.kind === 'peer_reconnecting') {
+                this.setHealth({
+                  kind: 'healthy',
+                  attempt: 0,
+                  deadlineAtMs: null,
+                  title: '',
+                  detail: '',
+                });
+              }
+              this.events.onSeatLeft?.(seatIdx, departedName, activePlayers);
               return;
             }
             if (msg?.__sys === 'peer_reconnecting') {
               this.wsConnectedToPeer = false;
-              this.events.onStatusChange('Đối thủ tạm rời màn hình · Đang chờ quay lại...', false);
+              const graceMs =
+                typeof msg.graceMs === 'number' && msg.graceMs > 1000
+                  ? msg.graceMs
+                  : PEER_RECONNECT_GRACE_MS;
+              const whoRole = msg.role === 'host' ? 'Chủ phòng' : 'Đối thủ';
+              this.setHealth({
+                kind: 'peer_reconnecting',
+                attempt: 1,
+                deadlineAtMs: Date.now() + graceMs,
+                title: `${whoRole.toUpperCase()} MẤT KẾT NỐI — ĐANG CHỜ KẾT NỐI LẠI...`,
+                detail: `Tạm dừng đồng hồ lượt đánh · Bàn sẽ tự động đóng nếu không phản hồi.`,
+              });
+              this.events.onStatusChange(`${whoRole} mất kết nối · Đang chờ kết nối lại...`, false);
               if (this.peerGraceTimer !== null) window.clearTimeout(this.peerGraceTimer);
               this.peerGraceTimer = window.setTimeout(() => {
                 this.peerGraceTimer = null;
                 if (!this.wsConnectedToPeer && !this.manualDisconnect) {
                   const whoLeft: 'host' | 'guest' = this.role === 'host' ? 'guest' : 'host';
-                  if (this.currentRoom) {
-                    this.currentRoom.players = 1;
-                    this.currentRoom.status = 'waiting';
-                  }
-                  if (whoLeft === 'host' && this.role === 'guest') {
-                    this.manualDisconnect = true;
-                  }
-                  this.events.onStatusChange(
-                    whoLeft === 'host' ? 'Chủ bàn đã đóng phòng' : 'Đối thủ đã rời bàn',
-                    false
-                  );
-                  this.events.onPeerClosed(whoLeft);
+                  this.setHealth({
+                    kind: 'healthy',
+                    attempt: 0,
+                    deadlineAtMs: null,
+                    title: '',
+                    detail: '',
+                  });
+                  const reason =
+                    whoLeft === 'host'
+                      ? 'Chủ phòng mất kết nối quá thời gian chờ.'
+                      : 'Đối thủ mất kết nối và đã rời phòng.';
+                  this.events.onStatusChange(reason, false);
+                  this.events.onPeerClosed(whoLeft, reason, true);
                 }
-              }, PEER_RECONNECT_GRACE_MS);
+              }, graceMs + 1200);
               return;
             }
             if (msg?.__sys === 'peer_closed') {
               const whoClosed: 'host' | 'guest' = msg.role === 'guest' ? 'guest' : 'host';
               const reason = typeof msg.reason === 'string' ? msg.reason : undefined;
-              if (!settled && whoClosed === 'host') {
+              const roomClosed = Boolean(msg.roomClosed || whoClosed === 'host');
+              if (!settled) {
                 this.manualDisconnect = true;
                 done({ ok: false, rejectedReason: reason || 'Bàn không tồn tại hoặc đã đóng.' });
               }
@@ -1052,7 +1643,34 @@ export class MultiplayerManager {
                 this.peerGraceTimer = null;
               }
               this.wsConnectedToPeer = false;
-              if (this.currentRoom) {
+              this.setHealth({
+                kind: 'healthy',
+                attempt: 0,
+                deadlineAtMs: null,
+                title: '',
+                detail: '',
+              });
+              if (roomClosed) {
+                this.manualDisconnect = true;
+                this.clearSavedSession();
+                this.clearWsTimers();
+                if (this.fallbackHeartbeatTimer !== null) {
+                  window.clearInterval(this.fallbackHeartbeatTimer);
+                  this.fallbackHeartbeatTimer = null;
+                }
+                try {
+                  ws.onclose = null;
+                  ws.onerror = null;
+                  ws.close();
+                } catch {
+                  // ignore
+                }
+                this.ws = null;
+                this.role = 'offline';
+                this.roomCode = '';
+                this.currentRoom = null;
+                this.hostPassword = '';
+              } else if (this.currentRoom) {
                 this.currentRoom.players = 1;
                 this.currentRoom.status = 'waiting';
                 if (whoClosed === 'guest') {
@@ -1060,22 +1678,11 @@ export class MultiplayerManager {
                   this.currentRoom.guestChampion = undefined;
                 }
               }
-              if (whoClosed === 'host' && this.role === 'guest') {
-                this.manualDisconnect = true;
-                this.clearSavedSession();
-                this.clearWsTimers();
-                try {
-                  ws.close();
-                } catch {
-                  // ignore
-                }
-                this.ws = null;
-              }
               this.events.onStatusChange(
-                reason || (whoClosed === 'host' ? 'Chủ bàn đã đóng phòng' : 'Đối thủ đã rời bàn'),
+                reason || (whoClosed === 'host' ? 'Chủ phòng đã rời bàn.' : 'Đối thủ đã rời phòng.'),
                 false
               );
-              this.events.onPeerClosed(whoClosed, reason);
+              this.events.onPeerClosed(whoClosed, reason, roomClosed);
               return;
             }
             if (msg && typeof msg.type === 'string') {
@@ -1096,6 +1703,7 @@ export class MultiplayerManager {
           if (this.ws === ws) {
             this.ws = null;
             this.wsConnectedToPeer = false;
+            this.pendingPingSentAt = 0;
             if (!settled) done({ ok: false });
             if (!this.manualDisconnect && this.role !== 'offline' && this.roomCode) {
               this.events.onStatusChange('Đang tự động kết nối lại...', false);
@@ -1215,13 +1823,47 @@ export class MultiplayerManager {
     });
   }
 
+  private isReliableTurnPacket(packet: NetPacket): boolean {
+    switch (packet.type) {
+      case 'take_shot':
+      case 'sync_after_shot':
+      case 'place_cue_ball':
+      case 'start_match':
+      case 'rematch':
+      case 'return_table':
+      case 'request_resync':
+      case 'shot_clock_extend':
+      case 'guest_join':
+      case 'guest_pick':
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  private flushPendingReliablePackets() {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.pendingReliablePackets.length === 0) {
+      return;
+    }
+    const queue = this.pendingReliablePackets.splice(0, this.pendingReliablePackets.length);
+    for (const pkt of queue) {
+      try {
+        this.ws.send(JSON.stringify(pkt));
+      } catch {
+        this.pendingReliablePackets.unshift(pkt);
+        break;
+      }
+    }
+  }
+
   send(packet: NetPacket) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.flushPendingReliablePackets();
       try {
         this.ws.send(JSON.stringify(packet));
         return;
       } catch {
-        // fall through
+        // fall through to queue / fallback
       }
     }
     if (this.conn && this.conn.open) {
@@ -1230,6 +1872,27 @@ export class MultiplayerManager {
         return;
       } catch {
         // fall through
+      }
+    }
+    if (
+      !this.manualDisconnect &&
+      this.role !== 'offline' &&
+      !this.useBroadcastFallback &&
+      this.isReliableTurnPacket(packet)
+    ) {
+      if (
+        packet.type === 'sync_after_shot' ||
+        packet.type === 'request_resync' ||
+        packet.type === 'guest_pick'
+      ) {
+        this.pendingReliablePackets = this.pendingReliablePackets.filter((p) => p.type !== packet.type);
+      }
+      this.pendingReliablePackets.push(packet);
+      if (this.pendingReliablePackets.length > 10) {
+        this.pendingReliablePackets.shift();
+      }
+      if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
+        this.scheduleWsReconnect(80);
       }
     }
     if (this.bc) {
@@ -1247,10 +1910,27 @@ export class MultiplayerManager {
       this.clearSavedSession();
     }
     this.manualDisconnect = true;
+    this.pendingReliablePackets = [];
+    this.pendingPingSentAt = 0;
     this.clearWsTimers();
+    this.setHealth({
+      kind: 'healthy',
+      attempt: 0,
+      deadlineAtMs: null,
+      title: '',
+      detail: '',
+    });
     if (this.fallbackHeartbeatTimer !== null) {
       window.clearInterval(this.fallbackHeartbeatTimer);
       this.fallbackHeartbeatTimer = null;
+    }
+
+    if (notifyServer && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify({ __sys: 'leave', clientId: this.clientId }));
+      } catch {
+        // ignore
+      }
     }
 
     if (notifyServer && this.role === 'host' && this.roomCode) {
@@ -1262,11 +1942,12 @@ export class MultiplayerManager {
         headers: { 'X-Client-Id': this.clientId },
         keepalive: true,
       }).catch(() => {});
-    } else if (notifyServer && this.role === 'guest' && this.roomCode) {
+    } else if (notifyServer && (this.role === 'guest' || this.role === 'spectator') && this.roomCode) {
       const leavingCode = this.roomCode;
       fetch(buildApiUrl(`/api/rooms/${encodeURIComponent(leavingCode)}/leave`), {
         method: 'POST',
-        headers: { 'X-Client-Id': this.clientId },
+        headers: { 'Content-Type': 'application/json', 'X-Client-Id': this.clientId },
+        body: JSON.stringify({ clientId: this.clientId }),
         keepalive: true,
       }).catch(() => {});
     }

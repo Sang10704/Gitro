@@ -18,7 +18,25 @@ const { sampleStroke, cueLine, cueTravel } = await vite.ssrLoadModule('/src/scen
 await vite.close();
 
 globalThis.window = globalThis.self = globalThis;
-THREE.TextureLoader.prototype.load = () => new THREE.Texture();
+globalThis.URL.createObjectURL = () => 'blob:stub';
+globalThis.URL.revokeObjectURL = () => {};
+class StubImage {
+  set src(_v) { setTimeout(() => this.onload && this.onload(), 0); }
+  addEventListener(ev, fn) { if (ev === 'load') this.onload = fn; }
+  removeEventListener() {}
+}
+globalThis.Image = StubImage;
+globalThis.HTMLImageElement = StubImage;
+globalThis.document ??= {
+  createElementNS: (_ns, tag) => tag === 'img' ? new StubImage() : ({ style: {}, addEventListener() {}, removeEventListener() {} }),
+  createElement: (tag) => tag === 'img' ? new StubImage() : ({ style: {}, addEventListener() {}, removeEventListener() {} }),
+};
+delete globalThis.createImageBitmap;
+THREE.TextureLoader.prototype.load = (_url, onLoad) => {
+  const t = new THREE.Texture();
+  onLoad?.(t);
+  return t;
+};
 const buffer = path => Uint8Array.from(fs.readFileSync('public/assets/' + path)).buffer;
 const { scene, animations } = await new GLTFLoader().parseAsync(buffer('mixamo/xbot_mixamo.glb'), '');
 const clips = {
@@ -45,8 +63,17 @@ for (const power of [0.05, 0.5, 1]) {
   assert.equal(travel(1), travel(0));
 }
 
+const manifest = JSON.parse(fs.readFileSync('public/assets/mixamo-champions/manifest.json', 'utf8'));
 for (const [id, info] of Object.entries(CHAMPIONS)) {
-  const raw = new FBXLoader().parse(buffer('mixamo-champions/' + id + '.fbx'), '');
+  const relUrl = (manifest.champions[id] || info.modelPath).replace(/^\.\/assets\//, '');
+  let raw;
+  if (relUrl.toLowerCase().endsWith('.glb')) {
+    const gltf = await new GLTFLoader().parseAsync(buffer(relUrl), '');
+    raw = gltf.scene;
+    raw.animations = gltf.animations;
+  } else {
+    raw = new FBXLoader().parse(buffer(relUrl), '');
+  }
   const wrapper = loader.normalizeCharacterWrapper(raw, info.heightMeters, Math.PI, true);
   wrapper.userData.tposeClip = raw.animations[0];
   const rig = loader.createChampionRig(id, new Map([[id, wrapper]]), new THREE.Group(),

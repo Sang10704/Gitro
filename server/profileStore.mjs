@@ -10,8 +10,12 @@ const SECRET_FILE = path.join(DATA_DIR, '.auth_secret');
 
 const SESSION_COOKIE_NAME = 'bida3d_session';
 const SESSION_TTL_SEC = 30 * 24 * 3600;
-const VALID_CHAMPIONS = new Set(['braum', 'ekko', 'masteryi', 'nasus']);
+const PBKDF2_ITERATIONS = 100_000;
+const VALID_CHAMPIONS = new Set(['braum', 'ekko', 'masteryi', 'nasus', 'spiderman', 'naruto']);
+const USERNAME_REGEX = /^[a-z0-9._-]{3,24}$/;
 const GOOGLE_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
+const AUTH_MAX_ATTEMPTS = 8;
+const AUTH_WINDOW_MS = 60_000;
 
 let cachedGoogleJwks = null;
 let loaded = false;
@@ -20,7 +24,11 @@ let signingSecretCache = '';
 /** @type {Map<string, any>} */
 const usersById = new Map();
 /** @type {Map<string, string>} */
+const userIdByUsername = new Map();
+/** @type {Map<string, string>} */
 const userIdByGoogleSub = new Map();
+/** @type {Map<string, { count: number, resetAt: number }>} */
+const loginFailures = new Map();
 
 function ensureDataLoaded() {
   if (loaded) return;
@@ -33,14 +41,13 @@ function ensureDataLoaded() {
       for (const u of list) {
         if (u && typeof u.id === 'string') {
           usersById.set(u.id, u);
-          if (u.googleSub) {
-            userIdByGoogleSub.set(u.googleSub, u.id);
-          }
+          if (u.username) userIdByUsername.set(String(u.username).toLowerCase(), u.id);
+          if (u.googleSub) userIdByGoogleSub.set(u.googleSub, u.id);
         }
       }
     }
   } catch {
-    // start with clean map on corrupted local file
+    // start clean on corrupted local file
   }
 }
 
@@ -86,9 +93,31 @@ function sanitizeDisplayName(raw, fallback = 'Cơ thủ') {
   return (cleaned || fallback).slice(0, 22);
 }
 
+function normalizeUsername(raw) {
+  return String(raw ?? '').trim().toLowerCase();
+}
+
 function sanitizeChampion(raw, fallback = 'braum') {
   const s = String(raw ?? '').trim().toLowerCase();
   return VALID_CHAMPIONS.has(s) ? s : fallback;
+}
+
+function hashPasswordPBKDF2(password) {
+  const salt = crypto.randomBytes(16);
+  const derived = crypto.pbkdf2Sync(String(password), salt, PBKDF2_ITERATIONS, 32, 'sha256');
+  return `pbkdf2$${PBKDF2_ITERATIONS}$${salt.toString('hex')}$${derived.toString('hex')}`;
+}
+
+function verifyPasswordPBKDF2(password, stored) {
+  if (!stored || !String(stored).startsWith('pbkdf2$')) return false;
+  const parts = String(stored).split('$');
+  if (parts.length !== 4) return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isFinite(iterations) || iterations < 10_000 || iterations > 500_000) return false;
+  const salt = Buffer.from(parts[2], 'hex');
+  const expected = Buffer.from(parts[3], 'hex');
+  const actual = crypto.pbkdf2Sync(String(password), salt, iterations, expected.length, 'sha256');
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
 }
 
 function base64UrlEncode(buf) {
@@ -157,10 +186,11 @@ function extractRequestSessionToken(req) {
 }
 
 function buildSessionSetCookie(token, isSecure) {
+  const maxAge = token ? SESSION_TTL_SEC : 0;
   const attrs = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
-    `Max-Age=${SESSION_TTL_SEC}`,
+    `Max-Age=${maxAge}`,
     'HttpOnly',
     'SameSite=Lax',
   ];
@@ -245,20 +275,27 @@ async function verifyGoogleIdToken(idToken, expectedClientId) {
 
   return {
     sub: payload.sub.trim(),
-    email: String(payload.email ?? '').trim().slice(0, 120),
+    email: String(payload.email ?? '').trim().toLowerCase().slice(0, 120),
     name: sanitizeDisplayName(payload.name, 'Cơ thủ'),
     picture: String(payload.picture ?? '').trim().slice(0, 400),
   };
 }
 
 function toDTO(u) {
+  const provider =
+    u.authProvider === 'google'
+      ? 'google'
+      : u.authProvider === 'local'
+      ? 'local'
+      : 'guest';
   return {
     id: u.id,
+    username: u.username || '',
     email: u.email || '',
     displayName: u.displayName || 'Cơ thủ',
     avatarUrl: u.avatarUrl || '',
     selectedChampion: sanitizeChampion(u.selectedChampion, 'braum'),
-    authProvider: u.authProvider === 'google' ? 'google' : 'guest',
+    authProvider: provider,
     matchesPlayed: Number(u.matchesPlayed) || 0,
     wins: Number(u.wins) || 0,
     highRun: Number(u.highRun) || 0,
@@ -267,41 +304,45 @@ function toDTO(u) {
   };
 }
 
-function createGuestUser(seedName, seedChamp) {
-  const now = Date.now();
-  const id = `u_${crypto.randomBytes(12).toString('hex')}`;
-  const user = {
-    id,
-    googleSub: null,
-    email: '',
-    displayName: sanitizeDisplayName(seedName, 'Cơ thủ'),
-    avatarUrl: '',
-    selectedChampion: sanitizeChampion(seedChamp, 'braum'),
-    authProvider: 'guest',
-    matchesPlayed: 0,
-    wins: 0,
-    highRun: 0,
-    createdAt: now,
-    updatedAt: now,
-  };
-  usersById.set(id, user);
-  flushUsersToDisk();
-  return user;
+function resolveAuthenticatedUser(req, secret) {
+  const rawToken = extractRequestSessionToken(req);
+  if (!rawToken) return null;
+  const verified = verifySessionToken(rawToken, secret);
+  if (!verified) return null;
+  return usersById.get(verified.uid) || null;
 }
 
-function resolveOrCreateUser(req, secret, seedName, seedChamp) {
-  const rawToken = extractRequestSessionToken(req);
-  if (rawToken) {
-    const verified = verifySessionToken(rawToken, secret);
-    if (verified) {
-      const existing = usersById.get(verified.uid);
-      if (existing) return existing;
+function findUserByLoginId(loginId) {
+  const norm = String(loginId || '').trim().toLowerCase();
+  if (!norm) return null;
+  const uid = userIdByUsername.get(norm);
+  if (uid && usersById.has(uid)) return usersById.get(uid);
+  for (const u of usersById.values()) {
+    if (u.passwordHash && String(u.email || '').toLowerCase() === norm) {
+      return u;
     }
   }
-  return createGuestUser(seedName, seedChamp);
+  return null;
 }
 
-function sendAuthJSON(req, res, status, payload, setSessionToken = '') {
+function checkRateLimit(key) {
+  const now = Date.now();
+  const rec = loginFailures.get(key);
+  if (!rec || rec.resetAt <= now) return true;
+  return rec.count < AUTH_MAX_ATTEMPTS;
+}
+
+function recordFailure(key) {
+  const now = Date.now();
+  const rec = loginFailures.get(key);
+  if (!rec || rec.resetAt <= now) {
+    loginFailures.set(key, { count: 1, resetAt: now + AUTH_WINDOW_MS });
+  } else {
+    rec.count += 1;
+  }
+}
+
+function sendAuthJSON(req, res, status, payload, setSessionToken = undefined) {
   const origin = String(req.headers['origin'] || '');
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
@@ -316,7 +357,7 @@ function sendAuthJSON(req, res, status, payload, setSessionToken = '') {
   } else {
     headers['Access-Control-Allow-Origin'] = '*';
   }
-  if (setSessionToken) {
+  if (setSessionToken !== undefined) {
     const proto = String(req.headers['x-forwarded-proto'] || '');
     const isSecure = proto === 'https';
     headers['Set-Cookie'] = buildSessionSetCookie(setSessionToken, isSecure);
@@ -328,6 +369,8 @@ function sendAuthJSON(req, res, status, payload, setSessionToken = '') {
 export function isAuthOrProfileRoute(pathname) {
   return (
     pathname === '/api/auth/session' ||
+    pathname === '/api/auth/register' ||
+    pathname === '/api/auth/login' ||
     pathname === '/api/auth/google' ||
     pathname === '/api/auth/logout' ||
     pathname === '/api/profile' ||
@@ -349,17 +392,25 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody) {
   }
 
   if ((pathname === '/api/auth/session' || pathname === '/api/profile') && req.method === 'GET') {
-    const seedNick = urlObj.searchParams.get('nick') || undefined;
-    const seedChamp = urlObj.searchParams.get('champ') || undefined;
-    const user = resolveOrCreateUser(req, secret, seedNick, seedChamp);
-    const token = issueSessionToken(user.id, secret);
+    const existing = resolveAuthenticatedUser(req, secret);
+    if (!existing || existing.authProvider === 'guest') {
+      sendAuthJSON(req, res, 200, {
+        ok: true,
+        authenticated: false,
+        user: null,
+        googleClientId,
+      });
+      return true;
+    }
+    const token = issueSessionToken(existing.id, secret);
     sendAuthJSON(
       req,
       res,
       200,
       {
         ok: true,
-        user: toDTO(user),
+        authenticated: true,
+        user: toDTO(existing),
         sessionToken: token,
         googleClientId,
       },
@@ -368,9 +419,135 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody) {
     return true;
   }
 
+  if (pathname === '/api/auth/register' && req.method === 'POST') {
+    readBody(req).then((body) => {
+      const username = normalizeUsername(body.username);
+      const password = String(body.password ?? '');
+      const email = String(body.email ?? '').trim().toLowerCase().slice(0, 120);
+
+      if (!USERNAME_REGEX.test(username)) {
+        sendAuthJSON(req, res, 400, {
+          ok: false,
+          error: 'Tên tài khoản cần từ 3–24 ký tự (chữ thường a-z, số 0-9, dấu chấm hoặc gạch dưới).',
+        });
+        return;
+      }
+      if (password.length < 6 || password.length > 64) {
+        sendAuthJSON(req, res, 400, {
+          ok: false,
+          error: 'Mật khẩu cần từ 6 đến 64 ký tự.',
+        });
+        return;
+      }
+      if (userIdByUsername.has(username)) {
+        sendAuthJSON(req, res, 409, {
+          ok: false,
+          error: 'Tên tài khoản này đã có người đăng ký.',
+        });
+        return;
+      }
+
+      const passwordHash = hashPasswordPBKDF2(password);
+      const displayName = sanitizeDisplayName(body.displayName || username, username);
+      const selectedChampion = sanitizeChampion(body.selectedChampion, 'braum');
+      const now = Date.now();
+      const id = `u_${crypto.randomBytes(12).toString('hex')}`;
+      const user = {
+        id,
+        username,
+        passwordHash,
+        googleSub: null,
+        email,
+        displayName,
+        avatarUrl: '',
+        selectedChampion,
+        authProvider: 'local',
+        matchesPlayed: 0,
+        wins: 0,
+        highRun: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      usersById.set(id, user);
+      userIdByUsername.set(username, id);
+      flushUsersToDisk();
+
+      const token = issueSessionToken(user.id, secret);
+      sendAuthJSON(
+        req,
+        res,
+        200,
+        {
+          ok: true,
+          authenticated: true,
+          user: toDTO(user),
+          sessionToken: token,
+          googleClientId,
+        },
+        token
+      );
+    });
+    return true;
+  }
+
+  if (pathname === '/api/auth/login' && req.method === 'POST') {
+    readBody(req).then((body) => {
+      const loginId = String(body.loginId ?? body.username ?? '').trim().toLowerCase();
+      const password = String(body.password ?? '');
+      const ip = String(req.socket?.remoteAddress || 'local');
+      const throttleKey = `${ip}:${loginId}`;
+
+      if (!checkRateLimit(throttleKey)) {
+        sendAuthJSON(req, res, 429, {
+          ok: false,
+          error: 'Đăng nhập sai quá nhiều lần. Vui lòng thử lại sau 1 phút.',
+        });
+        return;
+      }
+      if (!loginId || !password) {
+        sendAuthJSON(req, res, 400, {
+          ok: false,
+          error: 'Vui lòng nhập tên tài khoản và mật khẩu.',
+        });
+        return;
+      }
+
+      const user = findUserByLoginId(loginId);
+      if (!user || !user.passwordHash || !verifyPasswordPBKDF2(password, user.passwordHash)) {
+        recordFailure(throttleKey);
+        sendAuthJSON(req, res, 401, {
+          ok: false,
+          error: 'Tài khoản hoặc mật khẩu không chính xác.',
+        });
+        return;
+      }
+
+      loginFailures.delete(throttleKey);
+      const token = issueSessionToken(user.id, secret);
+      sendAuthJSON(
+        req,
+        res,
+        200,
+        {
+          ok: true,
+          authenticated: true,
+          user: toDTO(user),
+          sessionToken: token,
+          googleClientId,
+        },
+        token
+      );
+    });
+    return true;
+  }
+
   if (pathname === '/api/profile' && (req.method === 'PUT' || req.method === 'POST')) {
     readBody(req).then((body) => {
-      const user = resolveOrCreateUser(req, secret, body.displayName, body.selectedChampion);
+      const user = resolveAuthenticatedUser(req, secret);
+      if (!user || user.authProvider === 'guest') {
+        sendAuthJSON(req, res, 401, { ok: false, error: 'Vui lòng đăng nhập để lưu hồ sơ.' });
+        return;
+      }
       if (body.displayName !== undefined) {
         user.displayName = sanitizeDisplayName(body.displayName, user.displayName);
       }
@@ -380,27 +557,46 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody) {
       user.updatedAt = Date.now();
       flushUsersToDisk();
       const token = issueSessionToken(user.id, secret);
-      sendAuthJSON(req, res, 200, { ok: true, user: toDTO(user), sessionToken: token }, token);
+      sendAuthJSON(
+        req,
+        res,
+        200,
+        { ok: true, authenticated: true, user: toDTO(user), sessionToken: token },
+        token
+      );
     });
     return true;
   }
 
   if (pathname === '/api/profile/match-result' && req.method === 'POST') {
     readBody(req).then((body) => {
-      const user = resolveOrCreateUser(req, secret);
+      const user = resolveAuthenticatedUser(req, secret);
+      if (!user || user.authProvider === 'guest') {
+        sendAuthJSON(req, res, 401, { ok: false, error: 'Chưa đăng nhập.' });
+        return;
+      }
       const matchMode = String(body.matchMode ?? '');
+      const matchKey = String(body.matchKey ?? '')
+        .replace(/[^A-Za-z0-9_:-]/g, '')
+        .slice(0, 64);
       const won = body.won === true;
       const rawRun = Math.max(0, Math.min(150, Math.floor(Number(body.highRun) || 0)));
 
-      if (matchMode !== 'online' && matchMode !== 'ai') {
+      const prevKeys = Array.isArray(user.recentMatchKeys) ? user.recentMatchKeys : [];
+      if ((matchMode !== 'online' && matchMode !== 'ai') || (matchKey && prevKeys.includes(matchKey))) {
         const token = issueSessionToken(user.id, secret);
         sendAuthJSON(req, res, 200, {
           ok: true,
           skipped: true,
+          authenticated: true,
           user: toDTO(user),
           sessionToken: token,
         });
         return;
+      }
+
+      if (matchKey) {
+        user.recentMatchKeys = [...prevKeys.slice(-11), matchKey];
       }
 
       user.matchesPlayed = (Number(user.matchesPlayed) || 0) + 1;
@@ -409,7 +605,13 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody) {
       user.updatedAt = Date.now();
       flushUsersToDisk();
       const token = issueSessionToken(user.id, secret);
-      sendAuthJSON(req, res, 200, { ok: true, user: toDTO(user), sessionToken: token }, token);
+      sendAuthJSON(
+        req,
+        res,
+        200,
+        { ok: true, authenticated: true, user: toDTO(user), sessionToken: token },
+        token
+      );
     });
     return true;
   }
@@ -431,58 +633,23 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody) {
         return;
       }
 
-      let currentSessionUser = null;
-      const rawToken = extractRequestSessionToken(req);
-      if (rawToken) {
-        const verifiedSession = verifySessionToken(rawToken, secret);
-        if (verifiedSession) {
-          currentSessionUser = usersById.get(verifiedSession.uid) || null;
-        }
-      }
-
       const existingGoogleId = userIdByGoogleSub.get(verifiedGoogle.sub);
       const existingGoogleUser = existingGoogleId ? usersById.get(existingGoogleId) : null;
       const now = Date.now();
       let finalUser;
 
       if (existingGoogleUser) {
-        if (
-          currentSessionUser &&
-          currentSessionUser.id !== existingGoogleUser.id &&
-          currentSessionUser.authProvider === 'guest'
-        ) {
-          existingGoogleUser.matchesPlayed =
-            (Number(existingGoogleUser.matchesPlayed) || 0) +
-            (Number(currentSessionUser.matchesPlayed) || 0);
-          existingGoogleUser.wins =
-            (Number(existingGoogleUser.wins) || 0) + (Number(currentSessionUser.wins) || 0);
-          existingGoogleUser.highRun = Math.max(
-            Number(existingGoogleUser.highRun) || 0,
-            Number(currentSessionUser.highRun) || 0
-          );
-          usersById.delete(currentSessionUser.id);
-        }
         existingGoogleUser.email = verifiedGoogle.email || existingGoogleUser.email || '';
         existingGoogleUser.avatarUrl = verifiedGoogle.picture || existingGoogleUser.avatarUrl || '';
+        existingGoogleUser.authProvider = 'google';
         existingGoogleUser.updatedAt = now;
         finalUser = existingGoogleUser;
-      } else if (currentSessionUser && currentSessionUser.authProvider === 'guest') {
-        const keepCustomName =
-          currentSessionUser.displayName && currentSessionUser.displayName !== 'Cơ thủ'
-            ? currentSessionUser.displayName
-            : verifiedGoogle.name;
-        currentSessionUser.googleSub = verifiedGoogle.sub;
-        currentSessionUser.email = verifiedGoogle.email;
-        currentSessionUser.displayName = keepCustomName;
-        currentSessionUser.avatarUrl = verifiedGoogle.picture;
-        currentSessionUser.authProvider = 'google';
-        currentSessionUser.updatedAt = now;
-        userIdByGoogleSub.set(verifiedGoogle.sub, currentSessionUser.id);
-        finalUser = currentSessionUser;
       } else {
         const id = `u_${crypto.randomBytes(12).toString('hex')}`;
         finalUser = {
           id,
+          username: '',
+          passwordHash: '',
           googleSub: verifiedGoogle.sub,
           email: verifiedGoogle.email,
           displayName:
@@ -508,7 +675,13 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody) {
         req,
         res,
         200,
-        { ok: true, user: toDTO(finalUser), sessionToken: token, googleClientId },
+        {
+          ok: true,
+          authenticated: true,
+          user: toDTO(finalUser),
+          sessionToken: token,
+          googleClientId,
+        },
         token
       );
     });
@@ -516,14 +689,18 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody) {
   }
 
   if (pathname === '/api/auth/logout' && req.method === 'POST') {
-    const freshGuest = createGuestUser('Cơ thủ', 'braum');
-    const token = issueSessionToken(freshGuest.id, secret);
     sendAuthJSON(
       req,
       res,
       200,
-      { ok: true, user: toDTO(freshGuest), sessionToken: token, googleClientId },
-      token
+      {
+        ok: true,
+        authenticated: false,
+        user: null,
+        sessionToken: '',
+        googleClientId,
+      },
+      ''
     );
     return true;
   }

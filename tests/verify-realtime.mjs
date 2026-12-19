@@ -483,6 +483,111 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     assert.equal(autoResync.balls[0].pos.x, 0.312);
     console.log('[PASS] Instant mid-match F5 recovery: GameRoom DO pushed live match_resync snapshot automatically');
 
+    // 6b. Verify Spectator Mode: auto-spectate on full/playing room, instant live resync, 3D walk relay, and Zero-Trust shot blocking
+    const specVerify = await fetch(`${BASE_HTTP}/api/rooms/${createdRoom.code}/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Client-Id': 'cidSpec003' },
+      body: JSON.stringify({ password: '777', clientId: 'cidSpec003' }),
+    });
+    assert.equal(specVerify.status, 200, 'Full/playing room verify must admit spectator');
+    const specVerifyJson = await specVerify.json();
+    assert.equal(specVerifyJson.spectate, true, 'Full/playing room must default to spectate=true');
+
+    const specConn = await openWs(`${BASE_WS}/ws?room=${createdRoom.code}&role=spectator&cid=cidSpec003`);
+    let specTable = specConn.messages.find((m) => m.type === 'table_state');
+    if (!specTable) specTable = await waitForWsMessage(specConn.ws, (m) => m.type === 'table_state');
+    assert.equal(specTable.seat, -1);
+    assert.equal(specTable.spectator, true);
+    assert.equal(specTable.seats.length, 2, 'Spectator must not occupy a player seat');
+
+    let specResync = specConn.messages.find((m) => m.type === 'match_resync');
+    if (!specResync) specResync = await waitForWsMessage(specConn.ws, (m) => m.type === 'match_resync');
+    assert.equal(specResync.balls[0].pos.x, 0.312, 'Spectator must receive live ball positions immediately');
+    assert.equal(specResync.match.activePlayerIndex, 1);
+
+    const specNamedOnHost = waitForWsMessage(
+      hostConn.ws,
+      (m) => m.type === 'table_state' && m.spectators?.[0]?.name === 'AnKhanGia' && m.spectators?.[0]?.champion === 'spiderman'
+    );
+    specConn.ws.send(JSON.stringify({ type: 'guest_join', name: 'AnKhanGia', champion: 'spiderman' }));
+    await specNamedOnHost;
+
+    // Spectator can walk freely (avatar_state) and chat, tagged with spectatorId (never senderSeat)
+    const specWalkOnHost = waitForWsMessage(
+      hostConn.ws,
+      (m) => m.type === 'avatar_state' && m.spectatorId === specTable.spectatorId && m.senderSeat === undefined
+    );
+    specConn.ws.send(
+      JSON.stringify({
+        type: 'avatar_state',
+        senderSeat: 0, // Attempted spoofed seat must be stripped by table.mjs!
+        state: {
+          x: 0.45,
+          z: 1.98,
+          yaw: 0,
+          mode: 'walk',
+          speed: 1.75,
+          aimAngle: 0,
+          tipX: 0,
+          tipY: 0,
+          elevationDeg: 5,
+          pullback: 0,
+        },
+      })
+    );
+    await specWalkOnHost;
+
+    // Spectator attempts forbidden gameplay packets (take_shot, place_cue_ball, return_table) -> must be dropped
+    let illegalPacketLeaked = false;
+    const leakListener = (ev) => {
+      const d = JSON.parse(String(ev.data));
+      if (d.type === 'take_shot' || d.type === 'place_cue_ball' || d.type === 'return_table') {
+        illegalPacketLeaked = true;
+      }
+    };
+    hostConn.ws.addEventListener('message', leakListener);
+    specConn.ws.send(
+      JSON.stringify({
+        type: 'take_shot',
+        shotId: 99,
+        strikeAtMs: Date.now() + 100,
+        shooterIndex: 1,
+        params: { cueBallId: 0, aimAngle: 0, elevationDeg: 5, tipOffsetX: 0, tipOffsetY: 0, power: 0.8, chalked: true, autoChalk: true },
+        ballsBefore: updatedBalls,
+      })
+    );
+    specConn.ws.send(JSON.stringify({ type: 'place_cue_ball', x: 0, z: 0 }));
+    specConn.ws.send(JSON.stringify({ type: 'return_table' }));
+
+    const specChatOnHost = waitForWsMessage(
+      hostConn.ws,
+      (m) => m.type === 'chat_ping' && m.sender === 'AnKhanGia (Xem)'
+    );
+    specConn.ws.send(JSON.stringify({ type: 'chat_ping', text: 'Hay lắm!' }));
+    await specChatOnHost;
+    hostConn.ws.removeEventListener('message', leakListener);
+    assert.equal(illegalPacketLeaked, false, 'Spectator must never be allowed to shoot, place ball, or reset table');
+
+    // Disconnecting spectator must NOT trigger peer_reconnecting or disturb the match
+    let falseReconnectTriggered = false;
+    const reconListener = (ev) => {
+      const d = JSON.parse(String(ev.data));
+      if (d.__sys === 'peer_reconnecting' || d.__sys === 'peer_closed') {
+        falseReconnectTriggered = true;
+      }
+    };
+    hostConn.ws.addEventListener('message', reconListener);
+    const specLeftTable = waitForWsMessage(
+      hostConn.ws,
+      (m) => m.type === 'table_state' && Array.isArray(m.spectators) && m.spectators.length === 0
+    );
+    specConn.ws.close();
+    await specLeftTable;
+    await new Promise((r) => setTimeout(r, 150));
+    hostConn.ws.removeEventListener('message', reconListener);
+    assert.equal(falseReconnectTriggered, false, 'Spectator leaving must not interrupt active match');
+    console.log('[PASS] Spectator Mode: auto-spectate on full/playing room, live resync, 3D walk relay & Zero-Trust shot blocking');
+
     // 7. Authorized Host DELETE removes room and pushes lobby_remove
     const removePromise = waitForWsMessage(
       lobby.ws,
@@ -495,6 +600,154 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     assert.equal(hostDel.status, 200);
     await removePromise;
     console.log('[PASS] Authorized Host DELETE closed room & pushed instant lobby_remove');
+
+    // 8. Real-time Online Presence Tracking: unique uid deduplication + coalesced inMatch state push
+    const pTabA1 = await openWs(`${BASE_WS}/ws/lobby?cid=tabA1&uid=user_alpha&inMatch=0`);
+    const pTabA2 = await openWs(`${BASE_WS}/ws/lobby?cid=tabA2&uid=user_alpha&inMatch=0`);
+    const pTabB = await openWs(`${BASE_WS}/ws/lobby?cid=tabB1&uid=user_beta&inMatch=1`);
+    await new Promise((r) => setTimeout(r, 120));
+
+    const healthRes = await fetch(`${BASE_HTTP}/api/health`);
+    const healthJson = await healthRes.json();
+    // lobby.ws (1 anon) + user_alpha (deduped across 2 tabs = 1) + user_beta (1, inMatch=1) => online=3, inMatch=1
+    assert.equal(healthJson.online, 3, `Expected 3 unique online users (2 tabs of user_alpha deduped), got ${healthJson.online}`);
+    assert.equal(healthJson.inMatch, 1, `Expected 1 user in match, got ${healthJson.inMatch}`);
+
+    const presencePushPromise = waitForWsMessage(
+      lobby.ws,
+      (m) => m.__sys === 'presence' && m.online === 3 && m.inMatch === 2,
+      5000
+    );
+    pTabA1.ws.send(JSON.stringify({ __sys: 'presence_state', uid: 'user_alpha', inMatch: true }));
+    const pushedPresence = await presencePushPromise;
+    assert.equal(pushedPresence.online, 3);
+    assert.equal(pushedPresence.inMatch, 2);
+    pTabA1.ws.close();
+    pTabA2.ws.close();
+    pTabB.ws.close();
+    console.log('[PASS] Live Lobby Presence: multi-tab uid deduplication (4 sockets -> 3 unique) & coalesced inMatch push verified');
+
+    // 9. World Chat & World Room Invites: real-time menu delivery, strict inMatch isolation & anti-spam cooldowns
+    const wcMenuSender = await openWs(`${BASE_WS}/ws/lobby?cid=wcSender&uid=user_wc_a&inMatch=0`);
+    const wcMenuWatcher = await openWs(`${BASE_WS}/ws/lobby?cid=wcWatcher&uid=user_wc_b&inMatch=0`);
+    const wcInMatchPlayer = await openWs(`${BASE_WS}/ws/lobby?cid=wcInMatch&uid=user_wc_c&inMatch=1`);
+    await new Promise((r) => setTimeout(r, 80));
+
+    let inMatchLeakedWorldMsg = false;
+    wcInMatchPlayer.ws.addEventListener('message', (ev) => {
+      const d = JSON.parse(String(ev.data));
+      if (d.__sys === 'world_chat') inMatchLeakedWorldMsg = true;
+    });
+
+    const chatRecvOnWatcher = waitForWsMessage(
+      wcMenuWatcher.ws,
+      (m) => m.__sys === 'world_chat' && m.message?.kind === 'chat' && m.message?.text === 'Giao lưu 3 băng anh em!',
+      3000
+    );
+    const chatEchoOnSender = waitForWsMessage(
+      wcMenuSender.ws,
+      (m) => m.__sys === 'world_chat' && m.self === true && m.message?.kind === 'chat',
+      3000
+    );
+    wcMenuSender.ws.send(
+      JSON.stringify({ __sys: 'world_chat_send', sender: 'Sang', text: 'Giao lưu 3 băng anh em!' })
+    );
+    const [watcherChatPkt] = await Promise.all([chatRecvOnWatcher, chatEchoOnSender]);
+    assert.equal(Boolean(watcherChatPkt.self), false, 'Other menu watcher must receive self=false');
+
+    // Immediate spam (<1.5s) must be throttled with world_notice and NOT broadcast
+    const spamNotice = waitForWsMessage(wcMenuSender.ws, (m) => m.__sys === 'world_notice', 2500);
+    wcMenuSender.ws.send(JSON.stringify({ __sys: 'world_chat_send', sender: 'Sang', text: 'Spam 2' }));
+    await spamNotice;
+
+    // World Room Invite when creating room: delivered to non-table watcher, suppressed from in-match player
+    const invRecvOnWatcher = waitForWsMessage(
+      wcMenuWatcher.ws,
+      (m) => m.__sys === 'world_chat' && m.message?.kind === 'invite' && m.message?.invite?.code === 'INV999',
+      3000
+    );
+    const invSelfEcho = waitForWsMessage(
+      wcMenuSender.ws,
+      (m) => m.__sys === 'world_chat' && m.self === true && m.message?.kind === 'invite',
+      3000
+    );
+    wcMenuSender.ws.send(
+      JSON.stringify({
+        __sys: 'world_invite_send',
+        code: 'INV999',
+        roomName: 'Bàn Cao Thủ',
+        hostName: 'Sang',
+        gameMode: 'carom3c',
+        players: 1,
+        maxPlayers: 2,
+        hasPassword: false,
+      })
+    );
+    const [watcherInvPkt] = await Promise.all([invRecvOnWatcher, invSelfEcho]);
+    assert.equal(Boolean(watcherInvPkt.self), false, 'Non-table watcher must receive invite popup trigger');
+    assert.equal(watcherInvPkt.message.invite.roomName, 'Bàn Cao Thủ');
+
+    // Duplicate world invite (<12s) must be rate-limited
+    const invCooldownNotice = waitForWsMessage(wcMenuSender.ws, (m) => m.__sys === 'world_notice', 2500);
+    wcMenuSender.ws.send(
+      JSON.stringify({
+        __sys: 'world_invite_send',
+        code: 'INV999',
+        roomName: 'Bàn Cao Thủ',
+        hostName: 'Sang',
+        gameMode: 'carom3c',
+        players: 1,
+        maxPlayers: 2,
+        hasPassword: false,
+      })
+    );
+    await invCooldownNotice;
+
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(inMatchLeakedWorldMsg, false, 'Active in-match players must NEVER receive world_chat or world_invite packets');
+
+    // Returning from match to main menu (`inMatch: true -> false`) receives world_chat_history in 1 push (0 HTTP requests)
+    const historyOnReturn = waitForWsMessage(
+      wcInMatchPlayer.ws,
+      (m) => m.__sys === 'world_chat_history' && Array.isArray(m.messages) && m.messages.length >= 2,
+      3000
+    );
+    wcInMatchPlayer.ws.send(JSON.stringify({ __sys: 'presence_state', uid: 'user_wc_c', inMatch: false }));
+    const histPkt = await historyOnReturn;
+    assert.ok(histPkt.messages.some((m) => m.kind === 'invite' && m.invite?.code === 'INV999'));
+
+    wcMenuSender.ws.close();
+    wcMenuWatcher.ws.close();
+    wcInMatchPlayer.ws.close();
+    console.log('[PASS] World Chat & Room Invites: instant menu relay, 0-packet in-match isolation, anti-spam & history sync verified');
+
+    // 10. Admin "Cần Thơ" Ownership Protection: once registered, no second account can spoof "Cần Thơ"
+    const suffix = Date.now().toString(36).slice(-4);
+    const adminReg = await fetch(`${BASE_HTTP}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: `adm_${suffix}`,
+        displayName: 'Cần Thơ',
+        password: 'password123',
+        selectedChampion: 'spiderman',
+      }),
+    });
+    // Either 200 (newly claimed in local test DB) or 409 (already claimed in persisted local test DB)
+    assert.ok(adminReg.status === 200 || adminReg.status === 409);
+
+    const imposterReg = await fetch(`${BASE_HTTP}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: `imp_${suffix}`,
+        displayName: 'Cần Thơ',
+        password: 'password123',
+        selectedChampion: 'braum',
+      }),
+    });
+    assert.equal(imposterReg.status, 409, 'Second account attempting to claim Cần Thơ must be rejected with 409');
+    console.log('[PASS] Admin Cần Thơ Anti-Spoof Protection: second account prevented from impersonating Cần Thơ');
 
     hostConn.ws.close();
     guestReloaded.ws.close();

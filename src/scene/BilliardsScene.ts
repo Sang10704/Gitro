@@ -13,15 +13,17 @@ import {
   clampAvatarPosition,
   computeStandingPosBehindCueBall,
 } from '../physics/TableCollision';
-import type {
-  AssistLevel,
-  BallState,
-  CameraMode,
-  ChampionId,
-  GameMode,
-  RemoteAvatarState,
-  ShotParams,
-  TableSpec,
+import {
+  isAdminAccount,
+  type AssistLevel,
+  type BallState,
+  type CameraMode,
+  type ChampionId,
+  type GameMode,
+  type RemoteAvatarState,
+  type ShotParams,
+  type SpectatorProfile,
+  type TableSpec,
 } from '../types/game';
 
 interface ChalkParticle {
@@ -42,6 +44,12 @@ export class BilliardsScene {
   private ballsGroup = new THREE.Group();
   private tableGroup = new THREE.Group();
   private chalkPropsGroup = new THREE.Group();
+  private nameplatesGroup = new THREE.Group();
+  private rigNameplates = new Map<
+    ChampionRig,
+    { sprite: THREE.Sprite; key: string; aspect: number }
+  >();
+  private tmpHeadWorldPos = new THREE.Vector3();
 
   // First-person / Aiming Cue Stick Rig
   private aimLine: WorldCueLine | null = null;
@@ -132,6 +140,7 @@ export class BilliardsScene {
     this.scene.add(this.chalkPropsGroup);
     this.scene.add(this.aimCueGroup);
     this.scene.add(this.guideGroup);
+    this.scene.add(this.nameplatesGroup);
   }
 
   private setupLights() {
@@ -275,25 +284,273 @@ export class BilliardsScene {
   }
 
   private matchRigs: ChampionRig[] = [];
+  private localSpectatorRig: ChampionRig | null = null;
+  private remoteSpectatorRigs = new Map<string, { champion: ChampionId; name: string; rig: ChampionRig }>();
+  private spectatorSyncSeq = 0;
 
-  async setMatchPlayers(ids: ChampionId[], local: number) {
-    await Promise.all([...new Set(ids)].map(id=>this.loader.ensureChampionLoaded(id,this.assets)));
-    for (const rig of this.matchRigs) this.scene.remove(rig.root);
+  private removeRigNameplate(rig: ChampionRig) {
+    const entry = this.rigNameplates.get(rig);
+    if (!entry) return;
+    this.nameplatesGroup.remove(entry.sprite);
+    const mat = entry.sprite.material as THREE.SpriteMaterial;
+    mat.map?.dispose();
+    mat.dispose();
+    this.rigNameplates.delete(rig);
+  }
+
+  private buildNameplateTexture(
+    displayName: string,
+    isAdmin: boolean
+  ): { texture: THREE.CanvasTexture; aspect: number } | null {
+    if (typeof document === 'undefined') return null;
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    const font = '600 28px "Noto Sans Variable", "Inter", system-ui, sans-serif';
+    ctx.font = font;
+    const label = displayName.trim().slice(0, 24) || 'Cơ thủ';
+    const textW = Math.ceil(ctx.measureText(label).width);
+    const crownW = isAdmin ? 28 : 0;
+    const crownGap = isAdmin ? 10 : 0;
+    const padX = 24;
+    const height = 66;
+    const width = Math.max(96, textW + crownW + crownGap + padX * 2);
+
+    canvas.width = width;
+    canvas.height = height;
+
+    // Redraw after resize
+    ctx.clearRect(0, 0, width, height);
+    const r = height / 2;
+    const bx = 2;
+    const by = 4;
+    const bw = width - 4;
+    const bh = height - 8;
+
+    ctx.beginPath();
+    ctx.roundRect(bx, by, bw, bh, r);
+    ctx.fillStyle = isAdmin ? 'rgba(8, 19, 22, 0.58)' : 'rgba(7, 17, 20, 0.42)';
+    ctx.fill();
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = isAdmin ? 'rgba(244, 211, 149, 0.46)' : 'rgba(255, 255, 255, 0.14)';
+    ctx.stroke();
+
+    let cursorX = padX;
+    const centerY = height * 0.5;
+
+    if (isAdmin) {
+      // Crisp geometric 5-point vector crown in Gitro gold (#f4d395)
+      const cx = cursorX;
+      const cy = centerY - 10;
+      const cw = 24;
+      const ch = 18;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(cx + 2, cy + ch);
+      ctx.lineTo(cx, cy + 4);
+      ctx.lineTo(cx + cw * 0.27, cy + ch * 0.56);
+      ctx.lineTo(cx + cw * 0.5, cy);
+      ctx.lineTo(cx + cw * 0.73, cy + ch * 0.56);
+      ctx.lineTo(cx + cw, cy + 4);
+      ctx.lineTo(cx + cw - 2, cy + ch);
+      ctx.closePath();
+      ctx.fillStyle = '#f4d395';
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = 'rgba(255, 248, 225, 0.92)';
+      ctx.stroke();
+
+      // Base band
+      ctx.fillStyle = '#d4a85c';
+      ctx.fillRect(cx + 2.5, cy + ch - 3.2, cw - 5, 2.4);
+      ctx.restore();
+
+      cursorX += crownW + crownGap;
+    }
+
+    ctx.font = font;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+    ctx.shadowBlur = 4;
+    ctx.shadowOffsetY = 1;
+    ctx.fillStyle = isAdmin ? 'rgba(255, 246, 220, 0.95)' : 'rgba(238, 245, 243, 0.84)';
+    ctx.fillText(label, cursorX, centerY + 0.5);
+
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.minFilter = THREE.LinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.needsUpdate = true;
+    return { texture, aspect: width / height };
+  }
+
+  private syncRigNameplate(rig: ChampionRig | null, rawName: string | undefined, visible: boolean) {
+    if (!rig) return;
+    const cleanName = (rawName || '').trim();
+    if (!visible || !rig.root.visible || !cleanName) {
+      const existing = this.rigNameplates.get(rig);
+      if (existing) existing.sprite.visible = false;
+      return;
+    }
+
+    const isAdmin = isAdminAccount(cleanName);
+    const key = `${isAdmin ? '1' : '0'}:${cleanName}`;
+    let entry = this.rigNameplates.get(rig);
+
+    if (!entry || entry.key !== key) {
+      const built = this.buildNameplateTexture(cleanName, isAdmin);
+      if (!built) return;
+      if (!entry) {
+        const mat = new THREE.SpriteMaterial({
+          map: built.texture,
+          transparent: true,
+          opacity: isAdmin ? 0.88 : 0.72,
+          depthTest: true,
+          depthWrite: false,
+        });
+        const sprite = new THREE.Sprite(mat);
+        sprite.renderOrder = 6;
+        this.nameplatesGroup.add(sprite);
+        entry = { sprite, key, aspect: built.aspect };
+        this.rigNameplates.set(rig, entry);
+      } else {
+        const mat = entry.sprite.material as THREE.SpriteMaterial;
+        mat.map?.dispose();
+        mat.map = built.texture;
+        mat.opacity = isAdmin ? 0.88 : 0.72;
+        mat.needsUpdate = true;
+        entry.key = key;
+        entry.aspect = built.aspect;
+      }
+    }
+
+    const worldHeight = isAdmin ? 0.145 : 0.132;
+    entry.sprite.scale.set(worldHeight * entry.aspect, worldHeight, 1);
+
+    rig.root.updateMatrixWorld(true);
+    if (rig.bones.head) {
+      rig.bones.head.getWorldPosition(this.tmpHeadWorldPos);
+    } else {
+      this.tmpHeadWorldPos.set(
+        rig.root.position.x,
+        rig.root.position.y + rig.info.heightMeters * 0.9,
+        rig.root.position.z
+      );
+    }
+    const extraTop = rig.info.id === 'naruto' || rig.info.id === 'nasus' ? 0.34 : 0.28;
+    entry.sprite.position.set(
+      this.tmpHeadWorldPos.x,
+      Math.max(0.95, this.tmpHeadWorldPos.y + extraTop),
+      this.tmpHeadWorldPos.z
+    );
+    entry.sprite.visible = true;
+  }
+
+  async setMatchPlayers(
+    ids: ChampionId[],
+    local: number,
+    localSpectatorChampion?: ChampionId
+  ) {
+    const toLoad =
+      local < 0 && localSpectatorChampion ? [...ids, localSpectatorChampion] : ids;
+    await Promise.all(
+      [...new Set(toLoad)].map((id) => this.loader.ensureChampionLoaded(id, this.assets))
+    );
+    for (const rig of this.matchRigs) {
+      this.removeRigNameplate(rig);
+      this.scene.remove(rig.root);
+    }
+    if (this.localSpectatorRig) {
+      this.removeRigNameplate(this.localSpectatorRig);
+      this.scene.remove(this.localSpectatorRig.root);
+      this.localSpectatorRig = null;
+    }
     this.setChampions(ids[0], ids[1] ?? ids[0]);
-    this.matchRigs = [this.p1Rig!,this.p2Rig!];
+    this.matchRigs = [this.p1Rig!, this.p2Rig!];
     for (const id of ids.slice(2)) {
-      const a=this.assets;
-      const rig=this.loader.createChampionRig(id,a.championTemplates,a.cueTemplate,a.mixamoData,a.nativeMixamoChampions);
+      const a = this.assets;
+      const rig = this.loader.createChampionRig(
+        id,
+        a.championTemplates,
+        a.cueTemplate,
+        a.mixamoData,
+        a.nativeMixamoChampions
+      );
       this.scene.add(rig.root);
       this.matchRigs.push(rig);
     }
-    this.matchRigs[local].root.visible=false;
+    if (local >= 0 && this.matchRigs[local]) {
+      this.matchRigs[local].root.visible = false;
+    } else if (local < 0 && localSpectatorChampion) {
+      const a = this.assets;
+      this.localSpectatorRig = this.loader.createChampionRig(
+        localSpectatorChampion,
+        a.championTemplates,
+        a.cueTemplate,
+        a.mixamoData,
+        a.nativeMixamoChampions
+      );
+      this.localSpectatorRig.root.visible = false;
+      this.scene.add(this.localSpectatorRig.root);
+    }
+  }
+
+  async syncSpectators(spectators: SpectatorProfile[], localSpectatorId = '') {
+    const seq = ++this.spectatorSyncSeq;
+    const remoteList = spectators.filter((s) => s.id && s.id !== localSpectatorId);
+    const neededIds = new Set(remoteList.map((s) => s.id));
+    for (const [id, entry] of this.remoteSpectatorRigs.entries()) {
+      if (!neededIds.has(id)) {
+        this.removeRigNameplate(entry.rig);
+        this.scene.remove(entry.rig.root);
+        this.remoteSpectatorRigs.delete(id);
+      }
+    }
+    if (remoteList.length === 0) return;
+    await Promise.all(
+      [...new Set(remoteList.map((s) => s.champion))].map((ch) =>
+        this.loader.ensureChampionLoaded(ch, this.assets)
+      )
+    );
+    if (seq !== this.spectatorSyncSeq) return;
+    const a = this.assets;
+    for (const s of remoteList) {
+      const existing = this.remoteSpectatorRigs.get(s.id);
+      if (existing && existing.champion === s.champion) {
+        existing.name = s.name;
+        continue;
+      }
+      if (existing) {
+        this.removeRigNameplate(existing.rig);
+        this.scene.remove(existing.rig.root);
+      }
+      const rig = this.loader.createChampionRig(
+        s.champion,
+        a.championTemplates,
+        a.cueTemplate,
+        a.mixamoData,
+        a.nativeMixamoChampions
+      );
+      rig.root.position.set(0, 0, 2.05);
+      this.scene.add(rig.root);
+      this.remoteSpectatorRigs.set(s.id, { champion: s.champion, name: s.name, rig });
+    }
+    this.renderer.shadowMap.needsUpdate = true;
   }
 
   hideMatchPlayers() {
-    if(this.p1Rig) this.p1Rig.root.visible=false;
-    if(this.p2Rig) this.p2Rig.root.visible=false;
-    for(const rig of this.matchRigs) rig.root.visible=false;
+    if (this.p1Rig) this.p1Rig.root.visible = false;
+    if (this.p2Rig) this.p2Rig.root.visible = false;
+    for (const rig of this.matchRigs) rig.root.visible = false;
+    if (this.localSpectatorRig) this.localSpectatorRig.root.visible = false;
+    for (const entry of this.remoteSpectatorRigs.values()) {
+      entry.rig.root.visible = false;
+    }
+    for (const np of this.rigNameplates.values()) {
+      np.sprite.visible = false;
+    }
   }
 
   async setChampionsAsync(p1: ChampionId, p2: ChampionId) {
@@ -607,6 +864,11 @@ export class BilliardsScene {
   updateChampions(opts: {
     activeIndex: number;
     remotePoses: Map<number,RemoteAvatarState>;
+    remoteEmotes?: Map<number, ActiveEmotePose>;
+    spectatorPoses?: Map<string, RemoteAvatarState>;
+    spectatorEmotes?: Map<string, ActiveEmotePose>;
+    playerNames?: string[];
+    localSpectatorName?: string;
     localPlayerIndex: number;
     cameraMode: CameraMode;
     thirdPerson: boolean;
@@ -653,7 +915,10 @@ export class BilliardsScene {
       dt,
     } = opts;
 
-    const localRig = this.matchRigs[localPlayerIndex];
+    const isLocalSpectator = localPlayerIndex < 0;
+    const localRig = isLocalSpectator
+      ? this.localSpectatorRig
+      : (this.matchRigs[localPlayerIndex] ?? null);
     const oppRig = this.matchRigs[opts.activeIndex];
     this.matchRigs.forEach((rig,i)=>{
       if (rig===localRig || rig===oppRig) return;
@@ -662,11 +927,19 @@ export class BilliardsScene {
       const pose=opts.remotePoses.get(i);
       const x=pose?.x ?? (i%2 ? 2.2 : -2.2);
       const z=pose?.z ?? (i>1 ? -1.4 : 1.4);
+      const safe=clampAvatarPosition(x, z, spec);
       const smooth=1-Math.exp(-16*dt);
-      rig.root.position.x+=(x-rig.root.position.x)*smooth;
-      rig.root.position.z+=(z-rig.root.position.z)*smooth;
-      rig.root.rotation.y=pose?.yaw ?? Math.atan2(x,z);
-      poseChampionAvatar(rig,{mode:pose?.mode==='walk'?'walk':'idle',walkSpeed:pose?.speed??0,time,dt});
+      rig.root.position.x+=(safe.x-rig.root.position.x)*smooth;
+      rig.root.position.z+=(safe.z-rig.root.position.z)*smooth;
+      rig.root.rotation.y=pose?.yaw ?? Math.atan2(-safe.x,-safe.z);
+      poseChampionAvatar(rig,{
+        mode:pose?.mode==='walk'?'walk':'idle',
+        walkSpeed:pose?.speed??0,
+        time,
+        dt,
+        showCue:true,
+        emote:opts.remoteEmotes?.get(i) ?? null,
+      });
     });
 
     if (localRig) {
@@ -674,7 +947,7 @@ export class BilliardsScene {
       if (showLocalBody) {
         const wasHidden = !localRig.root.visible;
         localRig.root.visible = true;
-        if (!opts.localApproaching && cameraMode === 'aim' && localAim.isAiming) {
+        if (!isLocalSpectator && !opts.localApproaching && cameraMode === 'aim' && localAim.isAiming) {
           const stand = computeStandingPosBehindCueBall(
             localAim.cueBallPos,
             localAim.aimAngle,
@@ -719,7 +992,7 @@ export class BilliardsScene {
             pullback: 0,
             strikeThrust: 0,
             elevationDeg: 5,
-            showCue: true,
+            showCue: !isLocalSpectator,
             emote: localEmote,
           });
         }
@@ -728,6 +1001,33 @@ export class BilliardsScene {
         // First-Person: keep own avatar hidden so it never blocks camera sightline
         localRig.root.visible = false;
       }
+    }
+
+    let specIdx = 0;
+    for (const [specId, entry] of this.remoteSpectatorRigs.entries()) {
+      const rig = entry.rig;
+      rig.root.visible = showOpponent;
+      if (!showOpponent) continue;
+      const pose = opts.spectatorPoses?.get(specId);
+      const fallbackX = (specIdx % 2 === 0 ? 1 : -1) * (0.65 + Math.floor(specIdx / 2) * 0.65);
+      const rawX = pose?.x ?? fallbackX;
+      const rawZ = pose?.z ?? 2.05;
+      const safe = clampAvatarPosition(rawX, rawZ, spec);
+      const yaw = pose?.yaw ?? Math.atan2(-safe.x, -safe.z);
+      this.leaveStance(rig, safe, yaw, dt);
+      const spd = pose?.mode === 'walk' ? (pose.speed ?? 1.6) : 0;
+      poseChampionAvatar(rig, {
+        mode: spd > 0.08 ? 'walk' : 'idle',
+        walkSpeed: spd,
+        time,
+        dt,
+        pullback: 0,
+        strikeThrust: 0,
+        elevationDeg: 5,
+        showCue: false,
+        emote: opts.spectatorEmotes?.get(specId) ?? null,
+      });
+      specIdx += 1;
     }
 
     if (oppRig) {
@@ -760,6 +1060,23 @@ export class BilliardsScene {
           emote: opponentState.emote ?? null,
         });
       }
+    }
+
+    // Update subtle 3D overhead player nameplates (with gold Admin crown for Cần Thơ)
+    const names = opts.playerNames ?? [];
+    for (let i = 0; i < this.matchRigs.length; i++) {
+      const rig = this.matchRigs[i];
+      this.syncRigNameplate(rig, names[i], rig.root.visible);
+    }
+    if (this.localSpectatorRig) {
+      this.syncRigNameplate(
+        this.localSpectatorRig,
+        opts.localSpectatorName,
+        this.localSpectatorRig.root.visible
+      );
+    }
+    for (const entry of this.remoteSpectatorRigs.values()) {
+      this.syncRigNameplate(entry.rig, entry.name, entry.rig.root.visible);
     }
   }
 
@@ -853,31 +1170,35 @@ export class BilliardsScene {
         this.camTargetPos.set(camX, thirdPerson ? 2.18 : 2.02, camZ);
         this.camTargetLook.set(0, spec.bedY + 0.03, 0);
       } else if (thirdPerson) {
-        // Third-Person over-shoulder aiming camera: clearly shows full champion stance, bridge hand, & cue stroke!
+        // Third-Person over-shoulder aiming camera: rises smoothly as cue butt elevates for jump shots
+        const elevNorm = Math.max(0, Math.min(1, (elevationDeg - 5) / 60));
         const rightX = -dirZ;
         const rightZ = dirX;
-        const camX = Math.max(-4.75, Math.min(4.75, stand.x - dirX * 1.38 + rightX * 0.34));
-        const camZ = Math.max(-3.45, Math.min(3.45, stand.z - dirZ * 1.38 + rightZ * 0.34));
-        this.camTargetPos.set(camX, crouchedLow ? 1.36 : 1.56, camZ);
+        const camX = Math.max(-4.75, Math.min(4.75, stand.x - dirX * (1.38 - elevNorm * 0.22) + rightX * 0.34));
+        const camZ = Math.max(-3.45, Math.min(3.45, stand.z - dirZ * (1.38 - elevNorm * 0.22) + rightZ * 0.34));
+        this.camTargetPos.set(camX, (crouchedLow ? 1.36 : 1.56) + elevNorm * 0.38, camZ);
         this.camTargetLook.set(
-          anchorBallPos.x + dirX * 0.55,
-          anchorBallPos.y + 0.06,
-          anchorBallPos.z + dirZ * 0.55
+          anchorBallPos.x + dirX * (0.55 - elevNorm * 0.25),
+          anchorBallPos.y + 0.06 - elevNorm * 0.03,
+          anchorBallPos.z + dirZ * (0.55 - elevNorm * 0.25)
         );
       } else {
-        // First-Person Aiming Camera anchored to the stationary pre-shot position (eyes right above cue!)
-        const elevBoost = Math.max(0, (elevationDeg - 5) * 0.011);
-        const backDist = crouchedLow ? 0.82 : peekUp ? 1.28 : 0.98;
+        // First-Person Aiming Camera: tilts & rises above the elevated cue butt when swiping down
+        const elevNorm = Math.max(0, Math.min(1, (elevationDeg - 5) / 60));
+        const elevBoost = Math.max(0, (elevationDeg - 5) * 0.0115);
+        const baseBack = crouchedLow ? 0.82 : peekUp ? 1.28 : 0.98;
+        const backDist = baseBack * (1 - elevNorm * 0.26);
         const heightOffset = crouchedLow ? 0.14 : peekUp ? 0.62 : 0.24;
+        const lookDist = (peekUp ? 1.2 : 0.85) * (1 - elevNorm * 0.52);
         this.camTargetPos.set(
           anchorBallPos.x - dirX * backDist,
           anchorBallPos.y + heightOffset + elevBoost,
           anchorBallPos.z - dirZ * backDist
         );
         this.camTargetLook.set(
-          anchorBallPos.x + dirX * (peekUp ? 1.2 : 0.85),
-          anchorBallPos.y + (peekUp ? -0.04 : 0.015),
-          anchorBallPos.z + dirZ * (peekUp ? 1.2 : 0.85)
+          anchorBallPos.x + dirX * lookDist,
+          anchorBallPos.y + (peekUp ? -0.04 : 0.015 - elevNorm * 0.025),
+          anchorBallPos.z + dirZ * lookDist
         );
       }
     }

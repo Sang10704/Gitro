@@ -13,10 +13,10 @@ const PORT = Number(process.env.PORT || 4173);
 const HOST = process.env.HOST || '0.0.0.0';
 
 const ROOM_IDLE_TTL_MS = 60_000;
-const HOST_WAITING_GRACE_MS = 45_000;
-const HOST_PLAYING_GRACE_MS = 45_000;
+const HOST_WAITING_GRACE_MS = 35_000;
+const HOST_PLAYING_GRACE_MS = 25_000;
 const GUEST_WAITING_GRACE_MS = 15_000;
-const GUEST_PLAYING_GRACE_MS = 45_000;
+const GUEST_PLAYING_GRACE_MS = 25_000;
 const LOBBY_HIDE_DISCONNECTED_HOST_MS = 12_000;
 const MAX_WS_PAYLOAD_BYTES = 65_536; // 64 KB safety cap
 const WS_RATE_LIMIT_PER_SEC = 90;
@@ -83,25 +83,41 @@ function sanitizeCode(raw) {
 function getRoomPeerFlags(code) {
   const peers = wsRooms.get(code);
   if (!peers || peers.size === 0) {
-    return { hasHost: false, hasGuest: false, liveCount: 0, hostClientId: '', guestClientId: '' };
+    return {
+      hasHost: false,
+      hasGuest: false,
+      hasSpectator: false,
+      liveCount: 0,
+      totalLiveCount: 0,
+      hostClientId: '',
+      guestClientId: '',
+    };
   }
   let hasHost = false;
   let hasGuest = false;
+  let hasSpectator = false;
+  let playerLiveCount = 0;
   let hostClientId = '';
   let guestClientId = '';
   for (const p of peers) {
     if (p.role === 'host') {
       hasHost = true;
+      playerLiveCount += 1;
       hostClientId = p.clientId || '';
     } else if (p.role === 'guest') {
       hasGuest = true;
+      playerLiveCount += 1;
       guestClientId = p.clientId || '';
+    } else if (p.role === 'spectator') {
+      hasSpectator = true;
     }
   }
   return {
     hasHost,
     hasGuest,
-    liveCount: peers.size,
+    hasSpectator,
+    liveCount: playerLiveCount,
+    totalLiveCount: peers.size,
     hostClientId,
     guestClientId,
   };
@@ -125,6 +141,7 @@ function toPublicRoom(r) {
     status: r.status === 'playing' ? 'playing' : 'waiting',
     players: r.seats?.length ?? effectivePlayers,
     maxPlayers: r.maxPlayers ?? 2,
+    spectators: r.spectators?.length ?? 0,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
@@ -150,20 +167,124 @@ function getSortedPublicRooms(modeFilter = '') {
     .map(toPublicRoom);
 }
 
-function broadcastLobbyEvent(payload) {
+function broadcastLobbyEvent(payload, excludeSock = null) {
   if (lobbyWatchers.size === 0) return;
   const frame = encodeWsText(JSON.stringify(payload));
   for (const sock of lobbyWatchers) {
+    if (sock === excludeSock) continue;
     if (!sock || sock.destroyed || !sock.writable) {
       lobbyWatchers.delete(sock);
+      lobbyPresenceMeta.delete(sock);
       continue;
     }
     try {
       sock.write(frame);
     } catch {
       lobbyWatchers.delete(sock);
+      lobbyPresenceMeta.delete(sock);
     }
   }
+}
+
+const lobbyPresenceMeta = new Map();
+const PRESENCE_COALESCE_MS = 3000;
+const WORLD_CHAT_HISTORY_LIMIT = 28;
+const WORLD_CHAT_COOLDOWN_MS = 1500;
+const WORLD_INVITE_COOLDOWN_MS = 12000;
+const worldChatHistory = [];
+const chatRateByKey = new Map();
+const inviteRateByKey = new Map();
+let worldMsgSeq = 0;
+let lastBroadcastPresence = { online: -1, inMatch: -1 };
+let lastPresencePushAt = 0;
+let pendingPresenceTimer = null;
+
+function pushWorldEntryToMenuClients(entry, senderSock) {
+  worldChatHistory.push(entry);
+  if (worldChatHistory.length > WORLD_CHAT_HISTORY_LIMIT) {
+    worldChatHistory.splice(0, worldChatHistory.length - WORLD_CHAT_HISTORY_LIMIT);
+  }
+  const otherFrame = encodeWsText(JSON.stringify({ __sys: 'world_chat', message: entry }));
+  const selfFrame = encodeWsText(JSON.stringify({ __sys: 'world_chat', message: entry, self: true }));
+  for (const sock of lobbyWatchers) {
+    if (!sock || sock.destroyed || !sock.writable) continue;
+    if (sock === senderSock) {
+      try {
+        sock.write(selfFrame);
+      } catch {
+        // ignore
+      }
+      continue;
+    }
+    const meta = lobbyPresenceMeta.get(sock);
+    if (meta?.inMatch) continue;
+    try {
+      sock.write(otherFrame);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function computePresenceStats(excludeSock = null) {
+  const onlineKeys = new Set();
+  const matchKeys = new Set();
+  let anonIdx = 0;
+  for (const sock of lobbyWatchers) {
+    if (sock === excludeSock || !sock || sock.destroyed) continue;
+    const meta = lobbyPresenceMeta.get(sock);
+    const key = meta?.uid || meta?.cid || meta?.key || `anon_${++anonIdx}`;
+    onlineKeys.add(key);
+    if (meta?.inMatch) matchKeys.add(key);
+  }
+  return { online: onlineKeys.size, inMatch: matchKeys.size };
+}
+
+function flushPresenceBroadcast(stats, excludeSock = null) {
+  if (
+    stats.online === lastBroadcastPresence.online &&
+    stats.inMatch === lastBroadcastPresence.inMatch
+  ) {
+    return;
+  }
+  const now = Date.now();
+  lastBroadcastPresence = { online: stats.online, inMatch: stats.inMatch };
+  lastPresencePushAt = now;
+  broadcastLobbyEvent(
+    {
+      __sys: 'presence',
+      online: stats.online,
+      inMatch: stats.inMatch,
+      serverTime: now,
+    },
+    excludeSock
+  );
+}
+
+function schedulePresenceBroadcast(excludeSock = null) {
+  const stats = computePresenceStats(excludeSock);
+  if (
+    stats.online === lastBroadcastPresence.online &&
+    stats.inMatch === lastBroadcastPresence.inMatch
+  ) {
+    return;
+  }
+  const elapsed = Date.now() - lastPresencePushAt;
+  if (elapsed >= PRESENCE_COALESCE_MS) {
+    if (pendingPresenceTimer) {
+      clearTimeout(pendingPresenceTimer);
+      pendingPresenceTimer = null;
+    }
+    flushPresenceBroadcast(stats, excludeSock);
+    return;
+  }
+  if (pendingPresenceTimer) return;
+  const waitMs = Math.max(120, PRESENCE_COALESCE_MS - elapsed);
+  pendingPresenceTimer = setTimeout(() => {
+    pendingPresenceTimer = null;
+    flushPresenceBroadcast(computePresenceStats());
+  }, waitMs);
+  pendingPresenceTimer.unref?.();
 }
 
 function syncRoomToLobby(room) {
@@ -178,11 +299,11 @@ function syncRoomToLobby(room) {
   }
 }
 
-function closeRoomAndNotify(code, roleWhoClosed = 'host') {
+function closeRoomAndNotify(code, roleWhoClosed = 'host', reason) {
   const peers = wsRooms.get(code);
   if (peers) {
     for (const p of peers) {
-      sendWsJSON(p.socket, { __sys: 'peer_closed', role: roleWhoClosed });
+      sendWsJSON(p.socket, { __sys: 'peer_closed', role: roleWhoClosed, roomClosed: true, reason });
       try {
         p.socket.end();
       } catch {
@@ -194,6 +315,87 @@ function closeRoomAndNotify(code, roleWhoClosed = 'host') {
   const existed = rooms.delete(code);
   if (existed) {
     broadcastLobbyEvent({ __sys: 'lobby_remove', code, serverTime: Date.now() });
+  }
+}
+
+const voluntaryLeavers = new Set();
+
+function handleVoluntaryLeave(code, clientId) {
+  const r = rooms.get(code);
+  if (!r || !clientId) return;
+  const key = `${code}:${clientId}`;
+  voluntaryLeavers.add(key);
+  try {
+    if (clientId === r.hostClientId) {
+      closeRoomAndNotify(code, 'host', 'Chủ phòng đã rời bàn.');
+      return;
+    }
+
+    table.initialize(r);
+    const peers = wsRooms.get(code);
+    if (peers) {
+      for (const p of [...peers]) {
+        if (p.clientId === clientId) {
+          peers.delete(p);
+          try {
+            p.socket.end();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    const endpoints = () =>
+      peers ? Array.from(peers, (p) => ({ id: p.clientId, send: (pkt) => sendWsJSON(p.socket, pkt) })) : [];
+
+    if (r.spectators?.some((sp) => sp.id === clientId)) {
+      table.depart(r, clientId);
+      table.publish(r, toPublicRoom(r), endpoints());
+      syncRoomToLobby(r);
+      return;
+    }
+
+    if (r.seatDisconnects?.[clientId]) {
+      delete r.seatDisconnects[clientId];
+    }
+    if (r.guestClientId === clientId) {
+      r.guestDisconnectedAt = null;
+    }
+
+    const seatIdx = r.seats?.findIndex((s) => s.id === clientId && !s.left) ?? -1;
+    if (seatIdx < 0) return;
+
+    if (r.status === 'waiting') {
+      table.depart(r, clientId);
+      r.players = r.seats.length;
+      table.publish(r, toPublicRoom(r), endpoints());
+      syncRoomToLobby(r);
+      return;
+    }
+
+    const departedSeat = r.seats[seatIdx];
+    departedSeat.left = true;
+    const activeSeats = r.seats.filter((s) => !s.left);
+    r.players = activeSeats.length;
+
+    if (activeSeats.length <= 1) {
+      closeRoomAndNotify(code, 'guest', 'Đối thủ đã rời phòng — Bàn đấu kết thúc.');
+      return;
+    }
+
+    if (peers) {
+      for (const p of peers) {
+        sendWsJSON(p.socket, {
+          __sys: 'seat_left',
+          seat: seatIdx,
+          name: departedSeat.name,
+          activePlayers: activeSeats.length,
+        });
+      }
+    }
+    syncRoomToLobby(r);
+  } finally {
+    voluntaryLeavers.delete(key);
   }
 }
 
@@ -212,18 +414,20 @@ function applyRoomMetaPatch(r, body) {
 
   const { hasHost, hasGuest, liveCount } = getRoomPeerFlags(r.code);
   if (hasHost) r.hostDisconnectedAt = null;
-  r.players = hasGuest
-    ? Math.max(2, liveCount)
-    : r.guestDisconnectedAt !== null && r.status === 'playing'
-    ? 2
-    : 1;
+  r.players =
+    r.seats?.length ??
+    (hasGuest
+      ? Math.max(2, liveCount)
+      : r.guestDisconnectedAt !== null && r.status === 'playing'
+      ? 2
+      : 1);
   syncRoomToLobby(r);
 }
 
 function pruneStaleRooms() {
   const now = Date.now();
   for (const [code, room] of rooms.entries()) {
-    const { hasHost, hasGuest, liveCount } = getRoomPeerFlags(code);
+    const { hasHost, liveCount } = getRoomPeerFlags(code);
 
     if (!hasHost) {
       if (room.hostDisconnectedAt === null || room.hostDisconnectedAt === undefined) {
@@ -231,7 +435,7 @@ function pruneStaleRooms() {
       }
       const hostGrace = room.status === 'playing' ? HOST_PLAYING_GRACE_MS : HOST_WAITING_GRACE_MS;
       if (now - room.hostDisconnectedAt > hostGrace) {
-        closeRoomAndNotify(code, 'host');
+        closeRoomAndNotify(code, 'host', 'Chủ phòng mất kết nối quá thời gian chờ.');
         continue;
       }
       if (now - room.hostDisconnectedAt >= LOBBY_HIDE_DISCONNECTED_HOST_MS && room._lobbyListed) {
@@ -242,24 +446,67 @@ function pruneStaleRooms() {
       syncRoomToLobby(room);
     }
 
-    if (!hasGuest && room.guestDisconnectedAt !== null && room.guestDisconnectedAt !== undefined) {
-      const guestGrace = room.status === 'playing' ? GUEST_PLAYING_GRACE_MS : GUEST_WAITING_GRACE_MS;
+    const guestGrace = room.status === 'playing' ? GUEST_PLAYING_GRACE_MS : GUEST_WAITING_GRACE_MS;
+    const peers = wsRooms.get(code);
+    const liveGuestIds = new Set(
+      peers ? [...peers].filter((p) => p.role === 'guest').map((p) => p.clientId).filter(Boolean) : []
+    );
+
+    if (room.seatDisconnects) {
+      let roomDestroyed = false;
+      for (const cid of Object.keys(room.seatDisconnects)) {
+        if (liveGuestIds.has(cid)) {
+          delete room.seatDisconnects[cid];
+          continue;
+        }
+        if (now - room.seatDisconnects[cid] <= guestGrace) continue;
+        delete room.seatDisconnects[cid];
+
+        if (room.status === 'playing') {
+          const seatIdx = room.seats?.findIndex((s) => s.id === cid && !s.left) ?? -1;
+          if (seatIdx >= 0 && room.seats) {
+            const departedName = room.seats[seatIdx].name;
+            room.seats[seatIdx].left = true;
+            const activeSeats = room.seats.filter((s) => !s.left);
+            room.players = activeSeats.length;
+            room.guestDisconnectedAt = null;
+            if (activeSeats.length <= 1) {
+              closeRoomAndNotify(code, 'guest', 'Đối thủ mất kết nối quá thời gian chờ.');
+              roomDestroyed = true;
+              break;
+            }
+            if (peers) {
+              for (const p of peers) {
+                sendWsJSON(p.socket, {
+                  __sys: 'seat_left',
+                  seat: seatIdx,
+                  name: departedName,
+                  activePlayers: activeSeats.length,
+                });
+              }
+            }
+            syncRoomToLobby(room);
+          }
+        } else {
+          table.depart(room, cid);
+          room.guestDisconnectedAt = null;
+          room.players = room.seats?.length ?? 1;
+          const endpoints = peers
+            ? Array.from(peers, (p) => ({ id: p.clientId, send: (pkt) => sendWsJSON(p.socket, pkt) }))
+            : [];
+          table.publish(room, toPublicRoom(room), endpoints);
+          syncRoomToLobby(room);
+        }
+      }
+      if (roomDestroyed) continue;
+    }
+
+    if (liveGuestIds.size === 0 && room.guestDisconnectedAt !== null && room.guestDisconnectedAt !== undefined) {
       if (now - room.guestDisconnectedAt > guestGrace) {
         room.guestDisconnectedAt = null;
-        room.guestClientId = '';
-        room.guestName = '';
-        room.guestChampion = '';
-        room.players = 1;
-        room.status = 'waiting';
-        room.updatedAt = now;
-        syncRoomToLobby(room);
-        const peers = wsRooms.get(code);
-        if (peers) {
-          for (const p of peers) {
-            if (p.role === 'host') {
-              sendWsJSON(p.socket, { __sys: 'peer_closed', role: 'guest' });
-            }
-          }
+        if (room.status === 'playing') {
+          closeRoomAndNotify(code, 'guest', 'Đối thủ mất kết nối quá thời gian chờ.');
+          continue;
         }
       }
     }
@@ -438,11 +685,14 @@ function handleApi(req, res, urlObj) {
   if (!pathname.startsWith('/api/')) return false;
 
   if (pathname === '/api/health' && req.method === 'GET') {
+    const stats = computePresenceStats();
     sendJSON(res, 200, {
       ok: true,
       arch: 'node-v5',
       rooms: rooms.size,
       lobbyWatchers: lobbyWatchers.size,
+      online: stats.online,
+      inMatch: stats.inMatch,
       uptimeSec: Math.round(process.uptime()),
     });
     return true;
@@ -450,7 +700,13 @@ function handleApi(req, res, urlObj) {
 
   if (pathname === '/api/rooms' && req.method === 'GET') {
     const modeFilter = urlObj.searchParams.get('mode') || '';
-    sendJSON(res, 200, { rooms: getSortedPublicRooms(modeFilter), serverTime: Date.now() });
+    const stats = computePresenceStats();
+    sendJSON(res, 200, {
+      rooms: getSortedPublicRooms(modeFilter),
+      online: stats.online,
+      inMatch: stats.inMatch,
+      serverTime: Date.now(),
+    });
     return true;
   }
 
@@ -472,6 +728,8 @@ function handleApi(req, res, urlObj) {
         hostChampion: sanitizeStr(body.hostChampion, 16, 'ekko'),
         maxPlayers: table.capacity(body.gameMode, body.maxPlayers),
         seats: existing?.seats,
+        spectators: existing?.spectators,
+        nextSpecSeq: existing?.nextSpecSeq,
         liveMatch: existing?.liveMatch || null,
         verifyFailures: existing?.verifyFailures || {},
         admissions: existing?.admissions || {},
@@ -534,8 +792,13 @@ function handleApi(req, res, urlObj) {
     }
 
     if (action === 'leave' && req.method === 'POST') {
-      // The individual socket close releases just its own seat.
-      sendJSON(res, 200, { ok: true });
+      readBody(req).then((body) => {
+        const reqCid = sanitizeStr(req.headers['x-client-id'] || body.clientId, 48, '');
+        if (reqCid) {
+          handleVoluntaryLeave(code, reqCid);
+        }
+        sendJSON(res, 200, { ok: true });
+      });
       return true;
     }
 
@@ -558,9 +821,17 @@ function handleApi(req, res, urlObj) {
           });
           return;
         }
-        const isSameGuestReturning = r.seats.some(s => s.id === cid);
-        if (!table.canJoin(r, cid)) {
-          sendJSON(res, 409, { ok: false, error: 'Bàn đã đầy hoặc đang chơi.' });
+        table.initialize(r);
+        const isSameGuestReturning = r.seats.some(s => s.id === cid && !s.left);
+        const roomFullOrPlaying = r.status === 'playing' || r.seats.length >= r.maxPlayers;
+        const asSpectator = body.spectate === true || (!isSameGuestReturning && roomFullOrPlaying);
+        if (!table.canJoin(r, cid, asSpectator)) {
+          sendJSON(res, 409, {
+            ok: false,
+            error: asSpectator
+              ? 'Phòng đã đạt giới hạn số người xem.'
+              : 'Bàn đã đầy hoặc đang chơi.',
+          });
           return;
         }
         if (r.password && String(body.password ?? '').trim() !== r.password) {
@@ -573,7 +844,8 @@ function handleApi(req, res, urlObj) {
         r.admissions = {...r.admissions, [cid]: now + 30000};
         sendJSON(res, 200, {
           ok: true,
-          rejoin: isSameGuestReturning && r.status === 'playing',
+          spectate: asSpectator,
+          rejoin: !asSpectator && isSameGuestReturning && r.status === 'playing',
           room: toPublicRoom(r),
         });
       });
@@ -696,16 +968,31 @@ server.on('upgrade', (req, socket) => {
   // 1. Live Lobby Push Stream (`/ws/lobby`)
   if (urlObj.pathname === '/ws/lobby') {
     if (!acceptWsHandshake(req, socket)) return;
+    const cid = sanitizeStr(urlObj.searchParams.get('cid'), 48, '');
+    const uid = sanitizeStr(urlObj.searchParams.get('uid'), 48, '');
+    const inMatch = urlObj.searchParams.get('inMatch') === '1';
+    const key = uid || cid || `s_${crypto.randomBytes(4).toString('hex')}`;
     lobbyWatchers.add(socket);
+    lobbyPresenceMeta.set(socket, { key, cid, uid, inMatch });
+    const stats = computePresenceStats();
     sendWsJSON(socket, {
       __sys: 'lobby_snapshot',
       rooms: getSortedPublicRooms(),
+      worldChat: inMatch ? [] : worldChatHistory,
+      online: stats.online,
+      inMatch: stats.inMatch,
       serverTime: Date.now(),
     });
+    schedulePresenceBroadcast();
 
     const wsState = { buf: Buffer.alloc(0), socket, fragChunks: null, fragBytes: 0 };
+    let cleaned = false;
     const cleanupLobby = () => {
+      if (cleaned) return;
+      cleaned = true;
       lobbyWatchers.delete(socket);
+      lobbyPresenceMeta.delete(socket);
+      schedulePresenceBroadcast(socket);
     };
 
     socket.on('data', (chunk) => {
@@ -715,6 +1002,92 @@ server.on('upgrade', (req, socket) => {
         (text) => {
           if (text === '{"__sys":"ping"}') {
             sendWsJSON(socket, { __sys: 'pong' });
+            return;
+          }
+          if (text && text.length <= 1024 && text.startsWith('{"__sys":')) {
+            try {
+              const parsed = JSON.parse(text);
+              if (parsed.__sys === 'presence_state') {
+                const prev = lobbyPresenceMeta.get(socket) || { key, cid, uid: '', inMatch: false };
+                const nextUid = parsed.uid !== undefined ? sanitizeStr(parsed.uid, 48, '') : prev.uid;
+                const nextInMatch = typeof parsed.inMatch === 'boolean' ? parsed.inMatch : prev.inMatch;
+                const nextKey = nextUid || prev.cid || prev.key;
+                const leavingMatch = prev.inMatch && !nextInMatch;
+                if (nextKey !== prev.key || nextUid !== prev.uid || nextInMatch !== prev.inMatch) {
+                  lobbyPresenceMeta.set(socket, {
+                    key: nextKey,
+                    cid: prev.cid,
+                    uid: nextUid,
+                    inMatch: nextInMatch,
+                  });
+                  schedulePresenceBroadcast();
+                }
+                if (leavingMatch && worldChatHistory.length > 0) {
+                  sendWsJSON(socket, { __sys: 'world_chat_history', messages: worldChatHistory });
+                }
+              } else if (parsed.__sys === 'world_chat_send') {
+                const meta = lobbyPresenceMeta.get(socket);
+                if (meta?.inMatch) return;
+                const rateKey = meta?.uid || meta?.cid || meta?.key || 'anon';
+                const now = Date.now();
+                const lastAt = chatRateByKey.get(rateKey) || 0;
+                if (now - lastAt < WORLD_CHAT_COOLDOWN_MS) {
+                  sendWsJSON(socket, { __sys: 'world_notice', error: 'Bạn nhắn hơi nhanh, chờ 1–2 giây rồi gửi tiếp.' });
+                  return;
+                }
+                const textClean = sanitizeStr(parsed.text, 140, '');
+                if (!textClean) return;
+                const sender = sanitizeStr(parsed.sender, 22, 'Cơ thủ');
+                chatRateByKey.set(rateKey, now);
+                const entry = {
+                  id: `wc_${now.toString(36)}_${(++worldMsgSeq).toString(36)}`,
+                  kind: 'chat',
+                  sender,
+                  text: textClean,
+                  ts: now,
+                };
+                pushWorldEntryToMenuClients(entry, socket);
+              } else if (parsed.__sys === 'world_invite_send') {
+                const meta = lobbyPresenceMeta.get(socket);
+                if (meta?.inMatch) return;
+                const code = sanitizeCode(parsed.code);
+                if (!code) return;
+                const rateKey = meta?.uid || meta?.cid || meta?.key || code;
+                const now = Date.now();
+                const lastUserAt = inviteRateByKey.get(rateKey) || 0;
+                const lastRoomAt = inviteRateByKey.get(`room:${code}`) || 0;
+                const remainMs = WORLD_INVITE_COOLDOWN_MS - Math.min(now - lastUserAt, now - lastRoomAt);
+                if (remainMs > 0) {
+                  const waitSec = Math.max(1, Math.ceil(remainMs / 1000));
+                  sendWsJSON(socket, {
+                    __sys: 'world_notice',
+                    error: `Vui lòng chờ ${waitSec}s trước khi mời lại kênh thế giới.`,
+                  });
+                  return;
+                }
+                inviteRateByKey.set(rateKey, now);
+                inviteRateByKey.set(`room:${code}`, now);
+                const hostName = sanitizeStr(parsed.hostName, 22, 'Chủ bàn');
+                const roomName = sanitizeStr(parsed.roomName, 42, `Bàn #${code}`);
+                const gameMode = ['pool8', 'pool9', 'carom3c', 'libre'].includes(parsed.gameMode)
+                  ? parsed.gameMode
+                  : 'pool8';
+                const maxPlayers = Math.max(2, Math.min(4, Math.trunc(Number(parsed.maxPlayers) || 2)));
+                const players = Math.max(1, Math.min(maxPlayers, Math.trunc(Number(parsed.players) || 1)));
+                const hasPassword = Boolean(parsed.hasPassword);
+                const entry = {
+                  id: `wi_${now.toString(36)}_${(++worldMsgSeq).toString(36)}`,
+                  kind: 'invite',
+                  sender: hostName,
+                  text: `mời vào bàn ${roomName}`,
+                  ts: now,
+                  invite: { code, roomName, gameMode, players, maxPlayers, hasPassword },
+                };
+                pushWorldEntryToMenuClients(entry, socket);
+              }
+            } catch {
+              // ignore malformed control frame
+            }
           }
         },
         () => {
@@ -739,7 +1112,8 @@ server.on('upgrade', (req, socket) => {
   }
 
   const roomCode = sanitizeCode(urlObj.searchParams.get('room'));
-  const role = urlObj.searchParams.get('role') === 'host' ? 'host' : 'guest';
+  const rawRole = urlObj.searchParams.get('role');
+  const role = rawRole === 'host' ? 'host' : rawRole === 'spectator' ? 'spectator' : 'guest';
   const clientId = sanitizeStr(urlObj.searchParams.get('cid'), 48, '');
   if (!roomCode) {
     socket.destroy();
@@ -766,9 +1140,13 @@ server.on('upgrade', (req, socket) => {
   if (!wsRooms.has(roomCode)) wsRooms.set(roomCode, new Set());
   const peers = wsRooms.get(roomCode);
 
-  const returning = roomEntry.seats.some(s => s.id === clientId);
+  table.initialize(roomEntry);
+  const isSpec = role === 'spectator';
+  const returningSeat = !isSpec && roomEntry.seats.some(s => s.id === clientId);
+  const returningSpec = isSpec && roomEntry.spectators.some(s => s.id === clientId);
+  const returning = returningSeat || returningSpec;
   const allowed = role === 'host' ? clientId === roomEntry.hostClientId :
-    table.canJoin(roomEntry,clientId) && (!roomEntry.password || returning || roomEntry.admissions?.[clientId] > Date.now());
+    table.canJoin(roomEntry, clientId, isSpec) && (!roomEntry.password || returning || roomEntry.admissions?.[clientId] > Date.now());
   if (!allowed) {
     sendWsJSON(socket, {__sys:'room_rejected', reason:'Không thể vào bàn.'});
     socket.end();
@@ -781,7 +1159,7 @@ server.on('upgrade', (req, socket) => {
     }
   }
   const endpoints = () => Array.from(peers, p => ({id:p.clientId, send:packet => sendWsJSON(p.socket,packet)}));
-  table.arrive(roomEntry,clientId);
+  table.arrive(roomEntry, clientId, isSpec);
   const client = { socket, role, roomCode, clientId };
   peers.add(client);
 
@@ -789,21 +1167,34 @@ server.on('upgrade', (req, socket) => {
   if (role === 'host') {
     roomEntry.hostDisconnectedAt = null;
     if (clientId) roomEntry.hostClientId = clientId;
-  } else {
+  } else if (role === 'guest') {
     roomEntry.guestDisconnectedAt = null;
-    if (clientId) roomEntry.guestClientId = clientId;
+    if (clientId) {
+      roomEntry.guestClientId = clientId;
+      if (roomEntry.seatDisconnects?.[clientId]) {
+        delete roomEntry.seatDisconnects[clientId];
+      }
+    }
   }
   const flags = getRoomPeerFlags(roomCode);
-  roomEntry.players = roomEntry.seats.length;
+  roomEntry.players = roomEntry.seats.filter((s) => !s.left).length;
   table.publish(roomEntry, toPublicRoom(roomEntry), endpoints());
-  if (returning && roomEntry.status === 'playing') {
+  if ((returningSeat || isSpec) && roomEntry.status === 'playing') {
     table.resyncSeat(roomEntry, clientId, (pkt) => sendWsJSON(socket, pkt));
   }
   syncRoomToLobby(roomEntry);
 
-  if (flags.hasHost && flags.hasGuest) {
+  if (role === 'spectator') {
+    if (flags.hasHost) {
+      sendWsJSON(socket, { __sys: 'peer_connected', roomCode, serverTime: Date.now() });
+    } else {
+      sendWsJSON(socket, { __sys: 'peer_reconnecting', role: 'host' });
+    }
+  } else if (flags.hasHost && (flags.hasGuest || flags.hasSpectator)) {
     const now = Date.now();
     for (const p of peers) {
+      if (p.role === 'spectator' && role !== 'host') continue;
+      if (!flags.hasGuest && p.role === 'host') continue;
       sendWsJSON(p.socket, { __sys: 'peer_connected', roomCode, serverTime: now });
     }
   } else if (role === 'guest' && !flags.hasHost) {
@@ -819,10 +1210,22 @@ server.on('upgrade', (req, socket) => {
     cleaned = true;
     const hadClient = peers.delete(client);
     if (!hadClient) return;
+    if (voluntaryLeavers.has(`${roomCode}:${clientId}`)) return;
 
     const now = Date.now();
     const r = rooms.get(roomCode);
+    if (r?.seats?.some((s) => s.id === clientId && s.left)) return;
     const { hasHost, hasGuest, liveCount } = getRoomPeerFlags(roomCode);
+
+    if (role === 'spectator') {
+      if (r) {
+        table.depart(r, clientId);
+        table.publish(r, toPublicRoom(r), endpoints());
+        syncRoomToLobby(r);
+      }
+      if (peers.size === 0) wsRooms.delete(roomCode);
+      return;
+    }
 
     if (r && role === 'guest' && r.status === 'waiting') {
       table.depart(r,clientId);
@@ -830,16 +1233,25 @@ server.on('upgrade', (req, socket) => {
       syncRoomToLobby(r);
       return;
     }
+    const graceMs =
+      role === 'host'
+        ? r?.status === 'playing'
+          ? HOST_PLAYING_GRACE_MS
+          : HOST_WAITING_GRACE_MS
+        : GUEST_PLAYING_GRACE_MS;
     for (const other of peers) {
-      sendWsJSON(other.socket, { __sys: 'peer_reconnecting', role });
+      sendWsJSON(other.socket, { __sys: 'peer_reconnecting', role, graceMs });
     }
 
     if (r) {
       r.updatedAt = now;
       if (role === 'host' && !hasHost) {
         r.hostDisconnectedAt = now;
-      } else if (role === 'guest' && !hasGuest) {
-        r.guestDisconnectedAt = now;
+      } else if (role === 'guest') {
+        r.seatDisconnects = { ...(r.seatDisconnects || {}), [clientId]: now };
+        if (!hasGuest) {
+          r.guestDisconnectedAt = now;
+        }
         if (r.status !== 'playing') {
           r.players = Math.max(1, liveCount);
           syncRoomToLobby(r);
@@ -890,6 +1302,10 @@ server.on('upgrade', (req, socket) => {
             sendWsJSON(socket, { __sys: 'time_pong', t0: sys.t0, ts: Date.now() });
             return;
           }
+          if (sys.__sys === 'leave') {
+            handleVoluntaryLeave(roomCode, clientId);
+            return;
+          }
           if (sys.__sys === 'room_meta' && role === 'host' && r) {
             applyRoomMetaPatch(r, sys);
             return;
@@ -914,6 +1330,6 @@ server.on('upgrade', (req, socket) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`[Bida 3D Server] Running at http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}/`);
-  console.log(`[Bida 3D Server] Live Lobby Stream: /ws/lobby · Room Relay: /ws`);
+  console.log(`[Gitro Server] Running at http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}/`);
+  console.log(`[Gitro Server] Live Lobby Stream: /ws/lobby · Room Relay: /ws`);
 });

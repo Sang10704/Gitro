@@ -1,19 +1,31 @@
 {
-  "name": "BIDA 3D",
-  "short_name": "BIDA 3D",
-  "description": "Game bida 3D chân thực — 6 Lỗ, 3 Băng, Líp (Multiplayer & AI)",
+  "name": "Gitro",
+  "short_name": "Gitro",
+  "description": "Gitro — Bida 3D 6 Lỗ, 3 Băng, Líp (Multiplayer & AI)",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "landscape",
-  "background_color": "#09090b",
-  "theme_color": "#09090b",
+  "background_color": "#061113",
+  "theme_color": "#061113",
   "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
     {
       "src": "./icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
     }
   ]
 }

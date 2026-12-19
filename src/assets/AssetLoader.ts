@@ -290,7 +290,15 @@ export class AssetLoader {
     }
     return new Promise((resolve, reject) => {
       const loader = new GLTFLoader();
-      loader.load(url, (gltf) => resolve(gltf.scene), undefined, reject);
+      loader.load(
+        url,
+        (gltf) => {
+          gltf.scene.animations = gltf.animations;
+          resolve(gltf.scene);
+        },
+        undefined,
+        reject
+      );
     });
   }
 
@@ -685,6 +693,17 @@ export class AssetLoader {
         } catch (err) {
           console.warn(`[Mixamo] Lỗi nạp file Mixamo ${customMixamoUrl}, dùng mô hình DAE dự phòng:`, err);
         }
+      }
+
+      if (info.modelPath.toLowerCase().endsWith('.glb') || info.modelPath.toLowerCase().endsWith('.fbx')) {
+        const raw = await this.loadMixamoModel(info.modelPath);
+        enhanceTextures(raw, 4, true);
+        const wrapper = this.normalizeCharacterWrapper(raw, info.heightMeters, Math.PI, true);
+        wrapper.userData.tposeClip = raw.animations?.[0] || null;
+        assets.championTemplates.set(id, wrapper);
+        assets.nativeMixamoChampions.add(id);
+        CHAMPIONS[id].isNativeMixamo = true;
+        return wrapper;
       }
 
       const folder = info.modelPath.substring(0, info.modelPath.lastIndexOf('/') + 1);

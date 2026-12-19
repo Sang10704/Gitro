@@ -1,12 +1,13 @@
-export type ValidChampionId = 'braum' | 'ekko' | 'masteryi' | 'nasus';
+export type ValidChampionId = 'braum' | 'ekko' | 'masteryi' | 'nasus' | 'spiderman' | 'naruto';
 
 export interface UserProfileDTO {
   id: string;
+  username: string;
   email: string;
   displayName: string;
   avatarUrl: string;
   selectedChampion: ValidChampionId;
-  authProvider: 'guest' | 'google';
+  authProvider: 'guest' | 'local' | 'google';
   matchesPlayed: number;
   wins: number;
   highRun: number;
@@ -16,6 +17,8 @@ export interface UserProfileDTO {
 
 interface UserRow extends Record<string, SqlStorageValue> {
   id: string;
+  username: string | null;
+  password_hash: string;
   google_sub: string | null;
   email: string;
   display_name: string;
@@ -25,6 +28,7 @@ interface UserRow extends Record<string, SqlStorageValue> {
   matches_played: number;
   wins: number;
   high_run: number;
+  recent_match_keys: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -48,8 +52,22 @@ interface GoogleTokenPayload {
 
 const SESSION_COOKIE_NAME = 'bida3d_session';
 const SESSION_TTL_SEC = 30 * 24 * 3600; // 30 days
-const VALID_CHAMPIONS: ReadonlySet<string> = new Set(['braum', 'ekko', 'masteryi', 'nasus']);
+const PBKDF2_ITERATIONS = 100_000;
+const VALID_CHAMPIONS: ReadonlySet<string> = new Set(['braum', 'ekko', 'masteryi', 'nasus', 'spiderman', 'naruto']);
+const USERNAME_REGEX = /^[a-z0-9._-]{3,24}$/;
+const ADMIN_NAME_ALIASES = new Set(['cần thơ', 'can tho', 'cantho', 'can_tho', 'can-tho']);
+
+function isReservedAdminDisplayName(raw: unknown): boolean {
+  const norm = String(raw ?? '')
+    .normalize('NFC')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+  return ADMIN_NAME_ALIASES.has(norm);
+}
 const GOOGLE_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
+const AUTH_MAX_ATTEMPTS = 8;
+const AUTH_WINDOW_MS = 60_000;
 
 let cachedGoogleJwks: { keys: GoogleJwk[]; expiresAt: number } | null = null;
 
@@ -60,6 +78,10 @@ function sanitizeDisplayName(raw: unknown, fallback = 'Cơ thủ'): string {
   return (cleaned || fallback).slice(0, 22);
 }
 
+function normalizeUsername(raw: unknown): string {
+  return String(raw ?? '').trim().toLowerCase();
+}
+
 function sanitizeChampion(raw: unknown, fallback: ValidChampionId = 'braum'): ValidChampionId {
   const s = String(raw ?? '').trim().toLowerCase();
   return VALID_CHAMPIONS.has(s) ? (s as ValidChampionId) : fallback;
@@ -68,6 +90,23 @@ function sanitizeChampion(raw: unknown, fallback: ValidChampionId = 'braum'): Va
 function randomHex(byteLen: number): string {
   const bytes = new Uint8Array(byteLen);
   crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.length % 2 === 0 ? hex : `0${hex}`;
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
   let out = '';
   for (let i = 0; i < bytes.length; i++) {
     out += bytes[i].toString(16).padStart(2, '0');
@@ -94,6 +133,68 @@ function base64UrlDecode(input: string): Uint8Array {
   return out;
 }
 
+function timingSafeEqualStr(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function hashPasswordPBKDF2(password: string): Promise<string> {
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      salt,
+      iterations: PBKDF2_ITERATIONS,
+    },
+    keyMaterial,
+    256
+  );
+  return `pbkdf2$${PBKDF2_ITERATIONS}$${bytesToHex(salt)}$${bytesToHex(new Uint8Array(bits))}`;
+}
+
+async function verifyPasswordPBKDF2(password: string, stored: string): Promise<boolean> {
+  if (!stored || !stored.startsWith('pbkdf2$')) return false;
+  const parts = stored.split('$');
+  if (parts.length !== 4) return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isFinite(iterations) || iterations < 10_000 || iterations > 500_000) return false;
+  const salt = hexToBytes(parts[2]);
+  const expectedHex = parts[3];
+
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      salt,
+      iterations,
+    },
+    keyMaterial,
+    256
+  );
+  const actualHex = bytesToHex(new Uint8Array(bits));
+  return timingSafeEqualStr(actualHex, expectedHex);
+}
+
 async function hmacSign(secret: string, data: string): Promise<string> {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
@@ -105,15 +206,6 @@ async function hmacSign(secret: string, data: string): Promise<string> {
   );
   const sig = await crypto.subtle.sign('HMAC', key, enc.encode(data));
   return base64UrlEncode(new Uint8Array(sig));
-}
-
-function timingSafeEqualStr(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-  return diff === 0;
 }
 
 export async function issueSessionToken(userId: string, secret: string): Promise<string> {
@@ -167,10 +259,11 @@ export function extractRequestSessionToken(request: Request): string {
 }
 
 function buildSessionSetCookie(token: string, isSecure: boolean): string {
+  const maxAge = token ? SESSION_TTL_SEC : 0;
   const attrs = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
-    `Max-Age=${SESSION_TTL_SEC}`,
+    `Max-Age=${maxAge}`,
     'HttpOnly',
     'SameSite=Lax',
   ];
@@ -282,20 +375,27 @@ export async function verifyGoogleIdToken(
 
   return {
     sub: payload.sub.trim(),
-    email: String(payload.email ?? '').trim().slice(0, 120),
+    email: String(payload.email ?? '').trim().toLowerCase().slice(0, 120),
     name: sanitizeDisplayName(payload.name, 'Cơ thủ'),
     picture: String(payload.picture ?? '').trim().slice(0, 400),
   };
 }
 
 function rowToDTO(row: UserRow): UserProfileDTO {
+  const provider =
+    row.auth_provider === 'google'
+      ? 'google'
+      : row.auth_provider === 'local'
+      ? 'local'
+      : 'guest';
   return {
     id: row.id,
+    username: row.username || '',
     email: row.email || '',
     displayName: row.display_name || 'Cơ thủ',
     avatarUrl: row.avatar_url || '',
     selectedChampion: sanitizeChampion(row.selected_champion, 'braum'),
-    authProvider: row.auth_provider === 'google' ? 'google' : 'guest',
+    authProvider: provider,
     matchesPlayed: Number(row.matches_played) || 0,
     wins: Number(row.wins) || 0,
     highRun: Number(row.high_run) || 0,
@@ -306,6 +406,7 @@ function rowToDTO(row: UserRow): UserProfileDTO {
 
 export class ProfileAuthStore {
   private cachedAutoSecret = '';
+  private loginFailures = new Map<string, { count: number; resetAt: number }>();
 
   constructor(private sql: SqlStorage) {
     this.initSchema();
@@ -321,6 +422,8 @@ export class ProfileAuthStore {
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
+        username TEXT,
+        password_hash TEXT NOT NULL DEFAULT '',
         google_sub TEXT UNIQUE,
         email TEXT NOT NULL DEFAULT '',
         display_name TEXT NOT NULL,
@@ -334,6 +437,26 @@ export class ProfileAuthStore {
         updated_at INTEGER NOT NULL
       )
     `);
+
+    // Backwards-compatible column migration for existing LobbyHub SQLite instances
+    const cols = new Set(
+      this.sql
+        .exec<{ name: string }>('PRAGMA table_info(users)')
+        .toArray()
+        .map((c) => c.name)
+    );
+    if (!cols.has('username')) {
+      this.sql.exec('ALTER TABLE users ADD COLUMN username TEXT');
+    }
+    if (!cols.has('password_hash')) {
+      this.sql.exec("ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''");
+    }
+    if (!cols.has('recent_match_keys')) {
+      this.sql.exec("ALTER TABLE users ADD COLUMN recent_match_keys TEXT NOT NULL DEFAULT ''");
+    }
+    this.sql.exec(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username) WHERE username IS NOT NULL'
+    );
   }
 
   private getSigningSecret(envSecret?: string): string {
@@ -363,6 +486,28 @@ export class ProfileAuthStore {
     return rows.length > 0 ? rows[0] : null;
   }
 
+  private getUserByUsername(username: string): UserRow | null {
+    if (!username) return null;
+    const rows = this.sql
+      .exec<UserRow>('SELECT * FROM users WHERE username = ? LIMIT 1', username)
+      .toArray();
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  private getUserByLoginId(loginId: string): UserRow | null {
+    if (!loginId) return null;
+    const norm = loginId.trim().toLowerCase();
+    const byUser = this.getUserByUsername(norm);
+    if (byUser) return byUser;
+    const byEmail = this.sql
+      .exec<UserRow>(
+        "SELECT * FROM users WHERE LOWER(email) = ? AND password_hash != '' LIMIT 1",
+        norm
+      )
+      .toArray();
+    return byEmail.length > 0 ? byEmail[0] : null;
+  }
+
   private getUserByGoogleSub(sub: string): UserRow | null {
     if (!sub) return null;
     const rows = this.sql
@@ -371,58 +516,47 @@ export class ProfileAuthStore {
     return rows.length > 0 ? rows[0] : null;
   }
 
-  private createGuestUser(initialName?: unknown, initialChamp?: unknown): UserRow {
-    const now = Date.now();
-    const id = `u_${randomHex(12)}`;
-    const displayName = sanitizeDisplayName(initialName, 'Cơ thủ');
-    const selectedChampion = sanitizeChampion(initialChamp, 'braum');
-
-    this.sql.exec(
-      `INSERT INTO users (
-        id, google_sub, email, display_name, avatar_url, selected_champion,
-        auth_provider, matches_played, wins, high_run, created_at, updated_at
-      ) VALUES (?, NULL, '', ?, '', ?, 'guest', 0, 0, 0, ?, ?)`,
-      id,
-      displayName,
-      selectedChampion,
-      now,
-      now
-    );
-
-    return {
-      id,
-      google_sub: null,
-      email: '',
-      display_name: displayName,
-      avatar_url: '',
-      selected_champion: selectedChampion,
-      auth_provider: 'guest',
-      matches_played: 0,
-      wins: 0,
-      high_run: 0,
-      created_at: now,
-      updated_at: now,
-    };
+  private async resolveAuthenticatedUser(request: Request, secret: string): Promise<UserRow | null> {
+    const rawToken = extractRequestSessionToken(request);
+    if (!rawToken) return null;
+    const verified = await verifySessionToken(rawToken, secret);
+    if (!verified) return null;
+    return this.getUserById(verified.uid);
   }
 
-  private async resolveOrCreateUser(
-    request: Request,
-    secret: string,
-    seedName?: unknown,
-    seedChamp?: unknown
-  ): Promise<{ user: UserRow; isNewSession: boolean }> {
-    const rawToken = extractRequestSessionToken(request);
-    if (rawToken) {
-      const verified = await verifySessionToken(rawToken, secret);
-      if (verified) {
-        const existing = this.getUserById(verified.uid);
-        if (existing) {
-          return { user: existing, isNewSession: false };
-        }
+  private getAdminOwnerUserId(): string | null {
+    const rows = this.sql
+      .exec<{ id: string; username: string | null; display_name: string }>(
+        `SELECT id, username, display_name FROM users WHERE auth_provider != 'guest'`
+      )
+      .toArray();
+    for (const r of rows) {
+      if (isReservedAdminDisplayName(r.display_name) || isReservedAdminDisplayName(r.username)) {
+        return r.id;
       }
     }
-    const created = this.createGuestUser(seedName, seedChamp);
-    return { user: created, isNewSession: true };
+    return null;
+  }
+
+  private checkRateLimit(key: string): boolean {
+    const now = Date.now();
+    const rec = this.loginFailures.get(key);
+    if (!rec || rec.resetAt <= now) return true;
+    return rec.count < AUTH_MAX_ATTEMPTS;
+  }
+
+  private recordFailure(key: string) {
+    const now = Date.now();
+    const rec = this.loginFailures.get(key);
+    if (!rec || rec.resetAt <= now) {
+      this.loginFailures.set(key, { count: 1, resetAt: now + AUTH_WINDOW_MS });
+    } else {
+      rec.count += 1;
+    }
+  }
+
+  private clearFailure(key: string) {
+    this.loginFailures.delete(key);
   }
 
   private authJsonResponse(
@@ -445,7 +579,7 @@ export class ProfileAuthStore {
     } else {
       headers.set('Access-Control-Allow-Origin', '*');
     }
-    if (setSessionToken) {
+    if (setSessionToken !== undefined) {
       const isSecure = new URL(request.url).protocol === 'https:';
       headers.set('Set-Cookie', buildSessionSetCookie(setSessionToken, isSecure));
     }
@@ -455,6 +589,8 @@ export class ProfileAuthStore {
   isAuthOrProfileRoute(pathname: string): boolean {
     return (
       pathname === '/api/auth/session' ||
+      pathname === '/api/auth/register' ||
+      pathname === '/api/auth/login' ||
       pathname === '/api/auth/google' ||
       pathname === '/api/auth/logout' ||
       pathname === '/api/profile' ||
@@ -480,14 +616,205 @@ export class ProfileAuthStore {
       (pathname === '/api/auth/session' || pathname === '/api/profile') &&
       request.method === 'GET'
     ) {
-      const seedNick = url.searchParams.get('nick') || undefined;
-      const seedChamp = url.searchParams.get('champ') || undefined;
-      const { user } = await this.resolveOrCreateUser(request, secret, seedNick, seedChamp);
+      const existing = await this.resolveAuthenticatedUser(request, secret);
+      if (!existing || existing.auth_provider === 'guest') {
+        return this.authJsonResponse(request, {
+          ok: true,
+          authenticated: false,
+          user: null,
+          googleClientId,
+        });
+      }
+      const token = await issueSessionToken(existing.id, secret);
+      return this.authJsonResponse(
+        request,
+        {
+          ok: true,
+          authenticated: true,
+          user: rowToDTO(existing),
+          sessionToken: token,
+          googleClientId,
+        },
+        200,
+        token
+      );
+    }
+
+    // 2. POST /api/auth/register — create username + PBKDF2-hashed password account
+    if (pathname === '/api/auth/register' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const username = normalizeUsername(body.username);
+      const password = String(body.password ?? '');
+      const email = String(body.email ?? '').trim().toLowerCase().slice(0, 120);
+
+      if (!USERNAME_REGEX.test(username)) {
+        return this.authJsonResponse(
+          request,
+          {
+            ok: false,
+            error: 'Tên tài khoản cần từ 3–24 ký tự (chữ thường a-z, số 0-9, dấu chấm hoặc gạch dưới).',
+          },
+          400
+        );
+      }
+      if (password.length < 6 || password.length > 64) {
+        return this.authJsonResponse(
+          request,
+          { ok: false, error: 'Mật khẩu cần từ 6 đến 64 ký tự.' },
+          400
+        );
+      }
+      if (this.getUserByUsername(username)) {
+        return this.authJsonResponse(
+          request,
+          { ok: false, error: 'Tên tài khoản này đã có người đăng ký.' },
+          409
+        );
+      }
+
+      const passwordHash = await hashPasswordPBKDF2(password);
+      const displayName = sanitizeDisplayName(body.displayName || username, username);
+      if (isReservedAdminDisplayName(displayName) || isReservedAdminDisplayName(username)) {
+        const adminOwnerId = this.getAdminOwnerUserId();
+        if (adminOwnerId) {
+          return this.authJsonResponse(
+            request,
+            { ok: false, error: 'Tên tài khoản hoặc tên hiển thị Cần Thơ thuộc quản trị viên hệ thống.' },
+            409
+          );
+        }
+      }
+      const selectedChampion = sanitizeChampion(body.selectedChampion, 'braum');
+      const now = Date.now();
+
+      const currentSessionUser = await this.resolveAuthenticatedUser(request, secret);
+      let finalUser: UserRow;
+
+      if (currentSessionUser && currentSessionUser.auth_provider === 'guest') {
+        this.sql.exec(
+          `UPDATE users
+             SET username = ?, password_hash = ?, email = ?, display_name = ?,
+                 selected_champion = ?, auth_provider = 'local', updated_at = ?
+           WHERE id = ?`,
+          username,
+          passwordHash,
+          email,
+          displayName,
+          selectedChampion,
+          now,
+          currentSessionUser.id
+        );
+        finalUser = {
+          ...currentSessionUser,
+          username,
+          password_hash: passwordHash,
+          email,
+          display_name: displayName,
+          selected_champion: selectedChampion,
+          auth_provider: 'local',
+          updated_at: now,
+        };
+      } else {
+        const id = `u_${randomHex(12)}`;
+        this.sql.exec(
+          `INSERT INTO users (
+            id, username, password_hash, google_sub, email, display_name, avatar_url,
+            selected_champion, auth_provider, matches_played, wins, high_run, created_at, updated_at
+          ) VALUES (?, ?, ?, NULL, ?, ?, '', ?, 'local', 0, 0, 0, ?, ?)`,
+          id,
+          username,
+          passwordHash,
+          email,
+          displayName,
+          selectedChampion,
+          now,
+          now
+        );
+        finalUser = {
+          id,
+          username,
+          password_hash: passwordHash,
+          google_sub: null,
+          email,
+          display_name: displayName,
+          avatar_url: '',
+          selected_champion: selectedChampion,
+          auth_provider: 'local',
+          matches_played: 0,
+          wins: 0,
+          high_run: 0,
+          recent_match_keys: '',
+          created_at: now,
+          updated_at: now,
+        };
+      }
+
+      const token = await issueSessionToken(finalUser.id, secret);
+      return this.authJsonResponse(
+        request,
+        {
+          ok: true,
+          authenticated: true,
+          user: rowToDTO(finalUser),
+          sessionToken: token,
+          googleClientId,
+        },
+        200,
+        token
+      );
+    }
+
+    // 3. POST /api/auth/login — verify username/email + PBKDF2 password
+    if (pathname === '/api/auth/login' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const loginId = String(body.loginId ?? body.username ?? '').trim().toLowerCase();
+      const password = String(body.password ?? '');
+      const ip = request.headers.get('CF-Connecting-IP') || 'local';
+      const throttleKey = `${ip}:${loginId}`;
+
+      if (!this.checkRateLimit(throttleKey)) {
+        return this.authJsonResponse(
+          request,
+          { ok: false, error: 'Đăng nhập sai quá nhiều lần. Vui lòng thử lại sau 1 phút.' },
+          429
+        );
+      }
+
+      if (!loginId || !password) {
+        return this.authJsonResponse(
+          request,
+          { ok: false, error: 'Vui lòng nhập tên tài khoản và mật khẩu.' },
+          400
+        );
+      }
+
+      const user = this.getUserByLoginId(loginId);
+      if (!user || !user.password_hash) {
+        this.recordFailure(throttleKey);
+        return this.authJsonResponse(
+          request,
+          { ok: false, error: 'Tài khoản hoặc mật khẩu không chính xác.' },
+          401
+        );
+      }
+
+      const okPass = await verifyPasswordPBKDF2(password, user.password_hash);
+      if (!okPass) {
+        this.recordFailure(throttleKey);
+        return this.authJsonResponse(
+          request,
+          { ok: false, error: 'Tài khoản hoặc mật khẩu không chính xác.' },
+          401
+        );
+      }
+
+      this.clearFailure(throttleKey);
       const token = await issueSessionToken(user.id, secret);
       return this.authJsonResponse(
         request,
         {
           ok: true,
+          authenticated: true,
           user: rowToDTO(user),
           sessionToken: token,
           googleClientId,
@@ -497,20 +824,32 @@ export class ProfileAuthStore {
       );
     }
 
-    // 2. PUT /api/profile — save basic profile (displayName, selectedChampion)
+    // 4. PUT /api/profile — save basic profile (displayName, selectedChampion)
     if (pathname === '/api/profile' && (request.method === 'PUT' || request.method === 'POST')) {
-      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
-      const { user } = await this.resolveOrCreateUser(
-        request,
-        secret,
-        body.displayName,
-        body.selectedChampion
-      );
+      const user = await this.resolveAuthenticatedUser(request, secret);
+      if (!user || user.auth_provider === 'guest') {
+        return this.authJsonResponse(
+          request,
+          { ok: false, error: 'Vui lòng đăng nhập để lưu hồ sơ.' },
+          401
+        );
+      }
 
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
       const nextName =
         body.displayName !== undefined
           ? sanitizeDisplayName(body.displayName, user.display_name)
           : user.display_name;
+      if (isReservedAdminDisplayName(nextName)) {
+        const adminOwnerId = this.getAdminOwnerUserId();
+        if (adminOwnerId && adminOwnerId !== user.id) {
+          return this.authJsonResponse(
+            request,
+            { ok: false, error: 'Tên hiển thị Cần Thơ thuộc quản trị viên hệ thống.' },
+            409
+          );
+        }
+      }
       const nextChamp =
         body.selectedChampion !== undefined
           ? sanitizeChampion(body.selectedChampion, sanitizeChampion(user.selected_champion))
@@ -536,6 +875,7 @@ export class ProfileAuthStore {
         request,
         {
           ok: true,
+          authenticated: true,
           user: rowToDTO(updated),
           sessionToken: token,
         },
@@ -544,34 +884,47 @@ export class ProfileAuthStore {
       );
     }
 
-    // 3. POST /api/profile/match-result — record match stats (matchesPlayed, wins, highRun)
+    // 5. POST /api/profile/match-result — record match stats (matchesPlayed, wins, highRun)
     if (pathname === '/api/profile/match-result' && request.method === 'POST') {
+      const user = await this.resolveAuthenticatedUser(request, secret);
+      if (!user || user.auth_provider === 'guest') {
+        return this.authJsonResponse(request, { ok: false, error: 'Chưa đăng nhập.' }, 401);
+      }
+
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
-      const { user } = await this.resolveOrCreateUser(request, secret);
       const matchMode = String(body.matchMode ?? '');
+      const matchKey = String(body.matchKey ?? '')
+        .replace(/[^A-Za-z0-9_:-]/g, '')
+        .slice(0, 64);
       const won = body.won === true;
       const rawRun = Math.max(0, Math.min(150, Math.floor(Number(body.highRun) || 0)));
 
-      if (matchMode !== 'online' && matchMode !== 'ai') {
+      const prevKeys = String(user.recent_match_keys || '')
+        .split(',')
+        .filter(Boolean);
+      if ((matchMode !== 'online' && matchMode !== 'ai') || (matchKey && prevKeys.includes(matchKey))) {
         const token = await issueSessionToken(user.id, secret);
         return this.authJsonResponse(request, {
           ok: true,
           skipped: true,
+          authenticated: true,
           user: rowToDTO(user),
           sessionToken: token,
         });
       }
 
+      const nextKeys = matchKey ? [...prevKeys.slice(-11), matchKey].join(',') : prevKeys.join(',');
       const nextMatches = (Number(user.matches_played) || 0) + 1;
       const nextWins = (Number(user.wins) || 0) + (won ? 1 : 0);
       const nextHighRun = Math.max(Number(user.high_run) || 0, rawRun);
       const now = Date.now();
 
       this.sql.exec(
-        'UPDATE users SET matches_played = ?, wins = ?, high_run = ?, updated_at = ? WHERE id = ?',
+        'UPDATE users SET matches_played = ?, wins = ?, high_run = ?, recent_match_keys = ?, updated_at = ? WHERE id = ?',
         nextMatches,
         nextWins,
         nextHighRun,
+        nextKeys,
         now,
         user.id
       );
@@ -581,6 +934,7 @@ export class ProfileAuthStore {
         matches_played: nextMatches,
         wins: nextWins,
         high_run: nextHighRun,
+        recent_match_keys: nextKeys,
         updated_at: now,
       };
       const token = await issueSessionToken(updated.id, secret);
@@ -588,6 +942,7 @@ export class ProfileAuthStore {
         request,
         {
           ok: true,
+          authenticated: true,
           user: rowToDTO(updated),
           sessionToken: token,
         },
@@ -596,7 +951,7 @@ export class ProfileAuthStore {
       );
     }
 
-    // 4. POST /api/auth/google — verify Google ID token & upgrade/merge profile
+    // 6. POST /api/auth/google — verify Google ID token & load/create account
     if (pathname === '/api/auth/google' && request.method === 'POST') {
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
       const credential = String(body.credential ?? '').trim();
@@ -612,69 +967,33 @@ export class ProfileAuthStore {
         return this.authJsonResponse(request, { ok: false, error: msg }, 401);
       }
 
-      // Check current guest session if present so we can preserve custom name/champion/stats
-      const rawToken = extractRequestSessionToken(request);
-      let currentSessionUser: UserRow | null = null;
-      if (rawToken) {
-        const verifiedSession = await verifySessionToken(rawToken, secret);
-        if (verifiedSession) {
-          currentSessionUser = this.getUserById(verifiedSession.uid);
-        }
-      }
-
+      const currentSessionUser = await this.resolveAuthenticatedUser(request, secret);
       const existingGoogleUser = this.getUserByGoogleSub(verifiedGoogle.sub);
       const now = Date.now();
       let finalUser: UserRow;
 
       if (existingGoogleUser) {
-        // Merge any unlinked guest stats into the existing Google account once
-        let mergedMatches = Number(existingGoogleUser.matches_played) || 0;
-        let mergedWins = Number(existingGoogleUser.wins) || 0;
-        let mergedHighRun = Number(existingGoogleUser.high_run) || 0;
-
-        if (
-          currentSessionUser &&
-          currentSessionUser.id !== existingGoogleUser.id &&
-          currentSessionUser.auth_provider === 'guest'
-        ) {
-          mergedMatches += Number(currentSessionUser.matches_played) || 0;
-          mergedWins += Number(currentSessionUser.wins) || 0;
-          mergedHighRun = Math.max(mergedHighRun, Number(currentSessionUser.high_run) || 0);
-          this.sql.exec('DELETE FROM users WHERE id = ?', currentSessionUser.id);
-        }
-
         const nextAvatar = verifiedGoogle.picture || existingGoogleUser.avatar_url || '';
         const nextEmail = verifiedGoogle.email || existingGoogleUser.email || '';
-
         this.sql.exec(
-          `UPDATE users
-             SET email = ?, avatar_url = ?, matches_played = ?, wins = ?, high_run = ?, updated_at = ?
-           WHERE id = ?`,
+          `UPDATE users SET email = ?, avatar_url = ?, auth_provider = 'google', updated_at = ? WHERE id = ?`,
           nextEmail,
           nextAvatar,
-          mergedMatches,
-          mergedWins,
-          mergedHighRun,
           now,
           existingGoogleUser.id
         );
-
         finalUser = {
           ...existingGoogleUser,
           email: nextEmail,
           avatar_url: nextAvatar,
-          matches_played: mergedMatches,
-          wins: mergedWins,
-          high_run: mergedHighRun,
+          auth_provider: 'google',
           updated_at: now,
         };
       } else if (currentSessionUser && currentSessionUser.auth_provider === 'guest') {
-        // Upgrade current guest profile in-place to Google account
         const keepCustomName =
           currentSessionUser.display_name && currentSessionUser.display_name !== 'Cơ thủ'
             ? currentSessionUser.display_name
             : verifiedGoogle.name;
-
         this.sql.exec(
           `UPDATE users
              SET google_sub = ?, email = ?, display_name = ?, avatar_url = ?,
@@ -687,7 +1006,6 @@ export class ProfileAuthStore {
           now,
           currentSessionUser.id
         );
-
         finalUser = {
           ...currentSessionUser,
           google_sub: verifiedGoogle.sub,
@@ -698,7 +1016,6 @@ export class ProfileAuthStore {
           updated_at: now,
         };
       } else {
-        // Brand-new Google user (or switching directly from another Google user)
         const id = `u_${randomHex(12)}`;
         const seedChamp = sanitizeChampion(body.selectedChampion, 'braum');
         const seedName =
@@ -708,9 +1025,9 @@ export class ProfileAuthStore {
 
         this.sql.exec(
           `INSERT INTO users (
-            id, google_sub, email, display_name, avatar_url, selected_champion,
-            auth_provider, matches_played, wins, high_run, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, 'google', 0, 0, 0, ?, ?)`,
+            id, username, password_hash, google_sub, email, display_name, avatar_url,
+            selected_champion, auth_provider, matches_played, wins, high_run, created_at, updated_at
+          ) VALUES (?, NULL, '', ?, ?, ?, ?, ?, 'google', 0, 0, 0, ?, ?)`,
           id,
           verifiedGoogle.sub,
           verifiedGoogle.email,
@@ -723,6 +1040,8 @@ export class ProfileAuthStore {
 
         finalUser = {
           id,
+          username: null,
+          password_hash: '',
           google_sub: verifiedGoogle.sub,
           email: verifiedGoogle.email,
           display_name: seedName,
@@ -732,6 +1051,7 @@ export class ProfileAuthStore {
           matches_played: 0,
           wins: 0,
           high_run: 0,
+          recent_match_keys: '',
           created_at: now,
           updated_at: now,
         };
@@ -742,6 +1062,7 @@ export class ProfileAuthStore {
         request,
         {
           ok: true,
+          authenticated: true,
           user: rowToDTO(finalUser),
           sessionToken: token,
           googleClientId,
@@ -751,20 +1072,19 @@ export class ProfileAuthStore {
       );
     }
 
-    // 5. POST /api/auth/logout — issue clean guest session while preserving Google record in DB
+    // 7. POST /api/auth/logout — clear session cookie back to unauthenticated state
     if (pathname === '/api/auth/logout' && request.method === 'POST') {
-      const freshGuest = this.createGuestUser('Cơ thủ', 'braum');
-      const token = await issueSessionToken(freshGuest.id, secret);
       return this.authJsonResponse(
         request,
         {
           ok: true,
-          user: rowToDTO(freshGuest),
-          sessionToken: token,
+          authenticated: false,
+          user: null,
+          sessionToken: '',
           googleClientId,
         },
         200,
-        token
+        ''
       );
     }
 

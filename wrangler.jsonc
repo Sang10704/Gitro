@@ -1,5 +1,5 @@
 {
-  "name": "runeterra-billiards-3d",
+  "name": "gitro",
   "main": "worker/index.ts",
   "compatibility_date": "2026-03-01",
   "observability": {

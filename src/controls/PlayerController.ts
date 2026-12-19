@@ -2,7 +2,22 @@ import type { SoundEngine } from '../audio/SoundEngine';
 import { clampAvatarPosition } from '../physics/TableCollision';
 import type { BilliardsScene } from '../scene/BilliardsScene';
 import { isValidBallPlacement } from '../rules/GameRules';
-import type { BallState, CameraMode, TableSpec } from '../types/game';
+import { EMOTES, type BallState, type CameraMode, type EmoteId, type TableSpec } from '../types/game';
+
+export function detectDesktopPC(): boolean {
+  if (typeof window === 'undefined') return true;
+  const ua = navigator.userAgent || '';
+  if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) return false;
+  return window.matchMedia('(any-pointer: fine)').matches;
+}
+
+const FKEY_EMOTES: Record<string, EmoteId> = {
+  f1: EMOTES[0].id, // laugh
+  f2: EMOTES[1].id, // clap
+  f3: EMOTES[2].id, // jump
+  f4: EMOTES[3].id, // wave
+  f5: EMOTES[4].id, // flex
+};
 
 export interface PlayerControllerCallbacks {
   getBalls: () => BallState[];
@@ -12,10 +27,15 @@ export interface PlayerControllerCallbacks {
   canLocalAct: () => boolean;
   isBallInHand: () => boolean;
   isBehindHeadString: () => boolean;
+  isInMatch?: () => boolean;
+  isOverlayBlockingCamera?: () => boolean;
   onPlaceCueBall: (x: number, z: number) => void;
   onToggleLookAround: () => void;
   onChalkShortcut: () => void;
   onQuickShoot: () => void;
+  onToggleEscapeMenu?: () => void;
+  onOpenEscapeMenu?: () => void;
+  onQuickEmote?: (emoteId: EmoteId) => void;
   onAimInput?: () => void;
   onHudDirty: () => void;
 }
@@ -23,6 +43,10 @@ export interface PlayerControllerCallbacks {
 export class PlayerController {
   cameraMode: CameraMode = 'walk';
   thirdPerson = false;
+  isDesktop = detectDesktopPC();
+  /** When false on PC, mouse cursor is hidden/locked for instant camera & aim control. Press C to toggle. */
+  cursorUnlocked = false;
+
   walkX = -2.14;
   walkZ = 1.35;
   walkYaw = Math.atan2(-2.14, 1.35);
@@ -36,10 +60,14 @@ export class PlayerController {
   fineAim = false;
   crouchedLow = false;
   peekUp = false;
-  selectedPower = 0.55; // 0.05..1.0 simple manual power setting
-  pullbackNorm = 0;     // 0..1 visual pullback during stroke
+  selectedPower = 0.05; // 0.05..1.0 hold-to-charge power
+  pullbackNorm = 0;     // 0..1 visual pullback during charge/stroke
+  isChargingPower = false;
+  onChargeVisualUpdate: ((power: number, charging: boolean) => void) | null = null;
+  private chargeElapsed = 0;
+  private lockedMouseCharging = false;
 
-  // Virtual joystick input (-1..1) from HUD
+  // Virtual joystick input (-1..1) from HUD (mobile/touch only)
   joyX = 0;
   joyY = 0;
 
@@ -52,6 +80,8 @@ export class PlayerController {
   private dragStartY = 0;
   private dragMoved = false;
   private activePointerId: number | null = null;
+  private intentionalPointerUnlock = false;
+  private lastPointerLockEscAt = 0;
 
   private canvas: HTMLCanvasElement;
   private scene: BilliardsScene;
@@ -75,6 +105,8 @@ export class PlayerController {
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.onWindowBlur);
+    document.addEventListener('pointerlockchange', this.onPointerLockChange);
+    window.addEventListener('mousemove', this.onRawMouseMove);
     this.canvas.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointermove', this.onPointerMove);
     window.addEventListener('pointerup', this.onPointerUp);
@@ -87,6 +119,8 @@ export class PlayerController {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onWindowBlur);
+    document.removeEventListener('pointerlockchange', this.onPointerLockChange);
+    window.removeEventListener('mousemove', this.onRawMouseMove);
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
@@ -94,11 +128,117 @@ export class PlayerController {
     this.canvas.removeEventListener('wheel', this.onWheel);
   }
 
-  exitPointerLock() {
-    if (document.pointerLockElement === this.canvas) {
-      document.exitPointerLock?.();
+  private shouldCaptureDesktopCamera(): boolean {
+    if (!this.isDesktop || this.cursorUnlocked) return false;
+    if (this.cb.isInMatch && !this.cb.isInMatch()) return false;
+    if (this.cb.isOverlayBlockingCamera?.()) return false;
+    if (this.cb.isBallInHand() && this.cb.canLocalAct()) return false;
+    return true;
+  }
+
+  requestCameraPointerLock() {
+    if (!this.shouldCaptureDesktopCamera()) {
+      this.syncCanvasCursorStyle();
+      return;
+    }
+    this.syncCanvasCursorStyle();
+    if (document.pointerLockElement === this.canvas) return;
+    try {
+      const res = this.canvas.requestPointerLock?.() as unknown as Promise<void> | undefined;
+      res?.catch?.(() => {});
+    } catch {
+      // Browser requires user gesture; cursor:none fallback + next click/key locks immediately
     }
   }
+
+  exitPointerLock() {
+    this.intentionalPointerUnlock = true;
+    if (document.pointerLockElement === this.canvas) {
+      try {
+        document.exitPointerLock?.();
+      } catch {
+        // ignore
+      }
+    }
+    this.canvas.style.cursor = '';
+  }
+
+  syncPointerLockState() {
+    if (this.shouldCaptureDesktopCamera()) {
+      this.syncCanvasCursorStyle();
+    } else {
+      if (document.pointerLockElement === this.canvas) {
+        this.intentionalPointerUnlock = true;
+        try {
+          document.exitPointerLock?.();
+        } catch {
+          // ignore
+        }
+      }
+      this.canvas.style.cursor = '';
+    }
+  }
+
+  private syncCanvasCursorStyle() {
+    if (this.shouldCaptureDesktopCamera()) {
+      this.canvas.style.cursor = 'none';
+    } else {
+      this.canvas.style.cursor = '';
+    }
+  }
+
+  setCursorUnlocked(unlocked: boolean, fromUserGesture = false) {
+    this.cursorUnlocked = unlocked;
+    if (unlocked) {
+      if (this.lockedMouseCharging) {
+        this.lockedMouseCharging = false;
+        this.cancelPowerCharge();
+      }
+      this.exitPointerLock();
+    } else if (fromUserGesture) {
+      this.requestCameraPointerLock();
+    } else {
+      this.syncCanvasCursorStyle();
+    }
+    this.cb.onHudDirty();
+  }
+
+  private onPointerLockChange = () => {
+    const locked = document.pointerLockElement === this.canvas;
+    if (locked) {
+      this.intentionalPointerUnlock = false;
+      this.syncCanvasCursorStyle();
+      return;
+    }
+
+    if (this.lockedMouseCharging) {
+      this.lockedMouseCharging = false;
+      this.cancelPowerCharge();
+    }
+    this.draggingCanvas = false;
+    this.activePointerId = null;
+
+    const wasIntentional = this.intentionalPointerUnlock;
+    this.intentionalPointerUnlock = false;
+
+    // If pointer lock exited unexpectedly while in an active match and tab is visible,
+    // the player pressed Esc (browsers consume Esc to release pointer lock) -> open Settings menu!
+    if (
+      !wasIntentional &&
+      this.isDesktop &&
+      !this.cursorUnlocked &&
+      !document.hidden &&
+      (this.cb.isInMatch ? this.cb.isInMatch() : true) &&
+      !this.cb.isOverlayBlockingCamera?.()
+    ) {
+      this.lastPointerLockEscAt = performance.now();
+      this.canvas.style.cursor = '';
+      this.cb.onOpenEscapeMenu?.();
+      return;
+    }
+
+    this.syncCanvasCursorStyle();
+  };
 
   clearMovementInputs() {
     for (const k of ['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright']) {
@@ -107,9 +247,44 @@ export class PlayerController {
     this.joyX = 0;
     this.joyY = 0;
     this.walkSpeed = 0;
+    this.draggingCanvas = false;
+    this.activePointerId = null;
+    this.lockedMouseCharging = false;
+    this.cancelPowerCharge();
+  }
+
+  startPowerCharge() {
+    if (this.cameraMode === 'walk' || !this.cb.canLocalAct() || this.cb.isBallInHand()) return;
+    this.sound.unlock();
+    this.cb.onAimInput?.();
+    this.isChargingPower = true;
+    this.chargeElapsed = 0;
+    this.selectedPower = 0.05;
+    this.pullbackNorm = 0.05 * 0.85;
+    this.onChargeVisualUpdate?.(this.selectedPower, true);
+  }
+
+  releasePowerCharge(): number | null {
+    if (!this.isChargingPower) return null;
+    const firedPower = Math.max(0.05, Math.min(1.0, this.selectedPower));
+    this.isChargingPower = false;
+    this.chargeElapsed = 0;
+    this.selectedPower = firedPower;
+    this.pullbackNorm = 0;
+    this.onChargeVisualUpdate?.(0.05, false);
+    return firedPower;
+  }
+
+  cancelPowerCharge() {
+    if (!this.isChargingPower) return;
+    this.isChargingPower = false;
+    this.chargeElapsed = 0;
+    this.pullbackNorm = 0;
+    this.onChargeVisualUpdate?.(0.05, false);
   }
 
   private onWindowBlur = () => {
+    this.intentionalPointerUnlock = true;
     this.clearMovementInputs();
   };
 
@@ -121,8 +296,8 @@ export class PlayerController {
       this.walkSpeed = 0;
     } else {
       this.clearMovementInputs();
-      this.exitPointerLock();
     }
+    this.syncPointerLockState();
     this.cb.onHudDirty();
   }
 
@@ -137,6 +312,30 @@ export class PlayerController {
     this.walkSpeed = 0;
   }
 
+  private applyCameraDelta(dx: number, dy: number, sensitivityScale = 1.0) {
+    if (this.cameraMode === 'walk') {
+      this.walkYaw -= dx * 0.005 * sensitivityScale;
+      this.walkPitch = Math.max(-0.75, Math.min(0.45, this.walkPitch - dy * 0.0035 * sensitivityScale));
+    } else if (this.cb.canLocalAct() && !this.cb.isBallInHand()) {
+      this.cb.onAimInput?.();
+      const mult = (this.fineAim ? 0.0014 : 0.0052) * sensitivityScale;
+      this.aimAngle += dx * mult;
+      if (Math.abs(dy) > Math.abs(dx) * 0.32 || this.elevationDeg > 6) {
+        this.elevationDeg = Math.max(4, Math.min(65, this.elevationDeg + dy * 0.25 * sensitivityScale));
+      }
+    }
+  }
+
+  private onRawMouseMove = (e: MouseEvent) => {
+    if (document.pointerLockElement !== this.canvas) return;
+    if (this.cb.isInMatch && !this.cb.isInMatch()) return;
+    if (this.cb.isOverlayBlockingCamera?.()) return;
+    const mx = e.movementX || 0;
+    const my = e.movementY || 0;
+    if (mx === 0 && my === 0) return;
+    this.applyCameraDelta(mx, my, 0.52);
+  };
+
   private onKeyDown = (e: KeyboardEvent) => {
     const target = e.target;
     if (
@@ -145,20 +344,48 @@ export class PlayerController {
     ) {
       return;
     }
+
+    const inMatch = this.cb.isInMatch ? this.cb.isInMatch() : true;
     const k = e.key.toLowerCase();
+
+    // Esc toggles in-match Settings dialog (debounced against pointerlockchange auto-open)
+    if (e.key === 'Escape' && inMatch) {
+      if (performance.now() - this.lastPointerLockEscAt > 180) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.cb.onToggleEscapeMenu?.();
+      }
+      return;
+    }
+
+    // F1 - F5 quick emotes on PC
+    if (inMatch && !e.ctrlKey && !e.altKey && !e.metaKey && k in FKEY_EMOTES) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat && !this.cb.isOverlayBlockingCamera?.()) {
+        this.cb.onQuickEmote?.(FKEY_EMOTES[k]);
+      }
+      return;
+    }
+
+    if (!inMatch) return;
     this.keys.add(k);
 
-    if (k === 'f') {
-      if (this.cb.canLocalAct()) {
-        this.cb.onToggleLookAround();
+    if (k === 'c' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      if (!e.repeat && this.isDesktop && !this.cb.isOverlayBlockingCamera?.()) {
+        e.preventDefault();
+        this.setCursorUnlocked(!this.cursorUnlocked, true);
       }
-    } else if (k === 'v') {
-      this.thirdPerson = !this.thirdPerson;
-      this.cb.onHudDirty();
-    } else if (k === 'c') {
-      this.cb.onAimInput?.();
-      this.crouchedLow = !this.crouchedLow;
-      this.cb.onHudDirty();
+    } else if (k === 'f' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      if (!e.repeat && this.cb.canLocalAct() && !this.cb.isOverlayBlockingCamera?.()) {
+        this.cb.onToggleLookAround();
+        if (!this.cursorUnlocked) this.requestCameraPointerLock();
+      }
+    } else if (k === 'v' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      if (!e.repeat) {
+        this.thirdPerson = !this.thirdPerson;
+        this.cb.onHudDirty();
+      }
     } else if (k === 'q') {
       this.cb.onAimInput?.();
       this.peekUp = true;
@@ -168,12 +395,18 @@ export class PlayerController {
       this.fineAim = true;
       this.cb.onHudDirty();
     } else if (e.code === 'Space') {
-      if (this.cameraMode !== 'walk' && this.cb.canLocalAct() && !this.cb.isBallInHand()) {
+      if (
+        this.cameraMode !== 'walk' &&
+        this.cb.canLocalAct() &&
+        !this.cb.isBallInHand() &&
+        !this.cb.isOverlayBlockingCamera?.()
+      ) {
         e.preventDefault();
         e.stopPropagation();
         (document.activeElement as HTMLElement | null)?.blur?.();
-        this.cb.onAimInput?.();
-        this.cb.onQuickShoot();
+        if (!e.repeat && !this.isChargingPower) {
+          this.startPowerCharge();
+        }
       }
     }
   };
@@ -185,6 +418,13 @@ export class PlayerController {
     if (k === 'shift') {
       this.fineAim = false;
       this.cb.onHudDirty();
+    }
+    if (e.code === 'Space' && this.isChargingPower) {
+      e.preventDefault();
+      const fired = this.releasePowerCharge();
+      if (fired !== null && this.cameraMode !== 'walk' && this.cb.canLocalAct() && !this.cb.isBallInHand()) {
+        this.cb.onQuickShoot();
+      }
     }
   };
 
@@ -207,6 +447,28 @@ export class PlayerController {
 
   private onPointerDown = (e: PointerEvent) => {
     this.sound.unlock();
+    if (e.pointerType === 'touch' && this.isDesktop) {
+      this.isDesktop = false;
+      this.cb.onHudDirty();
+    }
+
+    // On PC with cursor hidden/locked: clicking canvas ensures pointer lock is active,
+    // and holding Left Mouse Button in aim mode charges & shoots directly!
+    if (this.isDesktop && !this.cursorUnlocked && !(this.cb.isBallInHand() && this.cb.canLocalAct())) {
+      this.requestCameraPointerLock();
+      if (
+        e.button === 0 &&
+        document.pointerLockElement === this.canvas &&
+        this.cameraMode !== 'walk' &&
+        this.cb.canLocalAct() &&
+        !this.isChargingPower
+      ) {
+        this.lockedMouseCharging = true;
+        this.startPowerCharge();
+      }
+      return;
+    }
+
     if (this.activePointerId !== null) return;
     this.activePointerId = e.pointerId;
     this.draggingCanvas = true;
@@ -222,6 +484,8 @@ export class PlayerController {
   };
 
   private onPointerMove = (e: PointerEvent) => {
+    if (document.pointerLockElement === this.canvas) return;
+
     if (this.cb.isBallInHand() && this.cb.canLocalAct() && !this.draggingCanvas) {
       this.updateBallPlacementPreview(e.clientX, e.clientY);
     }
@@ -241,21 +505,22 @@ export class PlayerController {
       return;
     }
 
-    if (this.cameraMode === 'walk') {
-      // Smooth manual orbit look around walking character (never snaps!)
-      this.walkYaw -= dx * 0.005;
-      this.walkPitch = Math.max(-0.75, Math.min(0.45, this.walkPitch - dy * 0.0035));
-    } else if (this.cb.canLocalAct()) {
-      this.cb.onAimInput?.();
-      const mult = this.fineAim ? 0.0014 : 0.0052;
-      this.aimAngle += dx * mult;
-    }
+    this.applyCameraDelta(dx, dy, 1.0);
 
     this.dragStartX = e.clientX;
     this.dragStartY = e.clientY;
   };
 
   private onPointerUp = (e: PointerEvent) => {
+    if (this.lockedMouseCharging && e.button === 0) {
+      this.lockedMouseCharging = false;
+      const fired = this.releasePowerCharge();
+      if (fired !== null && this.cameraMode !== 'walk' && this.cb.canLocalAct() && !this.cb.isBallInHand()) {
+        this.cb.onQuickShoot();
+      }
+      return;
+    }
+
     if (e.pointerId !== this.activePointerId) return;
     const wasTap = !this.dragMoved;
     this.draggingCanvas = false;
@@ -263,12 +528,15 @@ export class PlayerController {
 
     if (!wasTap) return;
 
-    // Only tap-place when Ball-in-Hand is active (ZERO unexpected mode jumps on tap!)
+    // Tap-place when Ball-in-Hand is active, then re-lock camera pointer on PC if cursorUnlocked === false
     if (this.cb.isBallInHand() && this.cb.canLocalAct()) {
       this.updateBallPlacementPreview(e.clientX, e.clientY);
       if (this.placementPreview?.valid) {
         this.cb.onPlaceCueBall(this.placementPreview.x, this.placementPreview.z);
         this.placementPreview = null;
+        if (this.isDesktop && !this.cursorUnlocked) {
+          this.requestCameraPointerLock();
+        }
       }
     }
   };
@@ -341,8 +609,32 @@ export class PlayerController {
       return;
     }
 
-    // Manual keyboard fine aim rotation in first-person aim mode
+    // Manual keyboard fine aim rotation & cue elevation + hold-to-charge update
     if (this.cb.canLocalAct()) {
+      if (this.isChargingPower) {
+        if (this.cb.isBallInHand()) {
+          this.cancelPowerCharge();
+        } else {
+          this.chargeElapsed += dt;
+          const upDur = 1.25;
+          const peakHold = 0.2;
+          const downDur = 1.25;
+          const cycle = upDur + peakHold + downDur;
+          const t = this.chargeElapsed % cycle;
+          let norm = 0;
+          if (t <= upDur) {
+            norm = t / upDur;
+          } else if (t <= upDur + peakHold) {
+            norm = 1;
+          } else {
+            norm = 1 - (t - upDur - peakHold) / downDur;
+          }
+          this.selectedPower = 0.05 + Math.max(0, Math.min(1, norm)) * 0.95;
+          this.pullbackNorm = this.selectedPower * 0.85;
+          this.onChargeVisualUpdate?.(this.selectedPower, true);
+        }
+      }
+
       const rotSpeed = this.fineAim ? 0.35 : 1.25;
       if (this.keys.has('a') || this.keys.has('arrowleft')) {
         this.cb.onAimInput?.();
@@ -352,6 +644,16 @@ export class PlayerController {
         this.cb.onAimInput?.();
         this.aimAngle += rotSpeed * dt;
       }
+      if (this.keys.has('s') || this.keys.has('arrowdown')) {
+        this.cb.onAimInput?.();
+        this.elevationDeg = Math.min(65, this.elevationDeg + 36 * dt);
+      }
+      if (this.keys.has('w') || this.keys.has('arrowup')) {
+        this.cb.onAimInput?.();
+        this.elevationDeg = Math.max(4, this.elevationDeg - 36 * dt);
+      }
+    } else if (this.isChargingPower) {
+      this.cancelPowerCharge();
     }
   }
 }

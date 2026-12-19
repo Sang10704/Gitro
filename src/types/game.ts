@@ -4,8 +4,19 @@ export type AIDifficulty = 'easy' | 'medium' | 'pro';
 export type AssistLevel = 'full' | 'short' | 'realistic';
 export type StrokeStyle = 'pullRelease' | 'realStroke';
 export type CameraMode = 'walk' | 'aim';
-export type ChampionId = 'braum' | 'ekko' | 'masteryi' | 'nasus';
+export type ChampionId = 'braum' | 'ekko' | 'masteryi' | 'nasus' | 'spiderman' | 'naruto';
 export type EmoteId = 'laugh' | 'clap' | 'jump' | 'wave' | 'flex' | 'shrug';
+
+const ADMIN_ALIASES = new Set(['cần thơ', 'can tho', 'cantho', 'can_tho', 'can-tho']);
+
+export function isAdminAccount(name?: string | null, username?: string | null): boolean {
+  for (const raw of [name, username]) {
+    if (!raw) continue;
+    const norm = String(raw).normalize('NFC').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (ADMIN_ALIASES.has(norm)) return true;
+  }
+  return false;
+}
 
 export interface EmoteDef {
   id: EmoteId;
@@ -104,6 +115,40 @@ export const CHAMPIONS: Record<ChampionId, ChampionInfo> = {
     facingYawOffset: Math.PI,
     hasSkeleton: true,
   },
+  spiderman: {
+    id: 'spiderman',
+    name: 'Spider-Man',
+    title: 'Người Nhện Vũ Trụ',
+    region: 'Queens',
+    accentColor: '#ef4444',
+    badgeText: 'Phản xạ & Cắt góc',
+    tagline: 'Thăng bằng linh hoạt quanh bàn, xử lý các thế bi sát băng và góc hẹp.',
+    heightMeters: 1.56,
+    eyeHeight: 1.42,
+    modelPath: './assets/mixamo-champions/spiderman.glb',
+    cueHandOffset: { x: 0.24, y: 0.88, z: 0.20 },
+    scaleFactor: 1.0,
+    facingYawOffset: Math.PI,
+    hasSkeleton: true,
+    isNativeMixamo: true,
+  },
+  naruto: {
+    id: 'naruto',
+    name: 'Naruto',
+    title: 'Ninja Làng Lá',
+    region: 'Konoha',
+    accentColor: '#fb923c',
+    badgeText: 'Tấn công trực diện',
+    tagline: 'Nhịp ra cơ dứt khoát, ưu tiên các đường bi tấn công mở bàn nhanh.',
+    heightMeters: 1.58,
+    eyeHeight: 1.40,
+    modelPath: './assets/mixamo-champions/naruto.glb',
+    cueHandOffset: { x: 0.22, y: 0.86, z: 0.20 },
+    scaleFactor: 1.0,
+    facingYawOffset: Math.PI,
+    hasSkeleton: true,
+    isNativeMixamo: true,
+  },
 };
 
 export type BallKind = 'cue' | 'solid' | 'stripe' | 'eight' | 'caromWhite' | 'caromYellow' | 'caromRed';
@@ -134,6 +179,7 @@ export interface BallState {
   pocketed: boolean;
   pocketIndex: number; // -1 if on table
   inAir: boolean;
+  offTable?: boolean;
 }
 
 export interface PocketDef {
@@ -192,6 +238,8 @@ export interface ShotOutcome {
   allCushionEvents: CushionEvent[];
   pottedBallIds: number[];
   cueScratched: boolean;
+  jumpedOffBallIds?: number[];
+  cueJumpedOff?: boolean;
   miscued: boolean;
   anyRailAfterContact: boolean;
   duration: number;
@@ -208,6 +256,7 @@ export interface PlayerProfile {
   currentRun: number;
   poolGroup: 'none' | 'solid' | 'stripe';
   fouls: number;
+  pottedBalls?: number[];
 }
 
 export interface BalklineZoneState {
@@ -263,10 +312,18 @@ export interface Seat {
   champion: ChampionId;
   ready: boolean;
 }
+export interface SpectatorProfile {
+  id: string;
+  name: string;
+  champion: ChampionId;
+}
 export interface TableState {
   type: 'table_state';
   seat: number;
+  spectator?: boolean;
+  spectatorId?: string;
   seats: Seat[];
+  spectators?: SpectatorProfile[];
   room: RoomListing;
 }
 
@@ -297,6 +354,7 @@ export interface RoomListing {
   status: 'waiting' | 'playing';
   players: number;
   maxPlayers: number;
+  spectators?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -338,7 +396,7 @@ export type LiveBallTuple = [
 ];
 
 export type NetPacket =
-  | { type: 'lobby_emote'; emoteId: EmoteId; senderSeat?: number }
+  | { type: 'lobby_emote'; emoteId: EmoteId; senderSeat?: number; spectatorId?: string }
   | TableState
   | { type: 'table_settings'; gameMode: GameMode; maxPlayers: number; assistLevel: AssistLevel; targetScore: number }
   | { type: 'return_table' }
@@ -347,14 +405,16 @@ export type NetPacket =
   | { type: 'guest_pick'; champion: ChampionId; name: string; ready: boolean }
   | { type: 'room_rejected'; reason: string }
   | { type: 'start_match'; config: MatchConfig; balls: BallState[] }
-  | { type: 'avatar_state'; senderSeat?: number; state: RemoteAvatarState }
+  | { type: 'avatar_state'; senderSeat?: number; spectatorId?: string; state: RemoteAvatarState }
   | { type: 'take_shot'; shotId: number; strikeAtMs: number; shooterIndex: number; params: ShotParams; ballsBefore: BallState[] }
   | { type: 'live_balls'; shotId: number; tick: number; seq: number; balls: LiveBallTuple[]; liveCueCushions: number; liveHitBalls: number[] }
-  | { type: 'place_cue_ball'; x: number; z: number }
-  | { type: 'sync_after_shot'; shotId: number; totalTicks: number; balls: BallState[]; match: MatchState }
-  | { type: 'match_resync'; config: MatchConfig; balls: BallState[]; match: MatchState | null; turn?: number }
+  | { type: 'place_cue_ball'; x: number; z: number; cueBallId?: number }
+  | { type: 'sync_after_shot'; shotId: number; totalTicks: number; balls: BallState[]; match: MatchState; shotClockSec?: number }
+  | { type: 'match_resync'; config: MatchConfig; balls: BallState[]; match: MatchState | null; turn?: number; shotClockSec?: number }
+  | { type: 'request_resync'; requesterSeat?: number }
+  | { type: 'shot_rejected'; turn?: number; busy?: boolean }
   | { type: 'rematch'; config: MatchConfig; balls: BallState[] }
   | { type: 'rematch_request'; senderSeat?: number }
   | { type: 'shot_clock_extend'; seat?: number }
   | { type: 'chat_ping'; text: string; sender?: string }
-  | { type: 'emote'; emoteId: EmoteId; senderSeat?: number };
+  | { type: 'emote'; emoteId: EmoteId; senderSeat?: number; spectatorId?: string; senderName?: string };

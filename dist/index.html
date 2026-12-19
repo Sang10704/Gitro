@@ -6,27 +6,30 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
-    <meta name="theme-color" content="#09090b" />
+    <meta name="theme-color" content="#061113" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="BIDA 3D" />
+    <meta name="apple-mobile-web-app-title" content="Gitro" />
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
-    <title>BIDA 3D</title>
+    <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+    <title>Gitro</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap"
       rel="stylesheet"
     />
-    <script type="module" crossorigin src="./_immutable/index-CgpED4vG.js"></script>
-    <link rel="modulepreload" crossorigin href="./_immutable/three-CBiY_XDl.js">
-    <link rel="stylesheet" crossorigin href="./_immutable/index-CrNHRedY.css">
+    <script type="module" crossorigin src="./_immutable/index-Dsjkz5dx.js"></script>
+    <link rel="modulepreload" crossorigin href="./_immutable/three-DCSJrV-H.js">
+    <link rel="stylesheet" crossorigin href="./_immutable/index-ZGp79mCN.css">
   </head>
   <body>
     <div id="app">
-      <canvas id="game-canvas" aria-label="Bàn bida 3D tương tác"></canvas>
+      <canvas id="game-canvas" aria-label="Bàn bida 3D Gitro"></canvas>
       <div id="hud-root"></div>
       <div id="menu-root"></div>
       <div
@@ -34,33 +37,67 @@
         class="rotate-overlay"
         role="alert"
         aria-live="assertive"
-        aria-label="Yêu cầu xoay ngang điện thoại"
+        aria-label="Yêu cầu xoay ngang màn hình"
       >
         <div class="rotate-stage" aria-hidden="true">
-          <svg class="rotate-arc" viewBox="0 0 120 120" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <!-- Target horizontal frame guide -->
+          <div class="rotate-target-frame"></div>
+
+          <!-- Directional rotation arcs -->
+          <svg class="rotate-arc" viewBox="0 0 160 160" fill="none" xmlns="http://www.w3.org/2000/svg">
             <path
-              d="M 41 18 A 46 46 0 0 0 15 52"
-              stroke="#ffffff"
-              stroke-width="2.5"
+              d="M 56 20 A 62 62 0 0 0 18 68"
+              stroke="#f4d395"
+              stroke-width="2.4"
               stroke-linecap="round"
-              stroke-dasharray="4 4"
+              stroke-dasharray="5 5"
             />
             <path
-              d="M 10 43 L 15 52 L 23 46"
-              stroke="#ffffff"
-              stroke-width="2.5"
+              d="M 12 58 L 18 69 L 28 62"
+              stroke="#f4d395"
+              stroke-width="2.4"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <path
+              d="M 104 140 A 62 62 0 0 0 142 92"
+              stroke="#f4d395"
+              stroke-opacity="0.55"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-dasharray="5 5"
+            />
+            <path
+              d="M 148 102 L 142 91 L 132 98"
+              stroke="#f4d395"
+              stroke-opacity="0.55"
+              stroke-width="2.2"
               stroke-linecap="round"
               stroke-linejoin="round"
             />
           </svg>
-          <svg class="rotate-phone" viewBox="0 0 64 108" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <rect x="4" y="4" width="56" height="100" rx="10" stroke="#ffffff" stroke-width="4" />
-            <line x1="24" y1="14" x2="40" y2="14" stroke="#ffffff" stroke-width="3" stroke-linecap="round" />
-            <line x1="22" y1="94" x2="42" y2="94" stroke="#ffffff" stroke-width="3" stroke-linecap="round" />
+
+          <!-- Animated rotating device with horizontal-infinity 8-ball emblem -->
+          <svg class="rotate-phone" viewBox="0 0 76 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <rect x="5" y="5" width="66" height="118" rx="13" fill="#091619" stroke="#fff9ed" stroke-width="3.5" />
+            <line x1="29" y1="14" x2="47" y2="14" stroke="#f4d395" stroke-opacity="0.7" stroke-width="2.6" stroke-linecap="round" />
+            <g transform="translate(38 64) rotate(90)">
+              <circle r="17" fill="#0e1316" stroke="#f4d395" stroke-width="1.6" />
+              <circle r="9.8" fill="#faf6ec" />
+              <path
+                d="M 0 0 C 1.8 -2.8, 4.4 -3.6, 6.2 -2.6 C 8 -1.6, 8 1.6, 6.2 2.6 C 4.4 3.6, 1.8 2.8, 0 0 C -1.8 -2.8, -4.4 -3.6, -6.2 -2.6 C -8 -1.6, -8 1.6, -6.2 2.6 C -4.4 3.6, -1.8 2.8, 0 0 Z"
+                fill="none"
+                stroke="#0b0f12"
+                stroke-width="2.1"
+                stroke-linecap="round"
+              />
+            </g>
+            <line x1="26" y1="113" x2="50" y2="113" stroke="#fff9ed" stroke-opacity="0.45" stroke-width="2.4" stroke-linecap="round" />
           </svg>
         </div>
+        <span class="rotate-kicker">CHẾ ĐỘ MÀN HÌNH NGANG</span>
         <h2 class="rotate-title">Vui lòng xoay ngang điện thoại</h2>
-        <p class="rotate-sub">Xoay ngang màn hình để quan sát trọn bàn bida và điều khiển cơ chính xác hơn.</p>
+        <p class="rotate-sub">Giao diện dọc không được hỗ trợ. Hãy xoay ngang thiết bị hoặc mở rộng chiều ngang cửa sổ để tiếp tục.</p>
       </div>
     </div>
   </body>

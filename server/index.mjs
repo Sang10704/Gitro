@@ -1,5 +1,22 @@
 import * as table from './table.mjs';
-import { handleAuthOrProfileApi } from './profileStore.mjs';
+import {
+  MAX_CONCURRENT_ACCOUNTS_PER_IP,
+  MAX_CONCURRENT_SOCKETS_PER_IP,
+  RANK_MIN_MATCH_DURATION_MS,
+  RANK_MIN_VALID_SHOTS,
+  isAllowedHttpOrigin,
+  isReservedAdminDisplayName,
+} from './rankRules.mjs';
+import {
+  extractHttpClientIp,
+  getUserSummaryForQueue,
+  handleAuthOrProfileApi,
+  inspectNetwork,
+  resolveWsAuthUser,
+  settleCasualMatch,
+  settleRankedMatch,
+  touchUserNetwork,
+} from './profileStore.mjs';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -13,11 +30,14 @@ const PORT = Number(process.env.PORT || 4173);
 const HOST = process.env.HOST || '0.0.0.0';
 
 const ROOM_IDLE_TTL_MS = 60_000;
+const HOST_SOLO_WAITING_GRACE_MS = 15_000;
 const HOST_WAITING_GRACE_MS = 35_000;
 const HOST_PLAYING_GRACE_MS = 25_000;
 const GUEST_WAITING_GRACE_MS = 15_000;
 const GUEST_PLAYING_GRACE_MS = 25_000;
 const LOBBY_HIDE_DISCONNECTED_HOST_MS = 12_000;
+const WAITING_ROOM_MAX_IDLE_MS = 8 * 60_000;
+const PLAYING_ROOM_MAX_IDLE_MS = 15 * 60_000;
 const MAX_WS_PAYLOAD_BYTES = 65_536; // 64 KB safety cap
 const WS_RATE_LIMIT_PER_SEC = 90;
 const VERIFY_MAX_FAILURES = 5;
@@ -134,6 +154,7 @@ function toPublicRoom(r) {
     guestName: r.guestName || undefined,
     guestChampion: r.guestChampion || undefined,
     gameMode: r.gameMode,
+    mapId: table.validMap(r.mapId),
     assistLevel: r.assistLevel,
     targetScore: r.targetScore,
     isPublic: Boolean(r.isPublic),
@@ -142,9 +163,427 @@ function toPublicRoom(r) {
     players: r.seats?.length ?? effectivePlayers,
     maxPlayers: r.maxPlayers ?? 2,
     spectators: r.spectators?.length ?? 0,
+    isRanked: Boolean(r.isRanked),
+    teamSize: r.teamSize === 2 ? 2 : 1,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
+}
+
+const rankQueues = { '1v1': [], '2v2': [] };
+const rankParties = new Map();
+
+function canOpposeInRank(teamA, teamB) {
+  const allowSameIp = process.env.ALLOW_SAME_IP_RANK === '1';
+  const uidsA = new Set(teamA.map((m) => m.uid).filter(Boolean));
+  for (const m of teamB) {
+    if (m.uid && uidsA.has(m.uid)) return false;
+  }
+  if (allowSameIp) return true;
+  const netsA = new Set(
+    teamA.map((m) => String(m.ipHash || '')).filter((t) => Boolean(t && t !== 'loopback'))
+  );
+  if (netsA.size === 0) return true;
+  for (const m of teamB) {
+    const t = String(m.ipHash || '');
+    if (t && t !== 'loopback' && netsA.has(t)) return false;
+  }
+  return true;
+}
+
+function pickTeamsFor2v2(units) {
+  const duos = [];
+  const solos = [];
+  for (let i = 0; i < units.length; i++) {
+    if (units[i].members.length === 2) duos.push(i);
+    else if (units[i].members.length === 1) solos.push(i);
+  }
+  for (let a = 0; a < duos.length; a++) {
+    for (let b = a + 1; b < duos.length; b++) {
+      const tA = [...units[duos[a]].members];
+      const tB = [...units[duos[b]].members];
+      if (canOpposeInRank(tA, tB)) {
+        return { used: [duos[a], duos[b]], teamA: tA, teamB: tB };
+      }
+    }
+  }
+  for (const d of duos) {
+    const tA = [...units[d].members];
+    for (let s1 = 0; s1 < solos.length; s1++) {
+      for (let s2 = s1 + 1; s2 < solos.length; s2++) {
+        const tB = [units[solos[s1]].members[0], units[solos[s2]].members[0]];
+        if (tB[0].uid !== tB[1].uid && canOpposeInRank(tA, tB)) {
+          return { used: [d, solos[s1], solos[s2]], teamA: tA, teamB: tB };
+        }
+      }
+    }
+  }
+  if (solos.length >= 4) {
+    for (let i = 0; i < solos.length; i++) {
+      for (let j = i + 1; j < solos.length; j++) {
+        const tA = [units[solos[i]].members[0], units[solos[j]].members[0]];
+        if (tA[0].uid === tA[1].uid) continue;
+        const rem = solos.filter((_, idx) => idx !== i && idx !== j);
+        for (let k = 0; k < rem.length; k++) {
+          for (let l = k + 1; l < rem.length; l++) {
+            const tB = [units[rem[k]].members[0], units[rem[l]].members[0]];
+            if (tB[0].uid !== tB[1].uid && canOpposeInRank(tA, tB)) {
+              return { used: [solos[i], solos[j], rem[k], rem[l]], teamA: tA, teamB: tB };
+            }
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function serializeRankParty(party) {
+  return {
+    code: party.code,
+    members: party.members.map((m, idx) => ({
+      uid: m.uid,
+      displayName: m.displayName,
+      champion: m.champion,
+      rankPoints: m.rankPoints,
+      isLeader: idx === 0,
+    })),
+  };
+}
+
+function broadcastRankPartyState(party) {
+  const payload = { __sys: 'rank_party_state', party: serializeRankParty(party) };
+  for (const m of party.members) {
+    if (!m.socket.destroyed) sendWsJSON(m.socket, payload);
+  }
+}
+
+function findRankPartyBySocketOrUid(sock, uid) {
+  for (const party of rankParties.values()) {
+    if (party.members.some((m) => (sock && m.socket === sock) || (uid && m.uid === uid))) {
+      return party;
+    }
+  }
+  return null;
+}
+
+function countQueuedPlayers(mode) {
+  let total = 0;
+  for (const u of rankQueues[mode]) total += u.members.length;
+  return total;
+}
+
+function removePartyFromRankQueues(partyCode) {
+  if (!partyCode) return;
+  const removed = [];
+  rankQueues['2v2'] = rankQueues['2v2'].filter((u) => {
+    if (u.partyCode === partyCode) {
+      removed.push(u);
+      return false;
+    }
+    return true;
+  });
+  if (removed.length > 0) {
+    for (const u of removed) {
+      for (const m of u.members) {
+        if (!m.socket.destroyed) {
+          sendWsJSON(m.socket, { __sys: 'rank_queue_state', queued: false, mode: null, queueCount: 0 });
+        }
+      }
+    }
+    broadcastRankQueueState('2v2');
+  }
+}
+
+function leaveRankParty(sock, uid) {
+  for (const [code, party] of [...rankParties.entries()]) {
+    const had = party.members.some((m) => (sock && m.socket === sock) || (uid && m.uid === uid));
+    if (!had) continue;
+    removePartyFromRankQueues(code);
+    party.members = party.members.filter(
+      (m) => (!sock || m.socket !== sock) && (!uid || m.uid !== uid) && !m.socket.destroyed
+    );
+    if (party.members.length === 0) {
+      rankParties.delete(code);
+    } else {
+      broadcastRankPartyState(party);
+    }
+  }
+}
+
+function removeFromRankQueues(sock, uid, notifyPeers = false) {
+  for (const mode of ['1v1', '2v2']) {
+    const prev = countQueuedPlayers(mode);
+    const removed = [];
+    rankQueues[mode] = rankQueues[mode].filter((u) => {
+      const hit = u.members.some((m) => (sock && m.socket === sock) || (uid && m.uid === uid));
+      const allAlive = u.members.every((m) => !m.socket.destroyed);
+      if (hit || !allAlive) {
+        removed.push(u);
+        return false;
+      }
+      return true;
+    });
+    if (notifyPeers && removed.length > 0) {
+      for (const u of removed) {
+        for (const m of u.members) {
+          if ((!sock || m.socket !== sock) && (!uid || m.uid !== uid) && !m.socket.destroyed) {
+            sendWsJSON(m.socket, { __sys: 'rank_queue_state', queued: false, mode: null, queueCount: 0 });
+          }
+        }
+      }
+    }
+    if (countQueuedPlayers(mode) !== prev) {
+      broadcastRankQueueState(mode);
+    }
+  }
+}
+
+function broadcastRankQueueState(mode) {
+  const q = rankQueues[mode];
+  const msg = {
+    __sys: 'rank_queue_state',
+    queued: true,
+    mode,
+    queueCount: countQueuedPlayers(mode),
+    needed: mode === '2v2' ? 4 : 2,
+  };
+  for (const unit of q) {
+    for (const entry of unit.members) {
+      if (!entry.socket.destroyed) sendWsJSON(entry.socket, msg);
+    }
+  }
+}
+
+function tryFormRankMatch(mode) {
+  rankQueues[mode] = rankQueues[mode].filter((u) => {
+    const allAlive = u.members.every((m) => !m.socket.destroyed);
+    if (!allAlive) {
+      for (const m of u.members) {
+        if (!m.socket.destroyed) {
+          sendWsJSON(m.socket, { __sys: 'rank_queue_state', queued: false, mode: null, queueCount: 0 });
+        }
+      }
+    }
+    return allAlive;
+  });
+  const needed = mode === '2v2' ? 4 : 2;
+  const q = rankQueues[mode];
+  let matchedUnits = [];
+  let group = [];
+  if (mode === '1v1') {
+    if (q.length < 2) {
+      broadcastRankQueueState(mode);
+      return;
+    }
+    let foundPair = null;
+    for (let i = 0; i < q.length && !foundPair; i++) {
+      for (let j = i + 1; j < q.length; j++) {
+        if (canOpposeInRank(q[i].members, q[j].members)) {
+          foundPair = [i, j];
+          break;
+        }
+      }
+    }
+    if (!foundPair) {
+      broadcastRankQueueState(mode);
+      return;
+    }
+    const [i, j] = foundPair;
+    matchedUnits = [q[i], q[j]];
+    rankQueues['1v1'] = q.filter((_, idx) => idx !== i && idx !== j);
+    group = matchedUnits.map((u) => u.members[0]);
+  } else {
+    const picked = pickTeamsFor2v2(q);
+    if (!picked) {
+      broadcastRankQueueState(mode);
+      return;
+    }
+    const usedSet = new Set(picked.used);
+    matchedUnits = picked.used.map((idx) => q[idx]);
+    rankQueues['2v2'] = q.filter((_, idx) => !usedSet.has(idx));
+    group = [picked.teamA[0], picked.teamB[0], picked.teamA[1], picked.teamB[1]];
+  }
+  const uniqUids = new Set(group.map((g) => g.uid).filter(Boolean));
+  if (uniqUids.size < needed) {
+    broadcastRankQueueState(mode);
+    return;
+  }
+  const code = `R${crypto.randomBytes(3).toString('hex').toUpperCase().slice(0, 5)}`;
+  const teamSize = mode === '2v2' ? 2 : 1;
+  const now = Date.now();
+  const preSeats = group.map((g, idx) => {
+    const fresh = getUserSummaryForQueue(g.uid);
+    return {
+      id: g.cid,
+      userId: g.uid,
+      ipHash: g.ipHash || '',
+      isAdmin: Boolean(fresh?.isAdmin),
+      name: fresh?.displayName || g.displayName,
+      champion: fresh?.selectedChampion || g.champion,
+      ready: false,
+      rankPoints: fresh?.rankPoints ?? g.rankPoints,
+      teamIndex: teamSize === 2 ? (idx % 2) : undefined,
+    };
+  });
+  const room = {
+    code,
+    name: teamSize === 2 ? `Rank 2v2 #${code}` : `Rank 1v1 #${code}`,
+    hostName: preSeats[0].name,
+    hostChampion: preSeats[0].champion,
+    hostUserId: preSeats[0].userId,
+    hostIsAdmin: Boolean(preSeats[0].isAdmin),
+    maxPlayers: needed,
+    seats: preSeats,
+    spectators: [],
+    nextSpecSeq: 1,
+    liveMatch: null,
+    verifyFailures: {},
+    admissions: {},
+    isRanked: true,
+    teamSize,
+    rankSettled: false,
+    casualSettled: false,
+    matchNum: 1,
+    guestName: '',
+    guestChampion: '',
+    hostClientId: group[0].cid,
+    guestClientId: '',
+    hostDisconnectedAt: null,
+    guestDisconnectedAt: null,
+    gameMode: 'pool8',
+    mapId: table.randomMap(),
+    assistLevel: 'short',
+    targetScore: 12,
+    isPublic: false,
+    password: '',
+    status: 'waiting',
+    players: needed,
+    createdAt: now,
+    updatedAt: now,
+    _lobbyListed: false,
+  };
+  table.initialize(room);
+  rooms.set(code, room);
+
+  for (const u of matchedUnits) {
+    if (u.partyCode) rankParties.delete(u.partyCode);
+  }
+
+  const playersSummary = preSeats.map((s) => ({
+    name: s.name,
+    champion: s.champion,
+    rankPoints: s.rankPoints ?? 0,
+    teamIndex: s.teamIndex,
+    ...(s.isAdmin ? { isAdmin: true } : {}),
+  }));
+  group.forEach((g, idx) => {
+    sendWsJSON(g.socket, {
+      __sys: 'rank_match_found',
+      code,
+      mode,
+      teamSize,
+      seat: idx,
+      role: idx === 0 ? 'host' : 'guest',
+      players: playersSummary,
+    });
+  });
+  broadcastRankQueueState(mode);
+}
+
+function settleNodeRankedRoom(r, opts) {
+  if (!r?.isRanked || r.rankSettled || !Array.isArray(r.seats) || r.seats.length === 0) return;
+  r.rankSettled = true;
+  const isTeam = r.teamSize === 2 && r.seats.length === 4;
+  const winTeam =
+    typeof opts.winnerTeam === 'number'
+      ? opts.winnerTeam
+      : typeof opts.winnerSeat === 'number'
+      ? (r.seats[opts.winnerSeat]?.teamIndex ?? (opts.winnerSeat % 2))
+      : 0;
+  const shotsBySeat = r.liveMatch?.shotsBySeat || {};
+  const shotTotalFromMap = Object.values(shotsBySeat).reduce((s, v) => s + Math.max(0, Number(v) || 0), 0);
+  const seatsWhoShot = Object.values(shotsBySeat).filter((v) => Number(v) > 0).length;
+  const shotCount = Math.max(Number(r.liveMatch?.shotCount ?? r.liveMatch?.match?.shotCount ?? 0), shotTotalFromMap);
+  const startedAt = Number(r.liveMatch?.matchStartedAt) || 0;
+  const elapsedMs = startedAt > 0 ? Math.max(0, Date.now() - startedAt) : 0;
+  const tooShortOrSingleShooter =
+    shotCount < RANK_MIN_VALID_SHOTS ||
+    elapsedMs < RANK_MIN_MATCH_DURATION_MS ||
+    (seatsWhoShot < 2 && shotCount < 6);
+  const earlyAborted = Boolean(opts.earlyAborted ?? tooShortOrSingleShooter);
+  const outcomes = r.seats
+    .map((seat, idx) => {
+      if (!seat.userId) return null;
+      const won = isTeam
+        ? (seat.teamIndex ?? (idx % 2)) === winTeam
+        : idx === opts.winnerSeat;
+      const highRun = opts.matchState?.players?.[idx]?.highRun ?? 0;
+      return {
+        userId: seat.userId,
+        seat: idx,
+        won,
+        forfeit: idx === opts.forfeitSeat,
+        highRun,
+        ipHash: seat.ipHash || '',
+      };
+    })
+    .filter(Boolean);
+  if (outcomes.length === 0) return;
+  const settled = settleRankedMatch({
+    matchKey: `${r.code}_r${r.matchNum || 1}`,
+    earlyAborted,
+    outcomes,
+  });
+  if (settled?.results?.length > 0) {
+    const peers = wsRooms.get(r.code);
+    if (peers) {
+      for (const p of peers) {
+        sendWsJSON(p.socket, { type: 'rank_settled', results: settled.results, earlyAborted });
+      }
+    }
+  }
+}
+
+function settleNodeCasualRoom(r, opts) {
+  if (!r || r.isRanked || r.casualSettled || !Array.isArray(r.seats) || r.seats.length < 2) return;
+  const shotsBySeat = r.liveMatch?.shotsBySeat || {};
+  const shotTotalFromMap = Object.values(shotsBySeat).reduce((s, v) => s + Math.max(0, Number(v) || 0), 0);
+  const shotCount = Math.max(Number(r.liveMatch?.shotCount ?? r.liveMatch?.match?.shotCount ?? 0), shotTotalFromMap);
+  if (shotCount < 1) return;
+  const startedAt = Number(r.liveMatch?.matchStartedAt) || 0;
+  const durationMs = startedAt > 0 ? Math.max(0, Date.now() - startedAt) : 0;
+  if (durationMs < 10_000 && shotCount < 3) return;
+  r.casualSettled = true;
+  const isTeam = r.teamSize === 2 && r.seats.length === 4;
+  const winTeam = r.seats[opts.winnerSeat]?.teamIndex ?? (opts.winnerSeat % 2);
+  const outcomes = r.seats
+    .map((seat, idx) => {
+      if (!seat.userId) return null;
+      const won = isTeam ? (seat.teamIndex ?? (idx % 2)) === winTeam : idx === opts.winnerSeat;
+      const highRun = opts.matchState?.players?.[idx]?.highRun ?? 0;
+      return {
+        userId: seat.userId,
+        seat: idx,
+        won,
+        highRun,
+      };
+    })
+    .filter(Boolean);
+  if (outcomes.length === 0) return;
+  const settled = settleCasualMatch({
+    matchKey: `${r.code}_c${r.matchNum || 1}`,
+    durationMs,
+    outcomes,
+  });
+  if (settled?.results?.length > 0) {
+    const peers = wsRooms.get(r.code);
+    if (peers) {
+      for (const p of peers) {
+        sendWsJSON(p.socket, { type: 'casual_settled', results: settled.results });
+      }
+    }
+  }
 }
 
 function isRoomVisibleInLobby(r, now = Date.now()) {
@@ -186,26 +625,109 @@ function broadcastLobbyEvent(payload, excludeSock = null) {
   }
 }
 
+const DATA_DIR = process.env.GITRO_DATA_DIR
+  ? path.resolve(process.env.GITRO_DATA_DIR)
+  : path.resolve(__dirname, '..', 'data');
+const WORLD_CHAT_FILE = path.join(DATA_DIR, 'world-chat.jsonl');
 const lobbyPresenceMeta = new Map();
 const PRESENCE_COALESCE_MS = 3000;
-const WORLD_CHAT_HISTORY_LIMIT = 28;
+const WORLD_CHAT_HISTORY_LIMIT = 60;
 const WORLD_CHAT_COOLDOWN_MS = 1500;
 const WORLD_INVITE_COOLDOWN_MS = 12000;
+const WORLD_MEGAPHONE_COOLDOWN_MS = 5 * 60_000;
+const persistedWorldChat = [];
 const worldChatHistory = [];
 const chatRateByKey = new Map();
 const inviteRateByKey = new Map();
+const megaphoneRateByKey = new Map();
 let worldMsgSeq = 0;
+let worldPersistSeq = 0;
 let lastBroadcastPresence = { online: -1, inMatch: -1 };
 let lastPresencePushAt = 0;
 let pendingPresenceTimer = null;
 
-function pushWorldEntryToMenuClients(entry, senderSock) {
+function loadPersistedWorldChat() {
+  try {
+    if (!fs.existsSync(WORLD_CHAT_FILE)) return;
+    const raw = fs.readFileSync(WORLD_CHAT_FILE, 'utf8');
+    if (!raw) return;
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+      if (!line) continue;
+      try {
+        const parsed = JSON.parse(line);
+        if (!parsed || !parsed.id || (parsed.kind !== 'chat' && parsed.kind !== 'megaphone')) continue;
+        const seq = Number.isFinite(parsed.seq) && parsed.seq > 0 ? Math.trunc(parsed.seq) : ++worldPersistSeq;
+        if (seq > worldPersistSeq) worldPersistSeq = seq;
+        persistedWorldChat.push({ ...parsed, seq });
+      } catch {
+        // ignore corrupt line
+      }
+    }
+    if (persistedWorldChat.length > 0) {
+      worldChatHistory.push(...persistedWorldChat.slice(-WORLD_CHAT_HISTORY_LIMIT));
+    }
+  } catch {
+    // ignore read failure
+  }
+}
+
+loadPersistedWorldChat();
+
+function persistWorldChatEntry(entry) {
+  if (!entry || (entry.kind !== 'chat' && entry.kind !== 'megaphone')) return;
+  entry.seq = ++worldPersistSeq;
+  persistedWorldChat.push(entry);
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.appendFileSync(WORLD_CHAT_FILE, `${JSON.stringify(entry)}\n`, 'utf8');
+  } catch {
+    // ignore write failure
+  }
+}
+
+function hasOlderWorldChat() {
+  if (persistedWorldChat.length === 0) return false;
+  const oldestSeq = persistedWorldChat[0].seq;
+  for (const item of worldChatHistory) {
+    if (typeof item.seq === 'number') {
+      return item.seq > oldestSeq;
+    }
+  }
+  return false;
+}
+
+function queryWorldChatPage(beforeSeq, limit = 40) {
+  const safeLimit = Math.max(1, Math.min(60, Math.trunc(limit) || 40));
+  const filtered =
+    beforeSeq !== null && Number.isFinite(beforeSeq) && beforeSeq > 0
+      ? persistedWorldChat.filter((m) => typeof m.seq === 'number' && m.seq < beforeSeq)
+      : persistedWorldChat;
+  const hasMore = filtered.length > safeLimit;
+  const messages = hasMore ? filtered.slice(-safeLimit) : [...filtered];
+  return { messages, hasMore };
+}
+
+function pushWorldEntryToMenuClients(entry, senderSock, opts = {}) {
+  if (entry.kind === 'chat' || entry.kind === 'megaphone') {
+    persistWorldChatEntry(entry);
+  }
   worldChatHistory.push(entry);
   if (worldChatHistory.length > WORLD_CHAT_HISTORY_LIMIT) {
     worldChatHistory.splice(0, worldChatHistory.length - WORLD_CHAT_HISTORY_LIMIT);
   }
-  const otherFrame = encodeWsText(JSON.stringify({ __sys: 'world_chat', message: entry }));
-  const selfFrame = encodeWsText(JSON.stringify({ __sys: 'world_chat', message: entry, self: true }));
+  const isMega = Boolean(opts?.megaphone);
+  const otherFrame = encodeWsText(JSON.stringify({
+    __sys: 'world_chat',
+    message: entry,
+    ...(isMega ? { megaphone: true } : {}),
+  }));
+  const selfFrame = encodeWsText(JSON.stringify({
+    __sys: 'world_chat',
+    message: entry,
+    self: true,
+    ...(isMega ? { megaphone: true } : {}),
+  }));
   for (const sock of lobbyWatchers) {
     if (!sock || sock.destroyed || !sock.writable) continue;
     if (sock === senderSock) {
@@ -300,6 +822,17 @@ function syncRoomToLobby(room) {
 }
 
 function closeRoomAndNotify(code, roleWhoClosed = 'host', reason) {
+  const r = rooms.get(code);
+  if (r?.isRanked && r.status === 'playing' && !r.rankSettled) {
+    if (roleWhoClosed === 'host') {
+      const hostTeam = r.seats?.[0]?.teamIndex ?? 0;
+      const winTeam = hostTeam === 0 ? 1 : 0;
+      const oppSeat = Math.max(1, r.seats?.findIndex((s) => (s.teamIndex ?? 1) === winTeam && !s.left) ?? 1);
+      settleNodeRankedRoom(r, { winnerSeat: oppSeat, winnerTeam: winTeam, forfeitSeat: 0 });
+    } else {
+      settleNodeRankedRoom(r, { winnerSeat: 0, winnerTeam: r.seats?.[0]?.teamIndex ?? 0, forfeitSeat: 1 });
+    }
+  }
   const peers = wsRooms.get(code);
   if (peers) {
     for (const p of peers) {
@@ -378,6 +911,18 @@ function handleVoluntaryLeave(code, clientId) {
     const activeSeats = r.seats.filter((s) => !s.left);
     r.players = activeSeats.length;
 
+    if (r.isRanked && !r.rankSettled) {
+      const isTeam = r.teamSize === 2 && r.seats.length === 4;
+      const departedTeam = departedSeat.teamIndex ?? (seatIdx % 2);
+      const oppTeam = departedTeam === 0 ? 1 : 0;
+      const winnerSeat = Math.max(0, r.seats.findIndex((s) => !s.left));
+      if (!isTeam || activeSeats.filter((s) => (s.teamIndex ?? 0) === departedTeam).length === 0) {
+        settleNodeRankedRoom(r, { winnerSeat, winnerTeam: oppTeam, forfeitSeat: seatIdx });
+        closeRoomAndNotify(code, 'guest', `${departedSeat.name} đã thoát khỏi trận Rank.`);
+        return;
+      }
+    }
+
     if (activeSeats.length <= 1) {
       closeRoomAndNotify(code, 'guest', 'Đối thủ đã rời phòng — Bàn đấu kết thúc.');
       return;
@@ -408,6 +953,7 @@ function applyRoomMetaPatch(r, body) {
   if (body.guestName !== undefined) r.guestName = sanitizeStr(body.guestName, 24, '');
   if (body.guestChampion !== undefined) r.guestChampion = sanitizeStr(body.guestChampion, 16, '');
   if (['pool8', 'pool9', 'carom3c', 'libre'].includes(body.gameMode)) r.gameMode = body.gameMode;
+  if (body.mapId && !r.isRanked) r.mapId = table.validMap(body.mapId);
   if (['full', 'short', 'realistic'].includes(body.assistLevel)) r.assistLevel = body.assistLevel;
   if (body.targetScore) r.targetScore = Math.max(5, Math.min(50, Number(body.targetScore) || r.targetScore));
   if (body.status === 'waiting' || body.status === 'playing') r.status = body.status;
@@ -426,16 +972,23 @@ function applyRoomMetaPatch(r, body) {
 
 function pruneStaleRooms() {
   const now = Date.now();
+  let removed = 0;
   for (const [code, room] of rooms.entries()) {
-    const { hasHost, liveCount } = getRoomPeerFlags(code);
+    const { hasHost, liveCount, totalLiveCount } = getRoomPeerFlags(code);
+    const isWaiting = room.status !== 'playing';
 
     if (!hasHost) {
       if (room.hostDisconnectedAt === null || room.hostDisconnectedAt === undefined) {
         room.hostDisconnectedAt = room.updatedAt || now;
       }
-      const hostGrace = room.status === 'playing' ? HOST_PLAYING_GRACE_MS : HOST_WAITING_GRACE_MS;
+      const hostGrace = !isWaiting
+        ? HOST_PLAYING_GRACE_MS
+        : totalLiveCount === 0
+        ? HOST_SOLO_WAITING_GRACE_MS
+        : HOST_WAITING_GRACE_MS;
       if (now - room.hostDisconnectedAt > hostGrace) {
         closeRoomAndNotify(code, 'host', 'Chủ phòng mất kết nối quá thời gian chờ.');
+        removed += 1;
         continue;
       }
       if (now - room.hostDisconnectedAt >= LOBBY_HIDE_DISCONNECTED_HOST_MS && room._lobbyListed) {
@@ -444,6 +997,20 @@ function pruneStaleRooms() {
     } else if (room.hostDisconnectedAt !== null) {
       room.hostDisconnectedAt = null;
       syncRoomToLobby(room);
+    }
+
+    const lastAct = room.lastActivityAt || room.updatedAt || room.createdAt || now;
+    const maxIdleTtl = isWaiting ? WAITING_ROOM_MAX_IDLE_MS : PLAYING_ROOM_MAX_IDLE_MS;
+    if (now - lastAct > maxIdleTtl) {
+      closeRoomAndNotify(
+        code,
+        'host',
+        isWaiting
+          ? 'Bàn chờ quá lâu chưa bắt đầu — Đã tự động đóng.'
+          : 'Bàn không có hoạt động trong thời gian dài — Đã tự động đóng.'
+      );
+      removed += 1;
+      continue;
     }
 
     const guestGrace = room.status === 'playing' ? GUEST_PLAYING_GRACE_MS : GUEST_WAITING_GRACE_MS;
@@ -470,6 +1037,18 @@ function pruneStaleRooms() {
             const activeSeats = room.seats.filter((s) => !s.left);
             room.players = activeSeats.length;
             room.guestDisconnectedAt = null;
+            if (room.isRanked && !room.rankSettled) {
+              const isTeam = room.teamSize === 2 && room.seats.length === 4;
+              const departedTeam = room.seats[seatIdx].teamIndex ?? (seatIdx % 2);
+              const oppTeam = departedTeam === 0 ? 1 : 0;
+              if (!isTeam || activeSeats.filter((s) => (s.teamIndex ?? 0) === departedTeam).length === 0) {
+                const winnerSeat = Math.max(0, room.seats.findIndex((s) => !s.left));
+                settleNodeRankedRoom(room, { winnerSeat, winnerTeam: oppTeam, forfeitSeat: seatIdx });
+                closeRoomAndNotify(code, 'guest', `${departedName} mất kết nối quá thời gian chờ.`);
+                roomDestroyed = true;
+                break;
+              }
+            }
             if (activeSeats.length <= 1) {
               closeRoomAndNotify(code, 'guest', 'Đối thủ mất kết nối quá thời gian chờ.');
               roomDestroyed = true;
@@ -513,8 +1092,10 @@ function pruneStaleRooms() {
 
     if (liveCount === 0 && now - room.updatedAt > ROOM_IDLE_TTL_MS) {
       closeRoomAndNotify(code, 'host');
+      removed += 1;
     }
   }
+  return removed;
 }
 
 setInterval(pruneStaleRooms, 4_000).unref?.();
@@ -668,14 +1249,116 @@ function decodeWsFrames(state, chunk, onMessage, onClose) {
   }
 }
 
+function buildOnlinePresenceSnapshot() {
+  const byUid = new Map();
+  const anonKeys = new Set();
+  const allKeys = new Set();
+  const matchKeys = new Set();
+  let anonIdx = 0;
+  for (const sock of lobbyWatchers) {
+    if (!sock || sock.destroyed) continue;
+    const meta = lobbyPresenceMeta.get(sock);
+    const uid = meta?.uid || '';
+    const key = uid || meta?.cid || meta?.key || `anon_${++anonIdx}`;
+    allKeys.add(key);
+    if (meta?.inMatch) matchKeys.add(key);
+    if (uid) {
+      const cur = byUid.get(uid);
+      if (cur) {
+        cur.tabs += 1;
+        if (meta?.inMatch) cur.inMatch = true;
+      } else {
+        byUid.set(uid, { inMatch: Boolean(meta?.inMatch), tabs: 1, connectedAt: meta?.connectedAt ?? null });
+      }
+    } else {
+      anonKeys.add(key);
+    }
+  }
+  return {
+    byUid,
+    anonymousOnline: anonKeys.size,
+    totalOnline: allKeys.size,
+    totalInMatch: matchKeys.size,
+  };
+}
+
+function disconnectMatchingSockets(predicate, reason) {
+  let closed = false;
+  for (const sock of [...lobbyWatchers]) {
+    const meta = lobbyPresenceMeta.get(sock);
+    if (!predicate(meta, null)) continue;
+    closed = true;
+    leaveRankParty(sock, meta?.uid);
+    removeFromRankQueues(sock, meta?.uid, false);
+    try {
+      sendWsJSON(sock, { __sys: 'account_revoked', reason });
+      sock.end();
+    } catch {
+      // ignore
+    }
+    lobbyWatchers.delete(sock);
+    lobbyPresenceMeta.delete(sock);
+  }
+  for (const peers of wsRooms.values()) {
+    for (const peer of [...peers]) {
+      if (!predicate(null, peer)) continue;
+      try {
+        sendWsJSON(peer.socket, { __sys: 'account_revoked', reason });
+        peer.socket.end();
+      } catch {
+        // ignore
+      }
+      peers.delete(peer);
+    }
+  }
+  if (closed) schedulePresenceBroadcast();
+}
+
+function disconnectUserLobbySockets(userId, reason) {
+  if (!userId) return;
+  disconnectMatchingSockets((meta, peer) => (meta ? meta.uid === userId : peer?.uid === userId), reason);
+}
+
+function disconnectNetworkLobbySockets(netTag, reason) {
+  if (!netTag || netTag === 'loopback') return;
+  disconnectMatchingSockets(
+    (meta, peer) =>
+      meta
+        ? meta.ipHash === netTag || meta.subnetTag === netTag
+        : peer?.netTag === netTag || peer?.subnetTag === netTag,
+    reason
+  );
+}
+
 function handleApi(req, res, urlObj) {
-  if (handleAuthOrProfileApi(req, res, urlObj, readBody)) return true;
+  if (
+    handleAuthOrProfileApi(req, res, urlObj, readBody, {
+      getOnlineSnapshot: buildOnlinePresenceSnapshot,
+      getActiveRooms: () => getSortedPublicRooms(),
+      disconnectUserSockets: disconnectUserLobbySockets,
+      disconnectNetworkSockets: disconnectNetworkLobbySockets,
+      forceCloseRoom: (code, reason) => {
+        const clean = sanitizeCode(code);
+        if (!clean) return { ok: false, code: '' };
+        closeRoomAndNotify(clean, 'host', reason || 'Quản trị viên đã đóng bàn này.');
+        return { ok: true, code: clean };
+      },
+      sweepStaleRooms: () => {
+        const checked = rooms.size;
+        const removed = pruneStaleRooms();
+        return { checked, removed, remaining: rooms.size };
+      },
+    })
+  ) {
+    return true;
+  }
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, X-Client-Id, Authorization',
+      'X-Content-Type-Options': 'nosniff',
     });
     res.end();
     return true;
@@ -698,6 +1381,19 @@ function handleApi(req, res, urlObj) {
     return true;
   }
 
+  if (pathname === '/api/world-chat' && req.method === 'GET') {
+    const beforeRaw = urlObj.searchParams.get('before');
+    const beforeSeq = beforeRaw !== null && /^\d+$/.test(beforeRaw) ? Number(beforeRaw) : null;
+    const limit = Number(urlObj.searchParams.get('limit') || 40);
+    const page = queryWorldChatPage(beforeSeq, limit);
+    sendJSON(res, 200, {
+      ok: true,
+      messages: page.messages,
+      hasMore: page.hasMore,
+    });
+    return true;
+  }
+
   if (pathname === '/api/rooms' && req.method === 'GET') {
     const modeFilter = urlObj.searchParams.get('mode') || '';
     const stats = computePresenceStats();
@@ -711,8 +1407,22 @@ function handleApi(req, res, urlObj) {
   }
 
   if (pathname === '/api/rooms' && req.method === 'POST') {
+    const clientIp = extractHttpClientIp(req);
+    const net = inspectNetwork(clientIp);
+    const verifiedHost = resolveWsAuthUser(req);
+    if (net.banned && !verifiedHost?.isAdmin) {
+      sendJSON(res, 403, { error: 'Mạng IP của bạn đã bị quản trị viên chặn.' });
+      return true;
+    }
+    const originHeader = String(req.headers['origin'] || '');
+    const reqOrigin = `http://${req.headers['host'] || 'localhost'}`;
+    const extraAllowed = String(process.env.ALLOWED_ORIGINS || '').trim();
+    if (originHeader && !isAllowedHttpOrigin(originHeader, reqOrigin, extraAllowed)) {
+      sendJSON(res, 403, { error: 'Origin không được phép.' });
+      return true;
+    }
     readBody(req).then((body) => {
-    const code = sanitizeCode(body.code) || crypto.randomBytes(3).toString('hex').toUpperCase();
+      const code = sanitizeCode(body.code) || crypto.randomBytes(3).toString('hex').toUpperCase();
       const now = Date.now();
       const existing = rooms.get(code);
       const incomingCid = sanitizeStr(req.headers['x-client-id'] || body.clientId, 48, '');
@@ -720,12 +1430,24 @@ function handleApi(req, res, urlObj) {
         sendJSON(res, 403, { error: 'Mã bàn đã thuộc về chủ phòng khác.' });
         return;
       }
+      if (existing?.isRanked) {
+        sendJSON(res, 403, { error: 'Không thể ghi đè bàn Đấu Rank.' });
+        return;
+      }
+      const rawHostName = verifiedHost
+        ? verifiedHost.displayName
+        : sanitizeStr(body.hostName, 22, 'Chủ bàn');
+      const hostIsAdmin = Boolean(verifiedHost?.isAdmin);
+      const safeHostName = !hostIsAdmin && isReservedAdminDisplayName(rawHostName) ? 'Chủ bàn' : rawHostName;
       const { hasHost, liveCount } = getRoomPeerFlags(code);
       const room = {
         code,
         name: sanitizeStr(body.name, 42, `Bàn #${code}`),
-        hostName: sanitizeStr(body.hostName, 24, 'Chủ bàn'),
+        hostName: safeHostName,
         hostChampion: sanitizeStr(body.hostChampion, 16, 'ekko'),
+        hostUserId: verifiedHost ? verifiedHost.id : '',
+        hostIsAdmin,
+        hostRankPoints: verifiedHost ? verifiedHost.rankPoints : undefined,
         maxPlayers: table.capacity(body.gameMode, body.maxPlayers),
         seats: existing?.seats,
         spectators: existing?.spectators,
@@ -733,6 +1455,10 @@ function handleApi(req, res, urlObj) {
         liveMatch: existing?.liveMatch || null,
         verifyFailures: existing?.verifyFailures || {},
         admissions: existing?.admissions || {},
+        isRanked: false,
+        teamSize: 1,
+        casualSettled: existing?.casualSettled || false,
+        matchNum: existing?.matchNum || 1,
         guestName: existing?.guestName || '',
         guestChampion: existing?.guestChampion || '',
         hostClientId: incomingCid || existing?.hostClientId || '',
@@ -740,11 +1466,12 @@ function handleApi(req, res, urlObj) {
         hostDisconnectedAt: hasHost ? null : now,
         guestDisconnectedAt: existing?.guestDisconnectedAt ?? null,
         gameMode: ['pool8', 'pool9', 'carom3c', 'libre'].includes(body.gameMode) ? body.gameMode : 'pool8',
+        mapId: table.validMap(body.mapId ?? existing?.mapId),
         assistLevel: ['full', 'short', 'realistic'].includes(body.assistLevel) ? body.assistLevel : 'short',
         targetScore: Math.max(5, Math.min(50, Number(body.targetScore) || 12)),
         isPublic: body.isPublic !== false,
         password: sanitizeStr(body.password, 24, ''),
-        status: body.status === 'playing' ? 'playing' : 'waiting',
+        status: existing?.status === 'playing' ? 'playing' : 'waiting',
         players: Math.max(1, liveCount || existing?.players || 1),
         createdAt: existing?.createdAt || now,
         updatedAt: now,
@@ -964,21 +1691,75 @@ const server = http.createServer((req, res) => {
 
 server.on('upgrade', (req, socket) => {
   const urlObj = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+  const originHeader = String(req.headers['origin'] || '');
+  const reqOrigin = `http://${req.headers.host || 'localhost'}`;
+  const extraAllowed = String(process.env.ALLOWED_ORIGINS || '').trim();
+  if (originHeader && !isAllowedHttpOrigin(originHeader, reqOrigin, extraAllowed)) {
+    socket.destroy();
+    return;
+  }
 
   // 1. Live Lobby Push Stream (`/ws/lobby`)
   if (urlObj.pathname === '/ws/lobby') {
-    if (!acceptWsHandshake(req, socket)) return;
     const cid = sanitizeStr(urlObj.searchParams.get('cid'), 48, '');
-    const uid = sanitizeStr(urlObj.searchParams.get('uid'), 48, '');
+    const authUser = resolveWsAuthUser(req);
+    const uid = authUser ? authUser.id : '';
+    const clientIp = extractHttpClientIp(req);
+    const net = inspectNetwork(clientIp);
+    if (net.banned && !authUser?.isAdmin) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nIP blocked');
+      socket.destroy();
+      return;
+    }
+    if (!net.isLoopback) {
+      let sameNetSockets = 0;
+      const sameNetUids = new Set();
+      for (const sock of lobbyWatchers) {
+        if (!sock || sock.destroyed) continue;
+        const m = lobbyPresenceMeta.get(sock);
+        if (!m || m.ipHash !== net.netTag) continue;
+        sameNetSockets += 1;
+        if (m.uid) sameNetUids.add(m.uid);
+      }
+      if (sameNetSockets >= MAX_CONCURRENT_SOCKETS_PER_IP) {
+        socket.write('HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\n\r\nToo many connections');
+        socket.destroy();
+        return;
+      }
+      if (uid && !authUser?.isAdmin && !sameNetUids.has(uid) && sameNetUids.size >= MAX_CONCURRENT_ACCOUNTS_PER_IP) {
+        if (!acceptWsHandshake(req, socket)) return;
+        sendWsJSON(socket, {
+          __sys: 'account_revoked',
+          reason: `Mạng IP của bạn đã đạt giới hạn ${MAX_CONCURRENT_ACCOUNTS_PER_IP} tài khoản trực tuyến cùng lúc.`,
+        });
+        try { socket.end(); } catch {}
+        return;
+      }
+    }
+    if (!acceptWsHandshake(req, socket)) return;
+    if (uid) touchUserNetwork(uid, clientIp);
+    const ipHash = net.netTag;
+    const subnetTag = net.subnetTag;
     const inMatch = urlObj.searchParams.get('inMatch') === '1';
     const key = uid || cid || `s_${crypto.randomBytes(4).toString('hex')}`;
     lobbyWatchers.add(socket);
-    lobbyPresenceMeta.set(socket, { key, cid, uid, inMatch });
+    lobbyPresenceMeta.set(socket, {
+      key,
+      cid,
+      uid,
+      ipHash,
+      subnetTag,
+      authenticated: Boolean(authUser),
+      isAdmin: Boolean(authUser?.isAdmin),
+      inMatch,
+      connectedAt: Date.now(),
+    });
     const stats = computePresenceStats();
     sendWsJSON(socket, {
       __sys: 'lobby_snapshot',
       rooms: getSortedPublicRooms(),
       worldChat: inMatch ? [] : worldChatHistory,
+      hasMoreWorldChat: inMatch ? false : hasOlderWorldChat(),
       online: stats.online,
       inMatch: stats.inMatch,
       serverTime: Date.now(),
@@ -986,10 +1767,14 @@ server.on('upgrade', (req, socket) => {
     schedulePresenceBroadcast();
 
     const wsState = { buf: Buffer.alloc(0), socket, fragChunks: null, fragBytes: 0 };
+    let lobbyRateCount = 0;
+    let lobbyRateWindow = Date.now();
     let cleaned = false;
     const cleanupLobby = () => {
       if (cleaned) return;
       cleaned = true;
+      leaveRankParty(socket);
+      removeFromRankQueues(socket, undefined, true);
       lobbyWatchers.delete(socket);
       lobbyPresenceMeta.delete(socket);
       schedulePresenceBroadcast(socket);
@@ -1000,6 +1785,14 @@ server.on('upgrade', (req, socket) => {
         wsState,
         chunk,
         (text) => {
+          const msgNow = Date.now();
+          if (msgNow - lobbyRateWindow >= 1000) {
+            lobbyRateWindow = msgNow;
+            lobbyRateCount = 1;
+          } else {
+            lobbyRateCount += 1;
+            if (lobbyRateCount > 28) return;
+          }
           if (text === '{"__sys":"ping"}') {
             sendWsJSON(socket, { __sys: 'pong' });
             return;
@@ -1008,22 +1801,34 @@ server.on('upgrade', (req, socket) => {
             try {
               const parsed = JSON.parse(text);
               if (parsed.__sys === 'presence_state') {
-                const prev = lobbyPresenceMeta.get(socket) || { key, cid, uid: '', inMatch: false };
-                const nextUid = parsed.uid !== undefined ? sanitizeStr(parsed.uid, 48, '') : prev.uid;
+                const prev = lobbyPresenceMeta.get(socket) || {
+                  key,
+                  cid,
+                  uid: '',
+                  authenticated: false,
+                  isAdmin: false,
+                  inMatch: false,
+                };
+                const nextUid = prev.authenticated ? prev.uid : '';
                 const nextInMatch = typeof parsed.inMatch === 'boolean' ? parsed.inMatch : prev.inMatch;
                 const nextKey = nextUid || prev.cid || prev.key;
                 const leavingMatch = prev.inMatch && !nextInMatch;
-                if (nextKey !== prev.key || nextUid !== prev.uid || nextInMatch !== prev.inMatch) {
+                if (nextKey !== prev.key || nextInMatch !== prev.inMatch) {
                   lobbyPresenceMeta.set(socket, {
+                    ...prev,
                     key: nextKey,
-                    cid: prev.cid,
                     uid: nextUid,
                     inMatch: nextInMatch,
+                    connectedAt: prev.connectedAt || Date.now(),
                   });
                   schedulePresenceBroadcast();
                 }
                 if (leavingMatch && worldChatHistory.length > 0) {
-                  sendWsJSON(socket, { __sys: 'world_chat_history', messages: worldChatHistory });
+                  sendWsJSON(socket, {
+                    __sys: 'world_chat_history',
+                    messages: worldChatHistory,
+                    hasMoreWorldChat: hasOlderWorldChat(),
+                  });
                 }
               } else if (parsed.__sys === 'world_chat_send') {
                 const meta = lobbyPresenceMeta.get(socket);
@@ -1037,7 +1842,10 @@ server.on('upgrade', (req, socket) => {
                 }
                 const textClean = sanitizeStr(parsed.text, 140, '');
                 if (!textClean) return;
-                const sender = sanitizeStr(parsed.sender, 22, 'Cơ thủ');
+                const summary = meta?.authenticated && meta.uid ? getUserSummaryForQueue(meta.uid) : null;
+                const rawSender = summary?.displayName || sanitizeStr(parsed.sender, 22, 'Cơ thủ');
+                const isAdmin = Boolean(meta?.isAdmin && summary?.isAdmin);
+                const sender = !isAdmin && isReservedAdminDisplayName(rawSender) ? 'Cơ thủ' : rawSender;
                 chatRateByKey.set(rateKey, now);
                 const entry = {
                   id: `wc_${now.toString(36)}_${(++worldMsgSeq).toString(36)}`,
@@ -1045,13 +1853,313 @@ server.on('upgrade', (req, socket) => {
                   sender,
                   text: textClean,
                   ts: now,
+                  ...(isAdmin ? { isAdmin: true } : {}),
                 };
                 pushWorldEntryToMenuClients(entry, socket);
+              } else if (parsed.__sys === 'world_megaphone_send') {
+                const meta = lobbyPresenceMeta.get(socket);
+                if (meta?.inMatch) return;
+                const rateKey = meta?.uid || meta?.cid || meta?.key || 'anon';
+                const now = Date.now();
+                const lastAt = megaphoneRateByKey.get(rateKey) || 0;
+                const remainMs = WORLD_MEGAPHONE_COOLDOWN_MS - (now - lastAt);
+                if (remainMs > 0) {
+                  const totalSec = Math.max(1, Math.ceil(remainMs / 1000));
+                  const m = Math.floor(totalSec / 60);
+                  const s = totalSec % 60;
+                  const waitLabel = m > 0 ? `${m} phút ${String(s).padStart(2, '0')} giây` : `${s} giây`;
+                  sendWsJSON(socket, {
+                    __sys: 'world_notice',
+                    error: `Loa lớn đang hồi: chờ ${waitLabel} (mỗi 5 phút dùng 1 lần).`,
+                    megaphoneRetryAt: lastAt + WORLD_MEGAPHONE_COOLDOWN_MS,
+                  });
+                  return;
+                }
+                const textClean = sanitizeStr(parsed.text, 110, '');
+                if (!textClean) return;
+                const summary = meta?.authenticated && meta.uid ? getUserSummaryForQueue(meta.uid) : null;
+                const rawSender = summary?.displayName || sanitizeStr(parsed.sender, 22, 'Cơ thủ');
+                const isAdmin = Boolean(meta?.isAdmin && summary?.isAdmin);
+                const sender = !isAdmin && isReservedAdminDisplayName(rawSender) ? 'Cơ thủ' : rawSender;
+                const rankPoints = summary ? summary.rankPoints : 0;
+                megaphoneRateByKey.set(rateKey, now);
+                const entry = {
+                  id: `wm_${now.toString(36)}_${(++worldMsgSeq).toString(36)}`,
+                  kind: 'megaphone',
+                  sender,
+                  text: textClean,
+                  ts: now,
+                  rankPoints,
+                  ...(isAdmin ? { isAdmin: true } : {}),
+                };
+                pushWorldEntryToMenuClients(entry, socket, { megaphone: true });
+              } else if (parsed.__sys === 'rank_party_create') {
+                const meta = lobbyPresenceMeta.get(socket);
+                const uid = meta?.authenticated ? meta.uid : '';
+                const cid = sanitizeStr(meta?.cid || parsed.cid, 48, '');
+                if (!uid || !cid) {
+                  sendWsJSON(socket, { __sys: 'rank_notice', error: 'Vui lòng đăng nhập để tạo tổ đội.' });
+                  return;
+                }
+                const summary = getUserSummaryForQueue(uid);
+                if (!summary) {
+                  sendWsJSON(socket, { __sys: 'rank_notice', error: 'Tài khoản không đủ điều kiện đấu Rank.' });
+                  return;
+                }
+                const existing = findRankPartyBySocketOrUid(socket, uid);
+                if (existing) {
+                  const self = existing.members.find((m) => m.uid === uid);
+                  if (self) {
+                    self.socket = socket;
+                    self.cid = cid;
+                    self.displayName = summary.displayName;
+                    self.champion = summary.selectedChampion;
+                    self.rankPoints = summary.rankPoints;
+                  }
+                  broadcastRankPartyState(existing);
+                  return;
+                }
+                removeFromRankQueues(socket, uid, true);
+                let code = `D${crypto.randomBytes(3).toString('hex').toUpperCase().slice(0, 5)}`;
+                while (rankParties.has(code)) {
+                  code = `D${crypto.randomBytes(3).toString('hex').toUpperCase().slice(0, 5)}`;
+                }
+                const party = {
+                  code,
+                  members: [
+                    {
+                      socket,
+                      uid: summary.id,
+                      cid,
+                      ipHash: meta?.ipHash || '',
+                      displayName: summary.displayName,
+                      champion: summary.selectedChampion,
+                      rankPoints: summary.rankPoints,
+                      joinedAt: Date.now(),
+                    },
+                  ],
+                  createdAt: Date.now(),
+                };
+                rankParties.set(code, party);
+                broadcastRankPartyState(party);
+              } else if (parsed.__sys === 'rank_party_join') {
+                const meta = lobbyPresenceMeta.get(socket);
+                const uid = meta?.authenticated ? meta.uid : '';
+                const cid = sanitizeStr(meta?.cid || parsed.cid, 48, '');
+                const code = sanitizeCode(parsed.code);
+                if (!uid || !cid) {
+                  sendWsJSON(socket, { __sys: 'rank_notice', error: 'Vui lòng đăng nhập để vào tổ đội.' });
+                  return;
+                }
+                if (!code) {
+                  sendWsJSON(socket, { __sys: 'rank_notice', error: 'Mã tổ đội không hợp lệ.' });
+                  return;
+                }
+                const summary = getUserSummaryForQueue(uid);
+                if (!summary) {
+                  sendWsJSON(socket, { __sys: 'rank_notice', error: 'Tài khoản không đủ điều kiện đấu Rank.' });
+                  return;
+                }
+                const party = rankParties.get(code);
+                if (!party) {
+                  sendWsJSON(socket, { __sys: 'rank_notice', error: 'Không tìm thấy tổ đội hoặc mã đã hết hạn.' });
+                  return;
+                }
+                party.members = party.members.filter((m) => !m.socket.destroyed);
+                if (party.members.length === 0) {
+                  rankParties.delete(code);
+                  sendWsJSON(socket, { __sys: 'rank_notice', error: 'Tổ đội đã giải tán.' });
+                  return;
+                }
+                const alreadyIn = party.members.find((m) => m.uid === uid);
+                if (alreadyIn) {
+                  alreadyIn.socket = socket;
+                  alreadyIn.cid = cid;
+                  alreadyIn.displayName = summary.displayName;
+                  alreadyIn.champion = summary.selectedChampion;
+                  alreadyIn.rankPoints = summary.rankPoints;
+                  broadcastRankPartyState(party);
+                  return;
+                }
+                if (party.members.length >= 2) {
+                  sendWsJSON(socket, { __sys: 'rank_notice', error: 'Tổ đội đã đủ 2 người.' });
+                  return;
+                }
+                removePartyFromRankQueues(party.code);
+                leaveRankParty(socket, uid);
+                removeFromRankQueues(socket, uid, true);
+                party.members.push({
+                  socket,
+                  uid: summary.id,
+                  cid,
+                  ipHash: meta?.ipHash || '',
+                  displayName: summary.displayName,
+                  champion: summary.selectedChampion,
+                  rankPoints: summary.rankPoints,
+                  joinedAt: Date.now(),
+                });
+                broadcastRankPartyState(party);
+              } else if (parsed.__sys === 'rank_party_leave') {
+                const meta = lobbyPresenceMeta.get(socket);
+                leaveRankParty(socket, meta?.uid);
+                sendWsJSON(socket, { __sys: 'rank_party_state', party: null });
+              } else if (parsed.__sys === 'rank_party_kick') {
+                const meta = lobbyPresenceMeta.get(socket);
+                const uid = meta?.authenticated ? meta.uid : '';
+                const targetUid = sanitizeStr(parsed.targetUid, 48, '');
+                if (!uid) return;
+                const party = findRankPartyBySocketOrUid(socket, uid);
+                if (!party || party.members[0]?.uid !== uid || !targetUid || targetUid === uid) return;
+                const idx = party.members.findIndex((m) => m.uid === targetUid);
+                if (idx <= 0) return;
+                removePartyFromRankQueues(party.code);
+                const [kicked] = party.members.splice(idx, 1);
+                if (!kicked.socket.destroyed) {
+                  sendWsJSON(kicked.socket, { __sys: 'rank_party_state', party: null });
+                  sendWsJSON(kicked.socket, { __sys: 'rank_notice', error: 'Trưởng nhóm đã mời bạn rời tổ đội.' });
+                }
+                broadcastRankPartyState(party);
+              } else if (parsed.__sys === 'rank_party_emote') {
+                const meta = lobbyPresenceMeta.get(socket);
+                const party = findRankPartyBySocketOrUid(socket, meta?.uid);
+                if (!party) return;
+                const slot = party.members.findIndex((m) => m.socket === socket || (meta?.uid && m.uid === meta.uid));
+                const emote = sanitizeStr(parsed.emote, 24, '');
+                if (slot < 0 || !emote) return;
+                for (const m of party.members) {
+                  if (!m.socket.destroyed) sendWsJSON(m.socket, { __sys: 'rank_party_emote', slot, emote });
+                }
+              } else if (parsed.__sys === 'rank_party_voice') {
+                const meta = lobbyPresenceMeta.get(socket);
+                const party = findRankPartyBySocketOrUid(socket, meta?.uid);
+                if (!party) return;
+                const fromSlot = party.members.findIndex((m) => m.socket === socket || (meta?.uid && m.uid === meta.uid));
+                if (fromSlot < 0) return;
+                const kind = sanitizeStr(parsed.kind, 12, '');
+                if (!['hello', 'bye', 'offer', 'answer', 'ice'].includes(kind)) return;
+                const out = { __sys: 'rank_party_voice', fromSlot, kind };
+                if (kind === 'hello') {
+                  out.active = Boolean(parsed.active);
+                } else if (kind === 'offer' || kind === 'answer') {
+                  const sdp = parsed.sdp;
+                  if (!sdp || sdp.type !== kind || typeof sdp.sdp !== 'string' || sdp.sdp.length === 0 || sdp.sdp.length > 24000) return;
+                  out.sdp = { type: kind, sdp: sdp.sdp };
+                } else if (kind === 'ice') {
+                  const cand = parsed.candidate;
+                  if (!cand || typeof cand.candidate !== 'string' || cand.candidate.length > 2048) return;
+                  out.candidate = {
+                    candidate: cand.candidate,
+                    sdpMid: typeof cand.sdpMid === 'string' ? cand.sdpMid.slice(0, 32) : null,
+                    sdpMLineIndex: typeof cand.sdpMLineIndex === 'number' ? cand.sdpMLineIndex : null,
+                  };
+                }
+                for (let idx = 0; idx < party.members.length; idx++) {
+                  if (idx === fromSlot) continue;
+                  const target = party.members[idx];
+                  if (!target.socket.destroyed) sendWsJSON(target.socket, out);
+                }
+              } else if (parsed.__sys === 'rank_queue_leave') {
+                const meta = lobbyPresenceMeta.get(socket);
+                removeFromRankQueues(socket, meta?.uid, true);
+                sendWsJSON(socket, { __sys: 'rank_queue_state', queued: false, mode: null, queueCount: 0 });
+              } else if (parsed.__sys === 'rank_queue_join') {
+                const meta = lobbyPresenceMeta.get(socket);
+                const mode = parsed.mode === '2v2' ? '2v2' : '1v1';
+                const uid = meta?.authenticated ? meta.uid : '';
+                const cid = sanitizeStr(meta?.cid || parsed.cid, 48, '');
+                if (!uid || !cid) {
+                  sendWsJSON(socket, { __sys: 'rank_notice', error: 'Vui lòng đăng nhập để tham gia Đấu Rank.' });
+                  return;
+                }
+                const summary = getUserSummaryForQueue(uid);
+                if (!summary) {
+                  sendWsJSON(socket, { __sys: 'rank_notice', error: 'Tài khoản không đủ điều kiện đấu Rank.' });
+                  return;
+                }
+                if (mode === '1v1') {
+                  leaveRankParty(socket, uid);
+                  removeFromRankQueues(socket, uid, true);
+                  rankQueues['1v1'].push({
+                    members: [
+                      {
+                        socket,
+                        uid: summary.id,
+                        cid,
+                        ipHash: meta?.ipHash || '',
+                        displayName: summary.displayName,
+                        champion: summary.selectedChampion,
+                        rankPoints: summary.rankPoints,
+                        joinedAt: Date.now(),
+                      },
+                    ],
+                    joinedAt: Date.now(),
+                  });
+                  if (countQueuedPlayers('1v1') >= 2) {
+                    tryFormRankMatch('1v1');
+                  } else {
+                    broadcastRankQueueState('1v1');
+                  }
+                } else {
+                  const party = findRankPartyBySocketOrUid(socket, uid);
+                  if (party) {
+                    party.members = party.members.filter((m) => !m.socket.destroyed);
+                    if (party.members.length === 0) rankParties.delete(party.code);
+                  }
+                  if (party && party.members.length === 2) {
+                    if (party.members[0].uid !== uid) {
+                      sendWsJSON(socket, { __sys: 'rank_notice', error: 'Chờ trưởng nhóm bấm Tìm trận.' });
+                      return;
+                    }
+                    const refreshedMembers = [];
+                    for (const m of party.members) {
+                      const fresh = getUserSummaryForQueue(m.uid);
+                      if (!fresh) {
+                        sendWsJSON(socket, { __sys: 'rank_notice', error: 'Có thành viên không đủ điều kiện đấu Rank.' });
+                        return;
+                      }
+                      m.displayName = fresh.displayName;
+                      m.champion = fresh.selectedChampion;
+                      m.rankPoints = fresh.rankPoints;
+                      refreshedMembers.push({ ...m, joinedAt: Date.now() });
+                    }
+                    removePartyFromRankQueues(party.code);
+                    for (const m of refreshedMembers) removeFromRankQueues(m.socket, m.uid, false);
+                    rankQueues['2v2'].push({
+                      partyCode: party.code,
+                      members: refreshedMembers,
+                      joinedAt: Date.now(),
+                    });
+                  } else {
+                    removeFromRankQueues(socket, uid, true);
+                    rankQueues['2v2'].push({
+                      partyCode: party?.code,
+                      members: [
+                        {
+                          socket,
+                          uid: summary.id,
+                          cid,
+                          ipHash: meta?.ipHash || '',
+                          displayName: summary.displayName,
+                          champion: summary.selectedChampion,
+                          rankPoints: summary.rankPoints,
+                          joinedAt: Date.now(),
+                        },
+                      ],
+                      joinedAt: Date.now(),
+                    });
+                  }
+                  if (countQueuedPlayers('2v2') >= 4) {
+                    tryFormRankMatch('2v2');
+                  } else {
+                    broadcastRankQueueState('2v2');
+                  }
+                }
               } else if (parsed.__sys === 'world_invite_send') {
                 const meta = lobbyPresenceMeta.get(socket);
                 if (meta?.inMatch) return;
                 const code = sanitizeCode(parsed.code);
                 if (!code) return;
+                const isDuo = Boolean(parsed.isDuo);
                 const rateKey = meta?.uid || meta?.cid || meta?.key || code;
                 const now = Date.now();
                 const lastUserAt = inviteRateByKey.get(rateKey) || 0;
@@ -1067,21 +2175,26 @@ server.on('upgrade', (req, socket) => {
                 }
                 inviteRateByKey.set(rateKey, now);
                 inviteRateByKey.set(`room:${code}`, now);
-                const hostName = sanitizeStr(parsed.hostName, 22, 'Chủ bàn');
-                const roomName = sanitizeStr(parsed.roomName, 42, `Bàn #${code}`);
+                const summary =
+                  meta?.authenticated && meta.uid ? getUserSummaryForQueue(meta.uid) : null;
+                const rawHostName = summary?.displayName || sanitizeStr(parsed.hostName, 22, 'Chủ bàn');
+                const isAdmin = Boolean(meta?.isAdmin && summary?.isAdmin);
+                const hostName = !isAdmin && isReservedAdminDisplayName(rawHostName) ? 'Chủ bàn' : rawHostName;
+                const roomName = sanitizeStr(parsed.roomName, 42, isDuo ? 'Tổ đội Rank 2v2' : `Bàn #${code}`);
                 const gameMode = ['pool8', 'pool9', 'carom3c', 'libre'].includes(parsed.gameMode)
                   ? parsed.gameMode
                   : 'pool8';
-                const maxPlayers = Math.max(2, Math.min(4, Math.trunc(Number(parsed.maxPlayers) || 2)));
+                const maxPlayers = isDuo ? 2 : Math.max(2, Math.min(4, Math.trunc(Number(parsed.maxPlayers) || 2)));
                 const players = Math.max(1, Math.min(maxPlayers, Math.trunc(Number(parsed.players) || 1)));
-                const hasPassword = Boolean(parsed.hasPassword);
+                const hasPassword = isDuo ? false : Boolean(parsed.hasPassword);
                 const entry = {
                   id: `wi_${now.toString(36)}_${(++worldMsgSeq).toString(36)}`,
                   kind: 'invite',
                   sender: hostName,
-                  text: `mời vào bàn ${roomName}`,
+                  text: isDuo ? 'mời tổ đội Rank 2v2' : `mời vào bàn ${roomName}`,
                   ts: now,
-                  invite: { code, roomName, gameMode, players, maxPlayers, hasPassword },
+                  ...(isAdmin ? { isAdmin: true } : {}),
+                  invite: { code, roomName, gameMode, players, maxPlayers, hasPassword, ...(isDuo ? { isDuo: true } : {}) },
                 };
                 pushWorldEntryToMenuClients(entry, socket);
               }
@@ -1115,12 +2228,21 @@ server.on('upgrade', (req, socket) => {
   const rawRole = urlObj.searchParams.get('role');
   const role = rawRole === 'host' ? 'host' : rawRole === 'spectator' ? 'spectator' : 'guest';
   const clientId = sanitizeStr(urlObj.searchParams.get('cid'), 48, '');
+  const verifiedUser = resolveWsAuthUser(req);
+  const clientIp = extractHttpClientIp(req);
+  const net = inspectNetwork(clientIp);
   if (!roomCode) {
+    socket.destroy();
+    return;
+  }
+  if (net.banned && !verifiedUser?.isAdmin) {
+    socket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nIP blocked');
     socket.destroy();
     return;
   }
 
   if (!acceptWsHandshake(req, socket)) return;
+  if (verifiedUser) touchUserNetwork(verifiedUser.id, clientIp);
 
   const roomEntry = rooms.get(roomCode);
   if (!roomEntry) {
@@ -1145,8 +2267,21 @@ server.on('upgrade', (req, socket) => {
   const returningSeat = !isSpec && roomEntry.seats.some(s => s.id === clientId);
   const returningSpec = isSpec && roomEntry.spectators.some(s => s.id === clientId);
   const returning = returningSeat || returningSpec;
-  const allowed = role === 'host' ? clientId === roomEntry.hostClientId :
-    table.canJoin(roomEntry, clientId, isSpec) && (!roomEntry.password || returning || roomEntry.admissions?.[clientId] > Date.now());
+  let allowed =
+    role === 'host'
+      ? clientId === roomEntry.hostClientId
+      : table.canJoin(roomEntry, clientId, isSpec) &&
+        (!roomEntry.password || returning || roomEntry.admissions?.[clientId] > Date.now());
+  if (allowed && roomEntry.isRanked) {
+    if (isSpec || !verifiedUser) {
+      allowed = false;
+    } else {
+      const seatMatch = roomEntry.seats?.find((s) => s.id === clientId);
+      if (!seatMatch || !seatMatch.userId || seatMatch.userId !== verifiedUser.id) {
+        allowed = false;
+      }
+    }
+  }
   if (!allowed) {
     sendWsJSON(socket, {__sys:'room_rejected', reason:'Không thể vào bàn.'});
     socket.end();
@@ -1159,8 +2294,20 @@ server.on('upgrade', (req, socket) => {
     }
   }
   const endpoints = () => Array.from(peers, p => ({id:p.clientId, send:packet => sendWsJSON(p.socket,packet)}));
-  table.arrive(roomEntry, clientId, isSpec);
-  const client = { socket, role, roomCode, clientId };
+  table.arrive(roomEntry, clientId, isSpec, verifiedUser);
+  if (!isSpec) {
+    const arriveSeat = roomEntry.seats?.find((s) => s.id === clientId);
+    if (arriveSeat && !arriveSeat.ipHash) arriveSeat.ipHash = net.netTag;
+  }
+  const client = {
+    socket,
+    role,
+    roomCode,
+    clientId,
+    uid: verifiedUser?.id || '',
+    netTag: net.netTag,
+    subnetTag: net.subnetTag,
+  };
   peers.add(client);
 
   roomEntry.updatedAt = Date.now();
@@ -1287,6 +2434,19 @@ server.on('upgrade', (req, socket) => {
         if (!text.startsWith('{"__sys":')) {
           if (r && peers.has(client) && table.route(r,clientId,text,endpoints())) {
             table.publish(r,toPublicRoom(r),endpoints());
+            if (r.liveMatch?.match?.gameOver && typeof r.liveMatch.match.winnerIndex === 'number') {
+              if (r.isRanked && !r.rankSettled) {
+                settleNodeRankedRoom(r, {
+                  winnerSeat: r.liveMatch.match.winnerIndex,
+                  matchState: r.liveMatch.match,
+                });
+              } else if (!r.isRanked && !r.casualSettled) {
+                settleNodeCasualRoom(r, {
+                  winnerSeat: r.liveMatch.match.winnerIndex,
+                  matchState: r.liveMatch.match,
+                });
+              }
+            }
             syncRoomToLobby(r);
           }
           return;
@@ -1308,6 +2468,27 @@ server.on('upgrade', (req, socket) => {
           }
           if (sys.__sys === 'room_meta' && role === 'host' && r) {
             applyRoomMetaPatch(r, sys);
+            return;
+          }
+          if (sys.__sys === 'rtc_signal' && r) {
+            if (text.length > 16_384) return;
+            if (role !== 'host' && role !== 'guest') return;
+            const sigType = typeof sys.sigType === 'string' ? sys.sigType : '';
+            if (sigType !== 'offer' && sigType !== 'answer' && sigType !== 'ice' && sigType !== 'reset') {
+              return;
+            }
+            if ((r.seats?.length ?? 0) > 2) return;
+            const targetRole = role === 'host' ? 'guest' : 'host';
+            const targets = Array.from(peers).filter((p) => p.role === targetRole);
+            if (targets.length !== 1) return;
+            sendWsJSON(targets[0].socket, {
+              __sys: 'rtc_signal',
+              sigType,
+              gen: typeof sys.gen === 'number' && Number.isFinite(sys.gen) ? Math.trunc(sys.gen) : 0,
+              sdp: typeof sys.sdp === 'string' ? sys.sdp.slice(0, 12_000) : undefined,
+              candidate:
+                sys.candidate && typeof sys.candidate === 'object' ? sys.candidate : undefined,
+            });
             return;
           }
         } catch {

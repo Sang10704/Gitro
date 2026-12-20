@@ -2,6 +2,8 @@ import { cueLine, type WorldCueLine } from './CueStroke';
 import * as THREE from 'three';
 import {
   AssetLoader,
+  disposeObject3D,
+  makeProceduralMapEnv,
   poseChampionAvatar,
   type ChampionRig,
   type LoadedGameAssets,
@@ -12,19 +14,23 @@ import {
   PLAYER_AIM_CLEARANCE,
   clampAvatarPosition,
   computeStandingPosBehindCueBall,
+  setActiveMapCollision,
 } from '../physics/TableCollision';
+import { getMapDefinition, type MapDefinition } from './MapConfig';
 import {
-  isAdminAccount,
+  normalizeMapId,
   type AssistLevel,
   type BallState,
   type CameraMode,
   type ChampionId,
   type GameMode,
+  type MapId,
   type RemoteAvatarState,
   type ShotParams,
   type SpectatorProfile,
   type TableSpec,
 } from '../types/game';
+import { getRankTier } from '../types/rank';
 
 interface ChalkParticle {
   mesh: THREE.Mesh;
@@ -64,6 +70,7 @@ export class BilliardsScene {
   private deflectLine!: THREE.Line;
   private ghostSphere!: THREE.Mesh;
   private placementRing!: THREE.Mesh;
+  private headStringLine!: THREE.Line;
 
   // Player & Opponent LoL Champion Avatars
   private p1Rig: ChampionRig | null = null;
@@ -71,8 +78,20 @@ export class BilliardsScene {
   private p1Id: ChampionId = 'ekko';
   private p2Id: ChampionId = 'braum';
 
-  // Table lamp prop
+  // Table lamp prop & dynamic map environments
   private overheadLampGroup = new THREE.Group();
+  private hemiLight!: THREE.HemisphereLight;
+  private spotLights: THREE.SpotLight[] = [];
+  private fill1Light!: THREE.PointLight;
+  private fill2Light!: THREE.PointLight;
+  private activeMapId: MapId = 'club';
+  private activeMapDef: MapDefinition = getMapDefinition('club');
+  private activeMapGroup: THREE.Group | null = null;
+  private activeEnvTarget: THREE.WebGLRenderTarget | null = null;
+  private skyGroup = new THREE.Group();
+  private sofaGroup = new THREE.Group();
+  private sofaLoaded = false;
+  private mapLoadNonce = 0;
   private particles: ChalkParticle[] = [];
   private particleGeo = new THREE.SphereGeometry(0.0045, 6, 6);
 
@@ -102,11 +121,11 @@ export class BilliardsScene {
 
   constructor(canvas: HTMLCanvasElement) {
     const rawDpr = window.devicePixelRatio || 1;
-    const maxDpr = window.innerWidth > 1280 ? 1.15 : 1.25;
+    const maxDpr = window.innerWidth > 1280 ? 1.5 : 1.75;
     this.baseDpr = Math.min(rawDpr, maxDpr);
     this.renderer = new THREE.WebGLRenderer({
       canvas,
-      antialias: rawDpr <= 1.25,
+      antialias: true,
       powerPreference: 'high-performance',
     });
     this.renderer.setPixelRatio(this.baseDpr);
@@ -135,6 +154,8 @@ export class BilliardsScene {
     this.setupLights();
     this.setupAimGuides();
 
+    this.scene.add(this.skyGroup);
+    this.scene.add(this.sofaGroup);
     this.scene.add(this.tableGroup);
     this.scene.add(this.ballsGroup);
     this.scene.add(this.chalkPropsGroup);
@@ -144,10 +165,11 @@ export class BilliardsScene {
   }
 
   private setupLights() {
-    const hemi = new THREE.HemisphereLight('#dce7ff', '#3a2419', 1.15);
-    this.scene.add(hemi);
+    this.hemiLight = new THREE.HemisphereLight('#dce7ff', '#3a2419', 1.15);
+    this.scene.add(this.hemiLight);
 
     // Dual overhead billiard table lights (1 primary shadow caster to keep 60fps smooth!)
+    this.spotLights = [];
     for (const lx of [-0.68, 0.68]) {
       const spot = new THREE.SpotLight('#fff3d6', 14.5, 9, Math.PI / 3.1, 0.48, 1.4);
       spot.position.set(lx, 2.38, 0);
@@ -157,18 +179,19 @@ export class BilliardsScene {
         spot.shadow.mapSize.set(512, 512);
         spot.shadow.bias = -0.0005;
       }
+      this.spotLights.push(spot);
       this.scene.add(spot);
       this.scene.add(spot.target);
     }
 
     // Room ambient fill so LoL champions walking around the room are clearly lit
-    const roomFill1 = new THREE.PointLight('#ffdca8', 6.5, 16, 1.3);
-    roomFill1.position.set(0, 2.55, 2.4);
-    this.scene.add(roomFill1);
+    this.fill1Light = new THREE.PointLight('#ffdca8', 6.5, 16, 1.3);
+    this.fill1Light.position.set(0, 2.55, 2.4);
+    this.scene.add(this.fill1Light);
 
-    const roomFill2 = new THREE.PointLight('#a5c4ff', 5.2, 16, 1.3);
-    roomFill2.position.set(0, 2.55, -2.4);
-    this.scene.add(roomFill2);
+    this.fill2Light = new THREE.PointLight('#a5c4ff', 5.2, 16, 1.3);
+    this.fill2Light.position.set(0, 2.55, -2.4);
+    this.scene.add(this.fill2Light);
 
     // Classic brass & emerald billiard shade lamps suspended above the table
     const shadeMat = new THREE.MeshStandardMaterial({
@@ -244,18 +267,33 @@ export class BilliardsScene {
     this.ghostSphere.visible = false;
 
     this.placementRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.032, 0.045, 28),
+      new THREE.RingGeometry(0.036, 0.058, 36),
       new THREE.MeshBasicMaterial({
         color: '#34d399',
         side: THREE.DoubleSide,
         transparent: true,
-        opacity: 0.9,
+        opacity: 0.92,
       })
     );
     this.placementRing.rotation.x = -Math.PI / 2;
     this.placementRing.visible = false;
 
-    this.guideGroup.add(this.cueLine, this.targetLine, this.deflectLine, this.ghostSphere, this.placementRing);
+    this.headStringLine = this.makePreallocatedLine(
+      new THREE.LineBasicMaterial({
+        color: '#38bdf8',
+        transparent: true,
+        opacity: 0.52,
+      })
+    );
+
+    this.guideGroup.add(
+      this.cueLine,
+      this.targetLine,
+      this.deflectLine,
+      this.ghostSphere,
+      this.placementRing,
+      this.headStringLine
+    );
   }
 
   async init(
@@ -279,13 +317,238 @@ export class BilliardsScene {
     this.setTableMode('pool8');
     const partnerChamp: ChampionId = initialChampion === 'braum' ? 'ekko' : 'braum';
     this.setChampions(initialChampion, partnerChamp);
+    this.applyMapMetadata('club');
+    void this.ensureSofaMounted();
     this.loader.preloadOtherChampions(this.assets, initialChampion);
     return this.assets;
   }
 
+  getActiveMapId(): MapId {
+    return this.activeMapId;
+  }
+
+  private rebuildSkyAtmosphere(style: MapDefinition['skyStyle']) {
+    while (this.skyGroup.children.length > 0) {
+      const ch = this.skyGroup.children[0];
+      this.skyGroup.remove(ch);
+      disposeObject3D(ch);
+    }
+    if (style === 'none') return;
+
+    const topCol = style === 'daylight' ? new THREE.Color('#2d6db3') : new THREE.Color('#0c1730');
+    const midCol = style === 'daylight' ? new THREE.Color('#8ec5ea') : new THREE.Color('#1f3459');
+    const horCol = style === 'daylight' ? new THREE.Color('#f6dfc1') : new THREE.Color('#5a4869');
+
+    const domeGeo = new THREE.SphereGeometry(125, 20, 14);
+    const domeMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+      uniforms: {
+        uTop: { value: topCol },
+        uMid: { value: midCol },
+        uHor: { value: horCol },
+      },
+      vertexShader: `
+        varying vec3 vDir;
+        void main() {
+          vDir = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uTop;
+        uniform vec3 uMid;
+        uniform vec3 uHor;
+        varying vec3 vDir;
+        void main() {
+          float h = clamp(vDir.y, 0.0, 1.0);
+          vec3 col = mix(uHor, uMid, smoothstep(0.0, 0.24, h));
+          col = mix(col, uTop, smoothstep(0.24, 0.85, h));
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    });
+    const dome = new THREE.Mesh(domeGeo, domeMat);
+    dome.frustumCulled = false;
+    this.skyGroup.add(dome);
+
+    if (style === 'daylight') {
+      // Soft distant ground skirt outside stadium fence so horizon never shows an empty void
+      const groundGeo = new THREE.CircleGeometry(120, 24);
+      const groundMat = new THREE.MeshBasicMaterial({ color: '#395e3a' });
+      const ground = new THREE.Mesh(groundGeo, groundMat);
+      ground.rotation.x = -Math.PI / 2;
+      ground.position.y = -0.06;
+      this.skyGroup.add(ground);
+
+      // Lightweight instanced cloud puffs (1 draw call, zero textures)
+      const cloudGeo = new THREE.SphereGeometry(1, 8, 6);
+      const cloudMat = new THREE.MeshBasicMaterial({
+        color: '#fff8ef',
+        transparent: true,
+        opacity: 0.72,
+        depthWrite: false,
+      });
+      const count = 24;
+      const clouds = new THREE.InstancedMesh(cloudGeo, cloudMat, count);
+      const dummy = new THREE.Object3D();
+      for (let i = 0; i < count; i++) {
+        const ang = (i / count) * Math.PI * 2 + (i % 3) * 0.22;
+        const rad = 42 + (i % 5) * 14;
+        dummy.position.set(
+          Math.cos(ang) * rad,
+          20 + (i % 4) * 5.5,
+          Math.sin(ang) * rad
+        );
+        const sx = 5.5 + (i % 4) * 2.4;
+        const sy = 1.6 + (i % 3) * 0.7;
+        const sz = 3.2 + (i % 3) * 1.4;
+        dummy.scale.set(sx, sy, sz);
+        dummy.rotation.y = ang;
+        dummy.updateMatrix();
+        clouds.setMatrixAt(i, dummy.matrix);
+      }
+      clouds.instanceMatrix.needsUpdate = true;
+      clouds.frustumCulled = false;
+      this.skyGroup.add(clouds);
+    }
+  }
+
+  private async ensureSofaMounted() {
+    if (this.sofaLoaded) {
+      this.positionSofaForActiveMap();
+      return;
+    }
+    try {
+      const sofa = await this.loader.loadSofaTemplate();
+      if (!this.sofaLoaded) {
+        this.sofaLoaded = true;
+        this.sofaGroup.add(sofa.clone());
+      }
+      this.positionSofaForActiveMap();
+    } catch {
+      // Sofa is optional; map remains fully playable without it
+    }
+  }
+
+  private positionSofaForActiveMap() {
+    const { sofa } = this.activeMapDef;
+    this.sofaGroup.position.set(sofa.x, 0, sofa.z);
+    this.sofaGroup.rotation.y = sofa.yaw;
+    this.sofaGroup.visible = true;
+  }
+
+  private applyMapMetadata(mapId: MapId) {
+    const def = getMapDefinition(mapId);
+    this.activeMapId = def.id;
+    this.activeMapDef = def;
+
+    setActiveMapCollision(def.roomHalfX, def.roomHalfZ, [
+      def.sofa.obstacle,
+      ...(def.extraObstacles ?? []),
+    ]);
+    this.positionSofaForActiveMap();
+
+    const L = def.lighting;
+    this.scene.background = new THREE.Color(L.bgColor);
+    this.scene.fog = new THREE.FogExp2(L.fogColor, L.fogDensity);
+    this.renderer.toneMappingExposure = L.exposure;
+
+    this.hemiLight.color.set(L.hemiSky);
+    this.hemiLight.groundColor.set(L.hemiGround);
+    this.hemiLight.intensity = L.hemiIntensity;
+    for (const sp of this.spotLights) {
+      sp.color.set(L.spotColor);
+      sp.intensity = L.spotIntensity;
+    }
+    this.fill1Light.color.set(L.fill1Color);
+    this.fill1Light.intensity = L.fill1Intensity;
+    this.fill2Light.color.set(L.fill2Color);
+    this.fill2Light.intensity = L.fill2Intensity;
+
+    if (this.camera.far !== def.cameraFar) {
+      this.camera.far = def.cameraFar;
+      this.camera.updateProjectionMatrix();
+    }
+
+    this.overheadLampGroup.visible = def.showOverheadLamp;
+    this.rebuildSkyAtmosphere(def.skyStyle);
+
+    // Refresh lightweight PMREM reflection map for phenolic balls & dispose previous dynamic RT
+    if (this.activeEnvTarget) {
+      this.activeEnvTarget.dispose();
+      this.activeEnvTarget = null;
+    }
+    if (def.id === 'club' && this.assets?.envTexture) {
+      this.scene.environment = this.assets.envTexture;
+    } else {
+      this.activeEnvTarget = makeProceduralMapEnv(this.renderer, L);
+      this.scene.environment = this.activeEnvTarget.texture;
+    }
+    this.renderer.shadowMap.needsUpdate = true;
+  }
+
+  /**
+   * Switches the active 3D map cleanly: lazy-loads the compressed GLB on demand,
+   * disposes the previous dynamic map's GPU resources, and updates bounds + sky + sofa.
+   */
+  async setMap(rawMapId?: MapId | null): Promise<void> {
+    const nextId = normalizeMapId(rawMapId);
+    if (!this.assets) {
+      this.activeMapId = nextId;
+      return;
+    }
+    if (nextId === this.activeMapId && (nextId === 'club' || this.activeMapGroup)) {
+      this.applyMapMetadata(nextId);
+      void this.ensureSofaMounted();
+      return;
+    }
+
+    const nonce = ++this.mapLoadNonce;
+    this.applyMapMetadata(nextId);
+    void this.ensureSofaMounted();
+
+    if (nextId === 'club') {
+      if (this.activeMapGroup) {
+        this.scene.remove(this.activeMapGroup);
+        disposeObject3D(this.activeMapGroup);
+        this.activeMapGroup = null;
+      }
+      this.assets.room.visible = true;
+      this.renderer.shadowMap.needsUpdate = true;
+      return;
+    }
+
+    try {
+      const loadedGroup = await this.loader.loadMapEnvironment(nextId);
+      if (nonce !== this.mapLoadNonce) {
+        if (loadedGroup) disposeObject3D(loadedGroup);
+        return;
+      }
+      if (this.activeMapGroup) {
+        this.scene.remove(this.activeMapGroup);
+        disposeObject3D(this.activeMapGroup);
+        this.activeMapGroup = null;
+      }
+      if (loadedGroup) {
+        this.assets.room.visible = false;
+        this.activeMapGroup = loadedGroup;
+        this.scene.add(loadedGroup);
+      } else {
+        this.assets.room.visible = true;
+      }
+      this.renderer.shadowMap.needsUpdate = true;
+    } catch {
+      if (nonce === this.mapLoadNonce) {
+        this.assets.room.visible = true;
+      }
+    }
+  }
+
   private matchRigs: ChampionRig[] = [];
   private localSpectatorRig: ChampionRig | null = null;
-  private remoteSpectatorRigs = new Map<string, { champion: ChampionId; name: string; rig: ChampionRig }>();
+  private remoteSpectatorRigs = new Map<string, { champion: ChampionId; name: string; isAdmin?: boolean; rig: ChampionRig }>();
   private spectatorSyncSeq = 0;
 
   private removeRigNameplate(rig: ChampionRig) {
@@ -300,7 +563,8 @@ export class BilliardsScene {
 
   private buildNameplateTexture(
     displayName: string,
-    isAdmin: boolean
+    isAdmin: boolean,
+    rankPoints?: number
   ): { texture: THREE.CanvasTexture; aspect: number } | null {
     if (typeof document === 'undefined') return null;
     const canvas = document.createElement('canvas');
@@ -311,11 +575,14 @@ export class BilliardsScene {
     ctx.font = font;
     const label = displayName.trim().slice(0, 24) || 'Cơ thủ';
     const textW = Math.ceil(ctx.measureText(label).width);
+    const tier = typeof rankPoints === 'number' && Number.isFinite(rankPoints) ? getRankTier(rankPoints) : null;
+    const gemW = tier ? 18 : 0;
+    const gemGap = tier ? 10 : 0;
     const crownW = isAdmin ? 28 : 0;
     const crownGap = isAdmin ? 10 : 0;
     const padX = 24;
     const height = 66;
-    const width = Math.max(96, textW + crownW + crownGap + padX * 2);
+    const width = Math.max(96, textW + gemW + gemGap + crownW + crownGap + padX * 2);
 
     canvas.width = width;
     canvas.height = height;
@@ -330,14 +597,47 @@ export class BilliardsScene {
 
     ctx.beginPath();
     ctx.roundRect(bx, by, bw, bh, r);
-    ctx.fillStyle = isAdmin ? 'rgba(8, 19, 22, 0.58)' : 'rgba(7, 17, 20, 0.42)';
+    if (tier) {
+      const grad = ctx.createLinearGradient(bx, by, bx + bw, by + bh);
+      grad.addColorStop(0, `${tier.color}38`);
+      grad.addColorStop(1, 'rgba(5, 14, 17, 0.86)');
+      ctx.fillStyle = grad;
+    } else {
+      ctx.fillStyle = isAdmin ? 'rgba(8, 19, 22, 0.58)' : 'rgba(7, 17, 20, 0.42)';
+    }
     ctx.fill();
-    ctx.lineWidth = 1.6;
-    ctx.strokeStyle = isAdmin ? 'rgba(244, 211, 149, 0.46)' : 'rgba(255, 255, 255, 0.14)';
+    ctx.lineWidth = tier ? 2.4 : 1.6;
+    ctx.strokeStyle = tier
+      ? `${tier.color}cc`
+      : isAdmin
+      ? 'rgba(244, 211, 149, 0.46)'
+      : 'rgba(255, 255, 255, 0.14)';
     ctx.stroke();
 
     let cursorX = padX;
     const centerY = height * 0.5;
+
+    if (tier) {
+      const gx = cursorX + gemW * 0.5;
+      const gy = centerY;
+      const hr = gemW * 0.44;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(gx, gy - hr);
+      ctx.lineTo(gx + hr, gy);
+      ctx.lineTo(gx, gy + hr);
+      ctx.lineTo(gx - hr, gy);
+      ctx.closePath();
+      ctx.shadowColor = tier.color;
+      ctx.shadowBlur = 10;
+      ctx.fillStyle = tier.color;
+      ctx.fill();
+      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.88)';
+      ctx.stroke();
+      ctx.restore();
+      cursorX += gemW + gemGap;
+    }
 
     if (isAdmin) {
       // Crisp geometric 5-point vector crown in Gitro gold (#f4d395)
@@ -375,7 +675,7 @@ export class BilliardsScene {
     ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
     ctx.shadowBlur = 4;
     ctx.shadowOffsetY = 1;
-    ctx.fillStyle = isAdmin ? 'rgba(255, 246, 220, 0.95)' : 'rgba(238, 245, 243, 0.84)';
+    ctx.fillStyle = isAdmin || tier ? 'rgba(255, 249, 237, 0.96)' : 'rgba(238, 245, 243, 0.84)';
     ctx.fillText(label, cursorX, centerY + 0.5);
 
     const texture = new THREE.CanvasTexture(canvas);
@@ -386,7 +686,13 @@ export class BilliardsScene {
     return { texture, aspect: width / height };
   }
 
-  private syncRigNameplate(rig: ChampionRig | null, rawName: string | undefined, visible: boolean) {
+  private syncRigNameplate(
+    rig: ChampionRig | null,
+    rawName: string | undefined,
+    visible: boolean,
+    rankPoints?: number,
+    isAdminFlag?: boolean
+  ) {
     if (!rig) return;
     const cleanName = (rawName || '').trim();
     if (!visible || !rig.root.visible || !cleanName) {
@@ -395,18 +701,20 @@ export class BilliardsScene {
       return;
     }
 
-    const isAdmin = isAdminAccount(cleanName);
-    const key = `${isAdmin ? '1' : '0'}:${cleanName}`;
+    const isAdmin = isAdminFlag === true;
+    const tierId = typeof rankPoints === 'number' && Number.isFinite(rankPoints) ? getRankTier(rankPoints).id : 'none';
+    const key = `${tierId}:${isAdmin ? '1' : '0'}:${cleanName}`;
     let entry = this.rigNameplates.get(rig);
 
     if (!entry || entry.key !== key) {
-      const built = this.buildNameplateTexture(cleanName, isAdmin);
+      const built = this.buildNameplateTexture(cleanName, isAdmin, rankPoints);
       if (!built) return;
+      const targetOpacity = tierId !== 'none' || isAdmin ? 0.92 : 0.72;
       if (!entry) {
         const mat = new THREE.SpriteMaterial({
           map: built.texture,
           transparent: true,
-          opacity: isAdmin ? 0.88 : 0.72,
+          opacity: targetOpacity,
           depthTest: true,
           depthWrite: false,
         });
@@ -419,7 +727,7 @@ export class BilliardsScene {
         const mat = entry.sprite.material as THREE.SpriteMaterial;
         mat.map?.dispose();
         mat.map = built.texture;
-        mat.opacity = isAdmin ? 0.88 : 0.72;
+        mat.opacity = targetOpacity;
         mat.needsUpdate = true;
         entry.key = key;
         entry.aspect = built.aspect;
@@ -520,6 +828,7 @@ export class BilliardsScene {
       const existing = this.remoteSpectatorRigs.get(s.id);
       if (existing && existing.champion === s.champion) {
         existing.name = s.name;
+        existing.isAdmin = s.isAdmin === true;
         continue;
       }
       if (existing) {
@@ -535,7 +844,7 @@ export class BilliardsScene {
       );
       rig.root.position.set(0, 0, 2.05);
       this.scene.add(rig.root);
-      this.remoteSpectatorRigs.set(s.id, { champion: s.champion, name: s.name, rig });
+      this.remoteSpectatorRigs.set(s.id, { champion: s.champion, name: s.name, isAdmin: s.isAdmin === true, rig });
     }
     this.renderer.shadowMap.needsUpdate = true;
   }
@@ -644,7 +953,8 @@ export class BilliardsScene {
     spec: TableSpec,
     prevBalls?: BallState[] | null,
     interpAlpha = 1,
-    visualOffsets?: Map<number, { x: number; z: number }> | null
+    visualOffsets?: Map<number, { x: number; z: number }> | null,
+    allowFallingDrop = false
   ) {
     const aliveIds = new Set(balls.map((b) => b.id));
     let shadowDirty = false;
@@ -698,7 +1008,9 @@ export class BilliardsScene {
         pz += off.z;
       }
 
-      const nextVisible = !(b.pocketed && py <= spec.bedY - 0.11);
+      const nextVisible = b.pocketed
+        ? allowFallingDrop && py > spec.bedY - 0.085
+        : true;
       if (
         mesh.visible !== nextVisible ||
         Math.abs(px - mesh.position.x) + Math.abs(py - mesh.position.y) + Math.abs(pz - mesh.position.z) > 1e-4
@@ -761,7 +1073,8 @@ export class BilliardsScene {
     shotParams: ShotParams,
     assistLevel: AssistLevel,
     ballInHand: boolean,
-    placementPos: { x: number; z: number; valid: boolean } | null
+    placementPos: { x: number; z: number; valid: boolean } | null,
+    behindHeadString = false
   ) {
     this.placementRing.visible = ballInHand && placementPos !== null;
     if (ballInHand && placementPos) {
@@ -769,6 +1082,16 @@ export class BilliardsScene {
       (this.placementRing.material as THREE.MeshBasicMaterial).color.set(
         placementPos.valid ? '#34d399' : '#ef4444'
       );
+    }
+
+    if (ballInHand && behindHeadString) {
+      this.setPreallocatedLinePoints(this.headStringLine, [
+        { x: spec.headStringX, y: spec.bedY + 0.003, z: -spec.halfWidth + 0.01 },
+        { x: spec.headStringX, y: spec.bedY + 0.003, z: spec.halfWidth - 0.01 },
+      ]);
+      this.headStringLine.visible = true;
+    } else {
+      this.headStringLine.visible = false;
     }
 
     if (!visible || assistLevel === 'realistic') {
@@ -868,11 +1191,16 @@ export class BilliardsScene {
     spectatorPoses?: Map<string, RemoteAvatarState>;
     spectatorEmotes?: Map<string, ActiveEmotePose>;
     playerNames?: string[];
+    playerRankPoints?: Array<number | undefined>;
+    playerIsAdmins?: boolean[];
     localSpectatorName?: string;
+    localSpectatorRankPoints?: number;
+    localSpectatorIsAdmin?: boolean;
     localPlayerIndex: number;
     cameraMode: CameraMode;
     thirdPerson: boolean;
     localApproaching?: boolean;
+    localSeated?: boolean;
     spec: TableSpec;
     localWalkPos: { x: number; z: number; yaw: number; speed: number };
     localAim: {
@@ -891,7 +1219,7 @@ export class BilliardsScene {
       z: number;
       yaw: number;
       speed: number;
-      mode: 'idle' | 'walk' | 'aim';
+      mode: 'idle' | 'walk' | 'aim' | 'sit';
       pullback: number;
       strikeThrust: number;
       elevationDeg: number;
@@ -925,20 +1253,21 @@ export class BilliardsScene {
       rig.root.visible=showOpponent;
       if (!showOpponent) return;
       const pose=opts.remotePoses.get(i);
+      const isSit = pose?.mode === 'sit';
       const x=pose?.x ?? (i%2 ? 2.2 : -2.2);
       const z=pose?.z ?? (i>1 ? -1.4 : 1.4);
-      const safe=clampAvatarPosition(x, z, spec);
+      const safe=clampAvatarPosition(x, z, spec, { ignoreObstacles: isSit });
       const smooth=1-Math.exp(-16*dt);
       rig.root.position.x+=(safe.x-rig.root.position.x)*smooth;
       rig.root.position.z+=(safe.z-rig.root.position.z)*smooth;
       rig.root.rotation.y=pose?.yaw ?? Math.atan2(-safe.x,-safe.z);
       poseChampionAvatar(rig,{
-        mode:pose?.mode==='walk'?'walk':'idle',
-        walkSpeed:pose?.speed??0,
+        mode: isSit ? 'sit' : pose?.mode==='walk' ? 'walk' : 'idle',
+        walkSpeed: isSit ? 0 : (pose?.speed??0),
         time,
         dt,
-        showCue:true,
-        emote:opts.remoteEmotes?.get(i) ?? null,
+        showCue: !isSit,
+        emote: isSit ? null : (opts.remoteEmotes?.get(i) ?? null),
       });
     });
 
@@ -947,7 +1276,7 @@ export class BilliardsScene {
       if (showLocalBody) {
         const wasHidden = !localRig.root.visible;
         localRig.root.visible = true;
-        if (!isLocalSpectator && !opts.localApproaching && cameraMode === 'aim' && localAim.isAiming) {
+        if (!isLocalSpectator && !opts.localApproaching && !opts.localSeated && cameraMode === 'aim' && localAim.isAiming) {
           const stand = computeStandingPosBehindCueBall(
             localAim.cueBallPos,
             localAim.aimAngle,
@@ -973,27 +1302,28 @@ export class BilliardsScene {
           });
         } else {
           if (this.aimCueMesh) this.aimCueMesh.visible = true;
-          const safe = opts.localApproaching
+          const isSeated = Boolean(opts.localSeated);
+          const safe = opts.localApproaching || isSeated
             ? localWalkPos
             : clampAvatarPosition(localWalkPos.x, localWalkPos.z, spec, {
                 otherPos: showOpponent ? { x: opponentState.x, z: opponentState.z } : null,
               });
-          if (wasHidden) {
+          if (wasHidden || isSeated) {
             localRig.root.position.set(safe.x, 0, safe.z);
             localRig.root.rotation.y = localWalkPos.yaw;
           } else {
             this.leaveStance(localRig, safe, localWalkPos.yaw, dt);
           }
           poseChampionAvatar(localRig, {
-            mode: localWalkPos.speed > 0.08 ? 'walk' : 'idle',
-            walkSpeed: localWalkPos.speed,
+            mode: isSeated ? 'sit' : localWalkPos.speed > 0.08 ? 'walk' : 'idle',
+            walkSpeed: isSeated ? 0 : localWalkPos.speed,
             time,
             dt,
             pullback: 0,
             strikeThrust: 0,
             elevationDeg: 5,
-            showCue: !isLocalSpectator,
-            emote: localEmote,
+            showCue: !isLocalSpectator && !isSeated,
+            emote: isSeated ? null : localEmote,
           });
         }
       } else {
@@ -1009,23 +1339,24 @@ export class BilliardsScene {
       rig.root.visible = showOpponent;
       if (!showOpponent) continue;
       const pose = opts.spectatorPoses?.get(specId);
+      const isSit = pose?.mode === 'sit';
       const fallbackX = (specIdx % 2 === 0 ? 1 : -1) * (0.65 + Math.floor(specIdx / 2) * 0.65);
       const rawX = pose?.x ?? fallbackX;
       const rawZ = pose?.z ?? 2.05;
-      const safe = clampAvatarPosition(rawX, rawZ, spec);
+      const safe = clampAvatarPosition(rawX, rawZ, spec, { ignoreObstacles: isSit });
       const yaw = pose?.yaw ?? Math.atan2(-safe.x, -safe.z);
       this.leaveStance(rig, safe, yaw, dt);
       const spd = pose?.mode === 'walk' ? (pose.speed ?? 1.6) : 0;
       poseChampionAvatar(rig, {
-        mode: spd > 0.08 ? 'walk' : 'idle',
-        walkSpeed: spd,
+        mode: isSit ? 'sit' : spd > 0.08 ? 'walk' : 'idle',
+        walkSpeed: isSit ? 0 : spd,
         time,
         dt,
         pullback: 0,
         strikeThrust: 0,
         elevationDeg: 5,
         showCue: false,
-        emote: opts.spectatorEmotes?.get(specId) ?? null,
+        emote: isSit ? null : (opts.spectatorEmotes?.get(specId) ?? null),
       });
       specIdx += 1;
     }
@@ -1033,7 +1364,8 @@ export class BilliardsScene {
     if (oppRig) {
       oppRig.root.visible = showOpponent;
       if (showOpponent) {
-        const line = opponentState.worldCue;
+        const isOppSit = opponentState.mode === 'sit';
+        const line = isOppSit ? null : opponentState.worldCue;
         const stand = line && computeStandingPosBehindCueBall(
           line.ballCenter, Math.atan2(-line.buttDirWorld.z, -line.buttDirWorld.x), spec
         );
@@ -1044,39 +1376,43 @@ export class BilliardsScene {
           // AI or approaching remote player follows a checked route, including its closer final step.
           const safe = opponentState.approaching
             ? clampAvatarPosition(opponentState.x, opponentState.z, spec, { clearance: PLAYER_AIM_CLEARANCE })
-            : clampAvatarPosition(opponentState.x, opponentState.z, spec);
+            : clampAvatarPosition(opponentState.x, opponentState.z, spec, { ignoreObstacles: isOppSit });
           this.leaveStance(oppRig, safe, opponentState.yaw, dt);
         }
         poseChampionAvatar(oppRig, {
           mode: opponentState.mode,
-          worldCue: opponentState.worldCue,
-          walkSpeed: opponentState.speed,
+          worldCue: isOppSit ? null : opponentState.worldCue,
+          walkSpeed: isOppSit ? 0 : opponentState.speed,
           time,
           dt,
-          pullback: opponentState.pullback,
-          strikeThrust: opponentState.strikeThrust,
+          pullback: isOppSit ? 0 : opponentState.pullback,
+          strikeThrust: isOppSit ? 0 : opponentState.strikeThrust,
           elevationDeg: opponentState.elevationDeg,
-          showCue: true,
-          emote: opponentState.emote ?? null,
+          showCue: !isOppSit,
+          emote: isOppSit ? null : (opponentState.emote ?? null),
         });
       }
     }
 
-    // Update subtle 3D overhead player nameplates (with gold Admin crown for Cần Thơ)
+    // Update subtle 3D overhead player nameplates (highlighted by Rank tier + Admin crown)
     const names = opts.playerNames ?? [];
+    const rps = opts.playerRankPoints ?? [];
+    const admins = opts.playerIsAdmins ?? [];
     for (let i = 0; i < this.matchRigs.length; i++) {
       const rig = this.matchRigs[i];
-      this.syncRigNameplate(rig, names[i], rig.root.visible);
+      this.syncRigNameplate(rig, names[i], rig.root.visible, rps[i], Boolean(admins[i]));
     }
     if (this.localSpectatorRig) {
       this.syncRigNameplate(
         this.localSpectatorRig,
         opts.localSpectatorName,
-        this.localSpectatorRig.root.visible
+        this.localSpectatorRig.root.visible,
+        opts.localSpectatorRankPoints,
+        Boolean(opts.localSpectatorIsAdmin)
       );
     }
     for (const entry of this.remoteSpectatorRigs.values()) {
-      this.syncRigNameplate(entry.rig, entry.name, entry.rig.root.visible);
+      this.syncRigNameplate(entry.rig, entry.name, entry.rig.root.visible, undefined, Boolean(entry.isAdmin));
     }
   }
 
@@ -1088,6 +1424,10 @@ export class BilliardsScene {
     cameraMode: CameraMode;
     thirdPerson: boolean;
     approaching?: boolean;
+    seated?: boolean;
+    placementTopView?: boolean;
+    isDraggingCueBall?: boolean;
+    behindHeadString?: boolean;
     walkPos: { x: number; z: number; yaw: number; pitch: number; speed: number };
     eyeHeight: number;
     anchorBallPos: { x: number; y: number; z: number };
@@ -1104,6 +1444,9 @@ export class BilliardsScene {
       cameraMode,
       thirdPerson,
       approaching = false,
+      placementTopView = false,
+      isDraggingCueBall = false,
+      behindHeadString = false,
       walkPos,
       eyeHeight,
       anchorBallPos,
@@ -1117,6 +1460,12 @@ export class BilliardsScene {
       dt,
     } = opts;
 
+    this.overheadLampGroup.visible =
+      this.activeMapDef.showOverheadLamp && !(placementTopView && cameraMode !== 'walk' && !isSimulating);
+
+    const clampX = this.activeMapDef.cameraClampX;
+    const clampZ = this.activeMapDef.cameraClampZ;
+
     const dirX = Math.cos(aimAngle);
     const dirZ = Math.sin(aimAngle);
 
@@ -1127,31 +1476,31 @@ export class BilliardsScene {
       const awayDist = Math.hypot(awayX, awayZ);
       const ux = awayDist > 0.05 ? awayX / awayDist : -dirX;
       const uz = awayDist > 0.05 ? awayZ / awayDist : -dirZ;
-      const camX = Math.max(-4.72, Math.min(4.72, walkPos.x + ux * 1.32));
-      const camZ = Math.max(-3.42, Math.min(3.42, walkPos.z + uz * 1.32));
+      const camX = Math.max(-clampX, Math.min(clampX, walkPos.x + ux * 1.32));
+      const camZ = Math.max(-clampZ, Math.min(clampZ, walkPos.z + uz * 1.32));
       this.camTargetPos.set(camX, 1.72, camZ);
       this.camTargetLook.set(anchorBallPos.x, anchorBallPos.y + 0.08, anchorBallPos.z);
     } else if (cameraMode === 'walk') {
       const forwardX = -Math.sin(walkPos.yaw) * Math.cos(walkPos.pitch);
       const forwardY = Math.sin(walkPos.pitch);
       const forwardZ = -Math.cos(walkPos.yaw) * Math.cos(walkPos.pitch);
-      const standEye = Math.max(1.52, eyeHeight);
+      const standEye = opts.seated ? 1.14 : Math.max(1.52, eyeHeight);
 
       if (thirdPerson) {
-        // Over-the-shoulder Third-Person follow behind walking champion
-        const camBack = 1.85;
-        const cx = Math.max(-4.75, Math.min(4.75, walkPos.x - forwardX * camBack));
-        const cz = Math.max(-3.45, Math.min(3.45, walkPos.z - forwardZ * camBack));
-        this.camTargetPos.set(cx, 1.82 - walkPos.pitch * 0.45, cz);
+        // Over-the-shoulder Third-Person follow behind walking/seated champion
+        const camBack = opts.seated ? 1.55 : 1.85;
+        const cx = Math.max(-clampX, Math.min(clampX, walkPos.x - forwardX * camBack));
+        const cz = Math.max(-clampZ, Math.min(clampZ, walkPos.z - forwardZ * camBack));
+        this.camTargetPos.set(cx, (opts.seated ? 1.48 : 1.82) - walkPos.pitch * 0.45, cz);
         this.camTargetLook.set(
           walkPos.x + forwardX * 2.2,
-          1.12 + forwardY * 1.4,
+          (opts.seated ? 0.92 : 1.12) + forwardY * 1.4,
           walkPos.z + forwardZ * 2.2
         );
       } else {
-        // First-Person Walking Camera at player's eye height with subtle stride bob
+        // First-Person Walking / Seated Camera at player's eye height
         const bobY =
-          walkPos.speed > 0.08
+          !opts.seated && walkPos.speed > 0.08
             ? Math.sin(time * 8.5 * 2) * 0.016 * Math.min(1, walkPos.speed / 2.1)
             : 0;
         this.camTargetPos.set(walkPos.x, standEye + bobY, walkPos.z);
@@ -1165,18 +1514,24 @@ export class BilliardsScene {
       const stand = computeStandingPosBehindCueBall(anchorBallPos, aimAngle, spec);
       if (isSimulating) {
         // Elevated clear shot-observation view from behind shooter's side so full table, ball paths & pockets are clear
-        const camX = Math.max(-4.65, Math.min(4.65, stand.x - dirX * (thirdPerson ? 1.35 : 0.95)));
-        const camZ = Math.max(-3.35, Math.min(3.35, stand.z - dirZ * (thirdPerson ? 1.35 : 0.95)));
+        const camX = Math.max(-clampX, Math.min(clampX, stand.x - dirX * (thirdPerson ? 1.35 : 0.95)));
+        const camZ = Math.max(-clampZ, Math.min(clampZ, stand.z - dirZ * (thirdPerson ? 1.35 : 0.95)));
         this.camTargetPos.set(camX, thirdPerson ? 2.18 : 2.02, camZ);
         this.camTargetLook.set(0, spec.bedY + 0.03, 0);
+      } else if (placementTopView) {
+        // Clear elevated bird's-eye view safely below room ceiling & lamp fixture
+        const focusX = behindHeadString ? spec.headStringX * 0.32 : 0;
+        this.camTargetPos.set(focusX, 2.26, 1.26);
+        this.camTargetLook.set(focusX, spec.bedY + 0.02, 0);
       } else if (thirdPerson) {
         // Third-Person over-shoulder aiming camera: rises smoothly as cue butt elevates for jump shots
         const elevNorm = Math.max(0, Math.min(1, (elevationDeg - 5) / 60));
+        const dragBoost = isDraggingCueBall ? 0.34 : 0;
         const rightX = -dirZ;
         const rightZ = dirX;
-        const camX = Math.max(-4.75, Math.min(4.75, stand.x - dirX * (1.38 - elevNorm * 0.22) + rightX * 0.34));
-        const camZ = Math.max(-3.45, Math.min(3.45, stand.z - dirZ * (1.38 - elevNorm * 0.22) + rightZ * 0.34));
-        this.camTargetPos.set(camX, (crouchedLow ? 1.36 : 1.56) + elevNorm * 0.38, camZ);
+        const camX = Math.max(-clampX, Math.min(clampX, stand.x - dirX * (1.38 + dragBoost * 0.65 - elevNorm * 0.22) + rightX * 0.34));
+        const camZ = Math.max(-clampZ, Math.min(clampZ, stand.z - dirZ * (1.38 + dragBoost * 0.65 - elevNorm * 0.22) + rightZ * 0.34));
+        this.camTargetPos.set(camX, (crouchedLow ? 1.36 : 1.56) + elevNorm * 0.38 + dragBoost, camZ);
         this.camTargetLook.set(
           anchorBallPos.x + dirX * (0.55 - elevNorm * 0.25),
           anchorBallPos.y + 0.06 - elevNorm * 0.03,
@@ -1186,9 +1541,10 @@ export class BilliardsScene {
         // First-Person Aiming Camera: tilts & rises above the elevated cue butt when swiping down
         const elevNorm = Math.max(0, Math.min(1, (elevationDeg - 5) / 60));
         const elevBoost = Math.max(0, (elevationDeg - 5) * 0.0115);
-        const baseBack = crouchedLow ? 0.82 : peekUp ? 1.28 : 0.98;
+        const dragBoost = isDraggingCueBall ? 0.34 : 0;
+        const baseBack = (crouchedLow ? 0.82 : peekUp ? 1.28 : 0.98) + (isDraggingCueBall ? 0.26 : 0);
         const backDist = baseBack * (1 - elevNorm * 0.26);
-        const heightOffset = crouchedLow ? 0.14 : peekUp ? 0.62 : 0.24;
+        const heightOffset = (crouchedLow ? 0.14 : peekUp ? 0.62 : 0.24) + dragBoost;
         const lookDist = (peekUp ? 1.2 : 0.85) * (1 - elevNorm * 0.52);
         this.camTargetPos.set(
           anchorBallPos.x - dirX * backDist,
@@ -1335,6 +1691,12 @@ export class BilliardsScene {
     window.setTimeout(() => this.resize(), 280);
   };
 
+  private effectivePixelRatio(): number {
+    const rawDpr = window.devicePixelRatio || 1;
+    const floorDpr = rawDpr >= 1.5 ? 1.25 : 1.0;
+    return Math.max(floorDpr, this.baseDpr * this.qualityScale);
+  }
+
   resize() {
     const parent = this.renderer.domElement.parentElement;
     const w = Math.max(1, Math.round(parent?.clientWidth || window.visualViewport?.width || window.innerWidth));
@@ -1344,9 +1706,9 @@ export class BilliardsScene {
     this.lastViewportH = h;
 
     const rawDpr = window.devicePixelRatio || 1;
-    const maxDpr = w > 1280 ? 1.15 : 1.25;
+    const maxDpr = w > 1280 ? 1.5 : 1.75;
     this.baseDpr = Math.min(rawDpr, maxDpr);
-    this.renderer.setPixelRatio(Math.max(0.7, this.baseDpr * this.qualityScale));
+    this.renderer.setPixelRatio(this.effectivePixelRatio());
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
@@ -1367,16 +1729,17 @@ export class BilliardsScene {
 
     if (this.qualityCooldownSec > 0) return;
 
-    if (avgDt > 1 / 44 && this.qualityScale > 0.72) {
-      this.qualityScale = Math.max(0.72, Number((this.qualityScale - 0.14).toFixed(2)));
-      this.renderer.setPixelRatio(Math.max(0.7, this.baseDpr * this.qualityScale));
+    // Mobile browsers often lock refresh rate at 30 FPS; only scale down if genuinely dropping below ~24 FPS.
+    if (avgDt > 1 / 24 && this.qualityScale > 0.8) {
+      this.qualityScale = Math.max(0.8, Number((this.qualityScale - 0.1).toFixed(2)));
+      this.renderer.setPixelRatio(this.effectivePixelRatio());
       if (this.lastViewportW > 0 && this.lastViewportH > 0) {
         this.renderer.setSize(this.lastViewportW, this.lastViewportH, false);
       }
-      this.qualityCooldownSec = 2.5;
-    } else if (avgDt < 1 / 57 && this.qualityScale < 1.0) {
-      this.qualityScale = Math.min(1.0, Number((this.qualityScale + 0.07).toFixed(2)));
-      this.renderer.setPixelRatio(Math.max(0.7, this.baseDpr * this.qualityScale));
+      this.qualityCooldownSec = 3.0;
+    } else if (avgDt < 1 / 29 && this.qualityScale < 1.0) {
+      this.qualityScale = Math.min(1.0, Number((this.qualityScale + 0.1).toFixed(2)));
+      this.renderer.setPixelRatio(this.effectivePixelRatio());
       if (this.lastViewportW > 0 && this.lastViewportH > 0) {
         this.renderer.setSize(this.lastViewportW, this.lastViewportH, false);
       }

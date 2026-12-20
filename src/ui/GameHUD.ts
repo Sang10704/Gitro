@@ -1,5 +1,6 @@
 import {
   ArrowUp,
+  Check,
   Crosshair,
   Crown,
   Eye,
@@ -9,6 +10,12 @@ import {
   LogOut,
   Meh,
   Menu,
+  MessageCircle,
+  Mic,
+  MicOff,
+  Music,
+  Scan,
+  SendHorizontal,
   Smile,
   Trophy,
   Volume2,
@@ -16,9 +23,13 @@ import {
   X,
   createIcons,
 } from 'lucide';
+import type { UiClickVariant } from '../audio/SoundEngine';
 import type { PlayerController } from '../controls/PlayerController';
+import type { VoiceSnapshot } from '../network/VoiceManager';
 import { getActiveCueBallId } from '../rules/GameRules';
-import { EMOTES, isAdminAccount, type BallState, type EmoteId, type MatchState, type PlayerProfile } from '../types/game';
+import { EMOTES, type BallState, type EmoteId, type MatchState, type PlayerProfile } from '../types/game';
+import { getTierProgress, type MatchRewardSummary } from '../types/rank';
+import { renderRankBadgeSVG } from './RankBadges';
 
 const EMOTE_ICONS: Record<EmoteId, string> = {
   laugh: 'laugh',
@@ -48,6 +59,24 @@ const POOL_BALL_COLORS: Record<number, string> = {
 };
 
 const SHOT_CLOCK_MAX_SEC = 45;
+const QUICK_CHAT_PRESETS = [
+  'Cơ hay!',
+  'May thôi',
+  'Quá gắt',
+  'Chờ chút',
+  'Lượt đẹp',
+  'Làm ván nữa?',
+];
+
+export interface HudChatMessage {
+  id: number;
+  sender: string;
+  text: string;
+  isSelf: boolean;
+  isSpectator: boolean;
+  isAdmin?: boolean;
+  ts: number;
+}
 
 export interface HudTelemetryState {
   pingMs: number;
@@ -73,34 +102,66 @@ export interface GameHUDCallbacks {
   onToggleGuides: () => void;
   onToggleMuted: () => void;
   onSetVolume?: (volume01: number) => void;
+  onSetBgmVolume?: (volume01: number) => void;
+  onSetSfxVolume?: (volume01: number) => void;
+  onToggleBgmMute?: () => number;
+  onToggleSfxMute?: () => number;
+  onUiClick?: (variant?: UiClickVariant) => void;
   onUndo: () => void;
   onResetRack: () => void;
   onOpenMenu: () => void;
   onRefreshApp: () => void;
   onEmote: (emoteId: EmoteId) => void;
   onQuickChat: (text: string) => void;
+  onConfirmBallPlacement?: () => void;
   onExtendShotClock: () => void;
   onToggleReplay: () => void;
   onSetReplaySpeed: (speed: 0.5 | 1) => void;
-  onConfirmBallPlacement: () => void;
   onRematch: () => void;
+  onToggleSit?: () => void;
+  onToggleMic?: () => void;
+  onSetVoicePeerVolume?: (seatIndex: number, volume01: number) => void;
+  onToggleVoicePeerMuted?: (seatIndex: number) => void;
+  onUnlockVoiceAudio?: () => void;
 }
 
 export class GameHUD {
   private root: HTMLElement;
+  private hudShellEl: HTMLElement;
+  private chatHostEl: HTMLElement;
+  private sofaPromptEl: HTMLButtonElement;
+  private sofaPromptMode: 'none' | 'sit' | 'stand' = 'none';
   private ctrl: PlayerController;
   private cb: GameHUDCallbacks;
   private isMuted = false;
-  private volumePct = 100;
+  private bgmVolumePct = 38;
+  private sfxVolumePct = 85;
   private hudTransparencyPct = 0;
   private netWarning = '';
   private emoteNotice = '';
   private emoteNoticeTimer: number | null = null;
+  private matchRewards: MatchRewardSummary | null = null;
+  private localPlayerIndex = 0;
   private lastBalls: BallState[] = [];
   private lastCanLocalAct = false;
   private lastState: MatchState | null = null;
   private emoteMenuOpen = false;
   private settingsOpen = false;
+  private voicePanelOpen = false;
+  private voiceSnap: VoiceSnapshot | null = null;
+  private lastVoiceErr = '';
+  private chatOpen = false;
+  private renderedChatOpen: boolean | null = null;
+  private renderedChatActive: boolean | null = null;
+  private chatMuted = false;
+  private chatMessages: HudChatMessage[] = [];
+  private chatMsgSeq = 1;
+  private chatUnread = 0;
+  private chatFeedVisible = false;
+  private chatFadeTimer: number | null = null;
+  private chatFadingOut = false;
+  private chatFadeHideTimer: number | null = null;
+  private chatDraft = '';
   private isSpectator = false;
   private spectatorCount = 0;
   private netModal: HudNetModalState | null = null;
@@ -130,15 +191,39 @@ export class GameHUD {
     this.root = root;
     this.ctrl = ctrl;
     this.cb = cb;
+    this.root.innerHTML = '';
+    this.hudShellEl = document.createElement('div');
+    this.hudShellEl.className = 'hud-shell';
+    this.chatHostEl = document.createElement('div');
+    this.chatHostEl.className = 'hud-chat-host';
+    this.sofaPromptEl = document.createElement('button');
+    this.sofaPromptEl.type = 'button';
+    this.sofaPromptEl.id = 'hud-sofa-btn';
+    this.sofaPromptEl.className = 'hud-sofa-prompt hud-interactive';
+    this.sofaPromptEl.hidden = true;
+    this.sofaPromptEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.sofaPromptEl.blur();
+      this.cb.onToggleSit?.();
+    });
+    this.root.append(this.hudShellEl, this.chatHostEl, this.sofaPromptEl);
     try {
-      const savedVol = localStorage.getItem('bida3d_volume_pct');
-      if (savedVol !== null && Number.isFinite(Number(savedVol))) {
-        this.volumePct = Math.max(0, Math.min(100, Math.round(Number(savedVol))));
-        this.isMuted = this.volumePct <= 0;
+      const savedBgm = localStorage.getItem('bida3d_bgm_vol_pct');
+      if (savedBgm !== null && Number.isFinite(Number(savedBgm))) {
+        this.bgmVolumePct = Math.max(0, Math.min(100, Math.round(Number(savedBgm))));
+      }
+      const savedSfx = localStorage.getItem('bida3d_sfx_vol_pct') ?? localStorage.getItem('bida3d_volume_pct');
+      if (savedSfx !== null && Number.isFinite(Number(savedSfx))) {
+        this.sfxVolumePct = Math.max(0, Math.min(100, Math.round(Number(savedSfx))));
+        this.isMuted = this.sfxVolumePct <= 0;
       }
       const savedTrans = localStorage.getItem('bida3d_hud_transparency_pct');
       if (savedTrans !== null && Number.isFinite(Number(savedTrans))) {
         this.hudTransparencyPct = Math.max(0, Math.min(85, Math.round(Number(savedTrans))));
+      }
+      const savedChatMuted = localStorage.getItem('bida3d_match_chat_muted');
+      if (savedChatMuted === '1') {
+        this.chatMuted = true;
       }
     } catch {
       // ignore
@@ -149,11 +234,27 @@ export class GameHUD {
     this.ctrl.onChargeVisualUpdate = (power, charging) => {
       this.patchChargeBarDOM(power, charging);
     };
+    this.root.addEventListener('click', this.onHudButtonClick);
     window.addEventListener('pointerdown', this.onGlobalPointerDown);
     window.addEventListener('pointermove', this.onGlobalPointerMove);
     window.addEventListener('pointerup', this.onGlobalPointerUp);
     window.addEventListener('pointercancel', this.onGlobalPointerCancel);
   }
+
+  private onHudButtonClick = (e: MouseEvent) => {
+    const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('button');
+    if (!btn || btn.disabled) return;
+    if (btn.id === 'hud-charge-bar' || btn.hasAttribute('data-emote-id')) return;
+    const isBack =
+      btn.id === 'hud-settings-close' ||
+      btn.id === 'hud-chat-close' ||
+      btn.id === 'hud-setting-exit' ||
+      btn.id === 'hud-gameover-menu' ||
+      btn.id === 'hud-net-leave-btn';
+    const isConfirm =
+      !isBack && (btn.id === 'hud-rematch' || btn.id === 'hud-enter-aim' || btn.classList.contains('btn-gitro-gold'));
+    this.cb.onUiClick?.(isBack ? 'back' : isConfirm ? 'confirm' : 'tap');
+  };
 
   dispose() {
     if (this.ctrl.onChargeVisualUpdate) {
@@ -163,6 +264,7 @@ export class GameHUD {
     this.perfBarEl = null;
     this.netModalEl?.remove();
     this.netModalEl = null;
+    this.root.removeEventListener('click', this.onHudButtonClick);
     window.removeEventListener('pointerdown', this.onGlobalPointerDown);
     window.removeEventListener('pointermove', this.onGlobalPointerMove);
     window.removeEventListener('pointerup', this.onGlobalPointerUp);
@@ -259,15 +361,21 @@ export class GameHUD {
   setMuted(m: boolean) {
     this.isMuted = m;
     if (m) {
-      this.volumePct = 0;
-    } else if (this.volumePct <= 0) {
-      this.volumePct = 80;
+      this.sfxVolumePct = 0;
+    } else if (this.sfxVolumePct <= 0) {
+      this.sfxVolumePct = 85;
     }
   }
 
   setVolume(vol01: number) {
-    this.volumePct = Math.max(0, Math.min(100, Math.round(vol01 * 100)));
-    this.isMuted = this.volumePct <= 0;
+    this.sfxVolumePct = Math.max(0, Math.min(100, Math.round(vol01 * 100)));
+    this.isMuted = this.sfxVolumePct <= 0;
+  }
+
+  setAudioVolumes(bgm01: number, sfx01: number) {
+    this.bgmVolumePct = Math.max(0, Math.min(100, Math.round(bgm01 * 100)));
+    this.sfxVolumePct = Math.max(0, Math.min(100, Math.round(sfx01 * 100)));
+    this.isMuted = this.sfxVolumePct <= 0;
   }
 
   private applyHudOpacityVar() {
@@ -284,6 +392,19 @@ export class GameHUD {
 
   setShowGuides(_show: boolean) {
     // Visual guide toggle button removed per minimalist HUD specification
+  }
+
+  setSofaPrompt(mode: 'none' | 'sit' | 'stand') {
+    if (this.sofaPromptMode === mode) return;
+    this.sofaPromptMode = mode;
+    if (mode === 'none') {
+      this.sofaPromptEl.hidden = true;
+      return;
+    }
+    const hint = this.ctrl.isDesktop ? ' (E)' : '';
+    this.sofaPromptEl.textContent = mode === 'sit' ? `Ngồi sofa${hint}` : `Đứng dậy${hint}`;
+    this.sofaPromptEl.classList.toggle('is-seated', mode === 'stand');
+    this.sofaPromptEl.hidden = false;
   }
 
   setNetWarning(msg: string) {
@@ -323,19 +444,545 @@ export class GameHUD {
     }
   }
 
-  setSpectatorMode(active: boolean, count = 0) {
+  setSpectatorMode(active: boolean, count = 0, localIndex?: number) {
     this.isSpectator = active;
     this.spectatorCount = Math.max(0, Math.trunc(count));
+    if (typeof localIndex === 'number') {
+      this.localPlayerIndex = localIndex;
+    } else if (active) {
+      this.localPlayerIndex = -1;
+    }
   }
 
   isSettingsOpen(): boolean {
-    return this.settingsOpen;
+    return this.settingsOpen || this.voicePanelOpen;
+  }
+
+  setVoiceState(snap: VoiceSnapshot) {
+    this.voiceSnap = snap;
+    if (snap.micError && snap.micError !== this.lastVoiceErr) {
+      this.lastVoiceErr = snap.micError;
+      this.showNoticeToast(snap.micError, 3000);
+    } else if (!snap.micError) {
+      this.lastVoiceErr = '';
+    }
+    this.patchVoiceDOM();
+  }
+
+  private renderVoiceIndicator(seatIndex?: number): string {
+    if (seatIndex === undefined || !this.lastState || this.lastState.matchMode !== 'online') return '';
+    const peer = this.voiceSnap?.peers.find((p) => p.seatIndex === seatIndex);
+    const isMuted = Boolean(peer?.isMutedByMe);
+    const isSpeaking = Boolean(!isMuted && peer?.isSpeaking);
+    const show = isMuted || isSpeaking;
+    const cls = isMuted ? 'is-muted' : isSpeaking ? 'is-speaking' : '';
+    const ico = isMuted ? 'mic-off' : 'mic';
+    return `<span class="hud-voice-ind ${cls}" data-hud-voice-seat="${seatIndex}" data-icon-name="${ico}" ${show ? '' : 'hidden'}><i data-lucide="${ico}" aria-hidden="true"></i></span>`;
+  }
+
+  private patchVoiceDOM() {
+    const snap = this.voiceSnap;
+    if (!snap) return;
+    let needIcons = false;
+
+    const micBtn = this.hudShellEl.querySelector('#hud-voice-mic') as HTMLButtonElement | null;
+    if (micBtn) {
+      micBtn.hidden = snap.isSpectator || this.isSpectator;
+      micBtn.disabled = snap.micBusy;
+      micBtn.classList.toggle('is-mic-on', snap.micEnabled);
+      micBtn.setAttribute('aria-pressed', String(snap.micEnabled));
+      micBtn.title = snap.micEnabled ? 'Tắt mic' : 'Bật mic';
+      const wantIco = snap.micEnabled ? 'mic' : 'mic-off';
+      if (micBtn.dataset.iconName !== wantIco) {
+        micBtn.dataset.iconName = wantIco;
+        micBtn.innerHTML = `<i data-lucide="${wantIco}" aria-hidden="true"></i>`;
+        needIcons = true;
+      }
+    }
+
+    const mixerBtn = this.hudShellEl.querySelector('#hud-voice-mixer-btn') as HTMLButtonElement | null;
+    if (mixerBtn) {
+      mixerBtn.classList.toggle('is-on', this.voicePanelOpen);
+      mixerBtn.classList.toggle('is-has-muted', snap.mutedSeats.length > 0);
+      mixerBtn.classList.toggle('is-audio-blocked', snap.hasAudioBlocked);
+    }
+
+    this.hudShellEl.querySelectorAll<HTMLElement>('[data-hud-voice-seat]').forEach((el) => {
+      const idx = Number(el.dataset.hudVoiceSeat);
+      const peer = snap.peers.find((p) => p.seatIndex === idx);
+      if (!peer || (!peer.isSpeaking && !peer.isMutedByMe)) {
+        el.hidden = true;
+        el.classList.remove('is-speaking', 'is-muted');
+        return;
+      }
+      el.hidden = false;
+      const showMuted = peer.isMutedByMe;
+      el.classList.toggle('is-speaking', !showMuted && peer.isSpeaking);
+      el.classList.toggle('is-muted', showMuted);
+      const wantIco = showMuted ? 'mic-off' : 'mic';
+      if (el.dataset.iconName !== wantIco) {
+        el.dataset.iconName = wantIco;
+        el.innerHTML = `<i data-lucide="${wantIco}" aria-hidden="true"></i>`;
+        needIcons = true;
+      }
+    });
+
+    if (this.voicePanelOpen) {
+      const modal = this.hudShellEl.querySelector('#hud-voice-backdrop');
+      if (modal) {
+        const activeEl = document.activeElement as HTMLInputElement | null;
+        const draggingSeat = activeEl?.dataset?.hudVoiceVol;
+        for (const p of snap.peers) {
+          if (p.isSelf) continue;
+          const spEl = modal.querySelector<HTMLElement>(`[data-hud-voice-row-speak="${p.seatIndex}"]`);
+          if (spEl) spEl.hidden = !p.isSpeaking;
+          const muteBtn = modal.querySelector<HTMLButtonElement>(`[data-hud-voice-mute="${p.seatIndex}"]`);
+          if (muteBtn) {
+            const wasMuted = muteBtn.classList.contains('is-muted');
+            if (wasMuted !== p.isMutedByMe) {
+              muteBtn.classList.toggle('is-muted', p.isMutedByMe);
+              muteBtn.setAttribute('aria-pressed', String(p.isMutedByMe));
+              muteBtn.innerHTML = `<i data-lucide="${p.isMutedByMe ? 'mic-off' : 'volume-2'}" aria-hidden="true"></i><span>${p.isMutedByMe ? 'Đang tắt' : 'Tắt mic'}</span>`;
+              needIcons = true;
+            }
+          }
+          const slider = modal.querySelector<HTMLInputElement>(`input[data-hud-voice-vol="${p.seatIndex}"]`);
+          if (slider) {
+            slider.disabled = p.isMutedByMe;
+            if (draggingSeat !== String(p.seatIndex)) {
+              slider.value = String(Math.round(p.volume * 100));
+              this.syncRangeVisual(slider);
+            }
+          }
+          const valEl = modal.querySelector<HTMLElement>(`[data-hud-voice-vol-val="${p.seatIndex}"]`);
+          if (valEl) {
+            valEl.textContent = p.isMutedByMe ? '0%' : `${Math.round(p.volume * 100)}%`;
+          }
+        }
+      }
+    }
+
+    if (needIcons) this.renderHUDIcons();
+  }
+
+  private renderVoicePopover(): string {
+    const snap = this.voiceSnap;
+    const others = snap ? snap.peers.filter((p) => !p.isSelf) : [];
+    const listHtml =
+      others.length === 0
+        ? '<p class="hud-voice-empty">Chưa có người chơi khác trong bàn.</p>'
+        : others
+            .map((p) => {
+              const pct = Math.round(p.volume * 100);
+              return `<div class="hud-voice-row">
+                <div class="hud-voice-row-head">
+                  <span class="hud-voice-row-name">
+                    ${this.escHtml(p.name)}
+                    <span class="hud-voice-row-speak" data-hud-voice-row-speak="${p.seatIndex}" ${p.isSpeaking ? '' : 'hidden'}><i data-lucide="mic" aria-hidden="true"></i></span>
+                  </span>
+                  <button type="button" class="hud-voice-mute-btn ${p.isMutedByMe ? 'is-muted' : ''}" data-hud-voice-mute="${p.seatIndex}" aria-pressed="${p.isMutedByMe}">
+                    <i data-lucide="${p.isMutedByMe ? 'mic-off' : 'volume-2'}" aria-hidden="true"></i>
+                    <span>${p.isMutedByMe ? 'Đang tắt' : 'Tắt mic'}</span>
+                  </button>
+                </div>
+                <div class="hud-voice-slider-row">
+                  <input type="range" class="hud-range" min="0" max="100" step="1" value="${pct}" data-hud-voice-vol="${p.seatIndex}" aria-label="Âm lượng ${this.escHtml(p.name)}" ${p.isMutedByMe ? 'disabled' : ''} />
+                  <span class="hud-settings-val" data-hud-voice-vol-val="${p.seatIndex}">${p.isMutedByMe ? '0%' : `${pct}%`}</span>
+                </div>
+              </div>`;
+            })
+            .join('');
+    const subNote = this.isSpectator
+      ? 'Chế độ khán giả · Chỉ nghe tiếng người chơi trong bàn'
+      : 'Chỉnh âm lượng hoặc tắt mic riêng từng người (chỉ trên máy bạn)';
+    return `<div id="hud-voice-backdrop" class="hud-settings-backdrop hud-interactive" role="dialog" aria-modal="true" aria-label="Âm thanh mic bàn chơi">
+      <div class="hud-settings-card hud-voice-card">
+        <div class="hud-settings-head">
+          <h3>Âm thanh bàn chơi</h3>
+          <button type="button" id="hud-voice-close" class="hud-settings-close" aria-label="Đóng">
+            <i data-lucide="x" aria-hidden="true"></i>
+          </button>
+        </div>
+        <p class="hud-voice-note">${subNote}</p>
+        <div class="hud-voice-list">${listHtml}</div>
+      </div>
+    </div>`;
+  }
+
+  isChatOpen(): boolean {
+    return this.chatOpen;
+  }
+
+  isChatMuted(): boolean {
+    return this.chatMuted;
+  }
+
+  openChat() {
+    if (!this.lastState || this.lastState.gameOver || this.lastState.matchMode === 'practice') return;
+    if (this.chatOpen) {
+      const inp = this.root.querySelector('#hud-chat-input') as HTMLInputElement | null;
+      inp?.focus();
+      return;
+    }
+    this.chatOpen = true;
+    this.settingsOpen = false;
+    this.voicePanelOpen = false;
+    this.emoteMenuOpen = false;
+    this.chatUnread = 0;
+    this.chatFeedVisible = false;
+    this.chatFadingOut = false;
+    this.clearChatFadeTimers();
+    this.ctrl.clearMovementInputs();
+    this.ctrl.syncPointerLockState();
+    this.render(this.lastState, this.lastCanLocalAct, this.lastBalls);
+    const focusInputNow = () => {
+      const inp = this.chatHostEl.querySelector('#hud-chat-input') as HTMLInputElement | null;
+      if (inp) {
+        inp.focus();
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      }
+      const list = this.chatHostEl.querySelector('#hud-chat-list') as HTMLElement | null;
+      if (list) list.scrollTop = list.scrollHeight;
+    };
+    focusInputNow();
+    window.requestAnimationFrame(focusInputNow);
+  }
+
+  closeChat(restorePointerLock = true) {
+    if (!this.chatOpen) return;
+    this.chatOpen = false;
+    if (this.lastState) {
+      this.render(this.lastState, this.lastCanLocalAct, this.lastBalls);
+    }
+    this.ctrl.syncPointerLockState();
+    if (restorePointerLock && !this.ctrl.cursorUnlocked && !this.settingsOpen) {
+      this.ctrl.requestCameraPointerLock();
+    }
+  }
+
+  clearChat() {
+    this.chatOpen = false;
+    this.renderedChatOpen = null;
+    this.renderedChatActive = null;
+    this.chatMessages = [];
+    this.chatUnread = 0;
+    this.chatFeedVisible = false;
+    this.chatFadingOut = false;
+    this.chatDraft = '';
+    this.matchRewards = null;
+    this.clearChatFadeTimers();
+    this.chatHostEl.innerHTML = '';
+  }
+
+  setMatchRewards(summary: MatchRewardSummary | null) {
+    this.matchRewards = summary;
+  }
+
+  private clearChatFadeTimers() {
+    if (this.chatFadeTimer !== null) {
+      window.clearTimeout(this.chatFadeTimer);
+      this.chatFadeTimer = null;
+    }
+    if (this.chatFadeHideTimer !== null) {
+      window.clearTimeout(this.chatFadeHideTimer);
+      this.chatFadeHideTimer = null;
+    }
+  }
+
+  private escHtml(text: string): string {
+    return text
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
+  }
+
+  private renderChatMessageHTML(msg: HudChatMessage, compact = false): string {
+    const crown =
+      msg.isAdmin === true
+        ? '<span class="hud-chat-crown" title="Admin">★</span>'
+        : '';
+    const specBadge = msg.isSpectator ? '<span class="hud-chat-tag">Xem</span>' : '';
+    const selfCls = msg.isSelf ? 'is-self' : '';
+    return `
+      <div class="${compact ? 'hud-chat-line' : 'hud-chat-msg'} ${selfCls}">
+        ${specBadge}${crown}<span class="hud-chat-sender">${this.escHtml(msg.sender)}</span>
+        <span class="hud-chat-text">${this.escHtml(msg.text)}</span>
+      </div>
+    `;
+  }
+
+  pushChatMessage(
+    sender: string,
+    text: string,
+    opts?: { isSelf?: boolean; isSpectator?: boolean; isAdmin?: boolean }
+  ) {
+    const cleanText = text.trim().slice(0, 100);
+    if (!cleanText) return;
+    const msg: HudChatMessage = {
+      id: this.chatMsgSeq++,
+      sender: (sender || 'Cơ thủ').trim().slice(0, 28),
+      text: cleanText,
+      isSelf: Boolean(opts?.isSelf),
+      isSpectator: Boolean(opts?.isSpectator),
+      isAdmin: Boolean(opts?.isAdmin),
+      ts: Date.now(),
+    };
+    this.chatMessages.push(msg);
+    if (this.chatMessages.length > 30) {
+      this.chatMessages.splice(0, this.chatMessages.length - 30);
+    }
+
+    if (this.chatOpen) {
+      const list = this.root.querySelector('#hud-chat-list') as HTMLElement | null;
+      if (list) {
+        list.innerHTML = this.chatMessages.map((m) => this.renderChatMessageHTML(m, false)).join('');
+        list.scrollTop = list.scrollHeight;
+      }
+      return;
+    }
+
+    if (!msg.isSelf) {
+      this.chatUnread = Math.min(99, this.chatUnread + 1);
+    }
+    this.patchChatBadgeDOM();
+
+    if (this.chatMuted) return;
+
+    this.chatFeedVisible = true;
+    this.chatFadingOut = false;
+    this.clearChatFadeTimers();
+    this.patchChatFeedDOM();
+
+    this.chatFadeTimer = window.setTimeout(() => {
+      this.chatFadeTimer = null;
+      this.chatFadingOut = true;
+      const feed = this.root.querySelector('#hud-chat-feed') as HTMLElement | null;
+      feed?.classList.add('is-fading');
+      this.chatFadeHideTimer = window.setTimeout(() => {
+        this.chatFadeHideTimer = null;
+        this.chatFeedVisible = false;
+        this.chatFadingOut = false;
+        const f = this.root.querySelector('#hud-chat-feed') as HTMLElement | null;
+        if (f) f.hidden = true;
+      }, 360);
+    }, 5200);
+  }
+
+  private patchChatBadgeDOM() {
+    const badge = this.root.querySelector('#hud-chat-unread') as HTMLElement | null;
+    if (!badge) return;
+    if (this.chatUnread > 0 && !this.chatOpen) {
+      badge.textContent = this.chatUnread > 9 ? '9+' : String(this.chatUnread);
+      badge.hidden = false;
+    } else {
+      badge.hidden = true;
+    }
+  }
+
+  private patchChatFeedDOM() {
+    const feed = this.root.querySelector('#hud-chat-feed') as HTMLElement | null;
+    if (!feed) return;
+    const recent = this.chatMessages.slice(-3);
+    if (!this.chatFeedVisible || this.chatOpen || this.chatMuted || recent.length === 0) {
+      feed.hidden = true;
+      feed.classList.remove('is-fading');
+      return;
+    }
+    feed.innerHTML = recent.map((m) => this.renderChatMessageHTML(m, true)).join('');
+    feed.classList.toggle('is-fading', this.chatFadingOut);
+    feed.hidden = false;
+  }
+
+  private submitChatText(rawText: string, refocusInput = false) {
+    const clean = rawText.trim().slice(0, 100);
+    if (!clean) return;
+    this.cb.onQuickChat(clean);
+    if (refocusInput) {
+      this.chatDraft = '';
+      const inp = this.chatHostEl.querySelector('#hud-chat-input') as HTMLInputElement | null;
+      if (inp) {
+        inp.value = '';
+        inp.focus();
+      }
+    }
+  }
+
+  private renderHUDIcons() {
+    createIcons({
+      icons: {
+        ArrowUp,
+        Check,
+        Crosshair,
+        Crown,
+        Eye,
+        Flame,
+        Hand,
+        Laugh,
+        LogOut,
+        Meh,
+        Menu,
+        MessageCircle,
+        Mic,
+        MicOff,
+        Music,
+        Scan,
+        SendHorizontal,
+        Smile,
+        Trophy,
+        Volume2,
+        VolumeX,
+        X,
+      },
+    });
+  }
+
+  private syncChatHost(chatActive: boolean) {
+    if (this.renderedChatActive === chatActive && this.renderedChatOpen === this.chatOpen) {
+      if (chatActive && !this.chatOpen) {
+        this.patchChatFeedDOM();
+      }
+      return;
+    }
+    this.renderedChatActive = chatActive;
+    this.renderedChatOpen = this.chatOpen;
+
+    if (!chatActive) {
+      this.chatHostEl.innerHTML = '';
+      return;
+    }
+
+    this.chatHostEl.innerHTML = `
+      <div class="hud-chat-anchor">
+        <div
+          id="hud-chat-feed"
+          class="hud-chat-feed ${this.chatFadingOut ? 'is-fading' : ''}"
+          aria-live="polite"
+          ${
+            this.chatFeedVisible && !this.chatOpen && !this.chatMuted && this.chatMessages.length > 0
+              ? ''
+              : 'hidden'
+          }
+        >
+          ${this.chatMessages
+            .slice(-3)
+            .map((m) => this.renderChatMessageHTML(m, true))
+            .join('')}
+        </div>
+        ${
+          this.chatOpen
+            ? `<section class="hud-chat-drawer hud-interactive" aria-label="Chat trong bàn">
+                 <div class="hud-chat-head">
+                   <span class="hud-chat-title">
+                     <i data-lucide="message-circle" aria-hidden="true"></i>
+                     <span>Chat bàn</span>
+                   </span>
+                   <button type="button" id="hud-chat-close" class="hud-chat-close" aria-label="Đóng chat">
+                     <i data-lucide="x" aria-hidden="true"></i>
+                   </button>
+                 </div>
+                 <div id="hud-chat-list" class="hud-chat-list">
+                   ${
+                     this.chatMessages.length > 0
+                       ? this.chatMessages.map((m) => this.renderChatMessageHTML(m, false)).join('')
+                       : '<div class="hud-chat-empty">Nhấn chọn nhanh hoặc nhập tin nhắn...</div>'
+                   }
+                 </div>
+                 <div class="hud-quickchat-row" role="group" aria-label="Tin nhắn nhanh">
+                   ${QUICK_CHAT_PRESETS.map(
+                     (txt) =>
+                       `<button type="button" class="hud-quickchat-chip" data-quickchat="${this.escHtml(
+                         txt
+                       )}">${this.escHtml(txt)}</button>`
+                   ).join('')}
+                 </div>
+                 <form id="hud-chat-form" class="hud-chat-form">
+                   <input
+                     type="text"
+                     id="hud-chat-input"
+                     class="hud-chat-input"
+                     maxlength="100"
+                     autocomplete="off"
+                     spellcheck="false"
+                     value="${this.escHtml(this.chatDraft)}"
+                     placeholder="Nhắn trong bàn… (Enter)"
+                     aria-label="Nhập tin nhắn chat bàn"
+                   />
+                   <button type="submit" id="hud-chat-send" class="hud-chat-send" aria-label="Gửi">
+                     <i data-lucide="send-horizontal" aria-hidden="true"></i>
+                   </button>
+                 </form>
+               </section>`
+            : ''
+        }
+      </div>
+    `;
+    this.renderHUDIcons();
+    this.bindChatEvents();
+    if (this.chatOpen) {
+      const list = this.chatHostEl.querySelector('#hud-chat-list') as HTMLElement | null;
+      if (list) list.scrollTop = list.scrollHeight;
+    }
+  }
+
+  private bindChatEvents() {
+    this.chatHostEl.querySelector('#hud-chat-close')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.closeChat(true);
+    });
+
+    const chatForm = this.chatHostEl.querySelector('#hud-chat-form') as HTMLFormElement | null;
+    const chatInput = this.chatHostEl.querySelector('#hud-chat-input') as HTMLInputElement | null;
+    const chatSend = this.chatHostEl.querySelector('#hud-chat-send') as HTMLButtonElement | null;
+
+    chatInput?.addEventListener('pointerdown', (e) => e.stopPropagation());
+    chatInput?.addEventListener('input', () => {
+      this.chatDraft = chatInput.value;
+    });
+    chatInput?.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        this.closeChat(true);
+      }
+    });
+
+    chatSend?.addEventListener('pointerdown', (e) => {
+      // Keep focus on #hud-chat-input across click/tap so mobile keyboard doesn't close mid-conversation
+      e.preventDefault();
+      e.stopPropagation();
+    });
+
+    chatForm?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const raw = chatInput?.value || '';
+      if (!raw.trim()) {
+        this.closeChat(true);
+        return;
+      }
+      this.submitChatText(raw, true);
+    });
+
+    this.chatHostEl.querySelectorAll('[data-quickchat]').forEach((btn) => {
+      btn.addEventListener('pointerdown', (e) => e.stopPropagation());
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const text = btn.getAttribute('data-quickchat') || '';
+        const inputFocused = document.activeElement === chatInput;
+        if (text) this.submitChatText(text, false);
+        (btn as HTMLElement).blur();
+        if (inputFocused) chatInput?.focus();
+      });
+    });
   }
 
   openSettings() {
     if (!this.lastState || this.lastState.gameOver) return;
     if (this.settingsOpen) return;
     this.settingsOpen = true;
+    this.voicePanelOpen = false;
+    this.chatOpen = false;
     this.emoteMenuOpen = false;
     this.ctrl.syncPointerLockState();
     this.render(this.lastState, this.lastCanLocalAct, this.lastBalls);
@@ -344,7 +991,11 @@ export class GameHUD {
   toggleSettings() {
     if (!this.lastState || this.lastState.gameOver) return;
     this.settingsOpen = !this.settingsOpen;
-    if (this.settingsOpen) this.emoteMenuOpen = false;
+    if (this.settingsOpen) {
+      this.voicePanelOpen = false;
+      this.chatOpen = false;
+      this.emoteMenuOpen = false;
+    }
     this.ctrl.syncPointerLockState();
     this.render(this.lastState, this.lastCanLocalAct, this.lastBalls);
   }
@@ -428,19 +1079,25 @@ export class GameHUD {
       : { cls: 'is-yellow', label: 'Bi cái vàng' };
   }
 
-  private renderHudPlayerName(name: string): string {
+  private renderHudPlayerName(name: string, seatIndex?: number, isAdmin?: boolean): string {
     const safe = name.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-    const crown = isAdminAccount(name)
-      ? '<span class="hud-admin-crown" title="Admin"><i data-lucide="crown" aria-hidden="true"></i></span>'
-      : '';
-    return `<span class="hud-name">${crown}<span>${safe}</span></span>`;
+    const crown =
+      isAdmin === true
+        ? '<span class="hud-admin-crown" title="Admin"><i data-lucide="crown" aria-hidden="true"></i></span>'
+        : '';
+    const voiceInd = this.renderVoiceIndicator(seatIndex);
+    return `<span class="hud-name" title="${safe}">${crown}<span class="hud-name-text">${safe}</span>${voiceInd}</span>`;
   }
 
   private renderPlayerScoreCard(state: MatchState, player: PlayerProfile, balls: BallState[]): string {
     const isActive = state.activePlayerIndex === player.index;
     const isPractice = state.matchMode === 'practice';
     const mode = state.gameMode;
-    const nameHtml = this.renderHudPlayerName(player.name);
+    const nameHtml = this.renderHudPlayerName(
+      player.name,
+      state.matchMode === 'online' ? player.index : undefined,
+      player.isAdmin
+    );
 
     // 1. Carom 3-Cushion & Libre: show current score + player's cue ball color
     if (mode === 'carom3c' || mode === 'libre') {
@@ -552,6 +1209,8 @@ export class GameHUD {
     if (state.gameOver) {
       this.emoteMenuOpen = false;
       this.settingsOpen = false;
+      this.voicePanelOpen = false;
+      this.chatOpen = false;
     }
 
     const p1 = state.players[0];
@@ -572,22 +1231,79 @@ export class GameHUD {
     const clockPct =
       clockSec !== null ? Math.max(0, Math.min(100, (clockSec / SHOT_CLOCK_MAX_SEC) * 100)) : 100;
 
-    this.root.innerHTML = `
+    const isTeam2v2 = state.teamSize === 2 && state.players.length === 4;
+    const scorebarInnerHtml = isTeam2v2
+      ? [0, 1]
+          .map((teamIdx) => {
+            const members = state.players.filter((pl) => (pl.teamIndex ?? (pl.index % 2)) === teamIdx);
+            const isActive = members.some((m) => m.index === state.activePlayerIndex);
+            const refPlayer = members[0] ?? p1;
+            const label = teamIdx === 0 ? 'Đội A' : 'Đội B';
+            const namesLine = members
+              .map((m) =>
+                this.renderHudPlayerName(
+                  m.name,
+                  state.matchMode === 'online' ? m.index : undefined,
+                  m.isAdmin
+                )
+              )
+              .join('<span class="hud-team-sep">·</span>');
+            const grp = refPlayer.poolGroup;
+            let groupIds: number[] = [];
+            let emptyLabel = 'Chưa chọn nhóm';
+            if (grp === 'solid') {
+              groupIds = balls
+                .filter((b) => b.pocketed && ((b.id >= 1 && b.id <= 7) || (b.id === 8 && state.winnerIndex !== null && (state.players[state.winnerIndex]?.teamIndex ?? (state.winnerIndex % 2)) === teamIdx)))
+                .map((b) => b.id)
+                .sort((a, b) => a - b);
+              emptyLabel = 'Bi trơn 1–7';
+            } else if (grp === 'stripe') {
+              groupIds = balls
+                .filter((b) => b.pocketed && ((b.id >= 9 && b.id <= 15) || (b.id === 8 && state.winnerIndex !== null && (state.players[state.winnerIndex]?.teamIndex ?? (state.winnerIndex % 2)) === teamIdx)))
+                .map((b) => b.id)
+                .sort((a, b) => a - b);
+              emptyLabel = 'Bi sọc 9–15';
+            }
+            const groupBadge =
+              grp === 'solid'
+                ? '<span class="hud-group-tag">Trơn</span>'
+                : grp === 'stripe'
+                ? '<span class="hud-group-tag">Sọc</span>'
+                : '';
+            return `${teamIdx > 0 ? '<span class="hud-score-div" aria-hidden="true"></span>' : ''}
+              <div class="hud-player-card is-pool is-team2v2 ${isActive ? 'is-active' : ''}">
+                <div class="hud-player-head">
+                  <span class="hud-player-name"><span class="hud-team-badge is-t${teamIdx}">${label}</span><span class="hud-team-names">${namesLine}</span></span>
+                  ${groupBadge}
+                </div>
+                <div class="hud-player-balls">
+                  ${
+                    groupIds.length > 0
+                      ? groupIds.map((id) => this.renderMiniPoolBall(id)).join('')
+                      : `<span class="hud-balls-empty">${emptyLabel}</span>`
+                  }
+                </div>
+              </div>`;
+          })
+          .join('')
+      : visiblePlayers
+          .map(
+            (pl, idx) =>
+              `${idx > 0 ? '<span class="hud-score-div" aria-hidden="true"></span>' : ''}${this.renderPlayerScoreCard(
+                state,
+                pl,
+                balls
+              )}`
+          )
+          .join('');
+
+    this.hudShellEl.innerHTML = `
       <header class="hud-top">
         <div class="hud-top-spacer" aria-hidden="true"></div>
 
         <div class="hud-center-stack">
-          <section class="hud-scorebar hud-interactive ${isPractice ? 'is-practice' : ''}" aria-label="Bảng điểm người chơi">
-            ${visiblePlayers
-              .map(
-                (pl, idx) =>
-                  `${idx > 0 ? '<span class="hud-score-div" aria-hidden="true"></span>' : ''}${this.renderPlayerScoreCard(
-                    state,
-                    pl,
-                    balls
-                  )}`
-              )
-              .join('')}
+          <section class="hud-scorebar hud-interactive ${isPractice ? 'is-practice' : ''} ${!isTeam2v2 && visiblePlayers.length > 2 ? 'is-multi' : ''}" aria-label="Bảng điểm người chơi">
+            ${scorebarInnerHtml}
           </section>
 
           ${
@@ -617,9 +1333,67 @@ export class GameHUD {
                  </div>`
               : ''
           }
+          ${
+            canLocalAct && state.ballInHand && !isWalk && !state.gameOver
+              ? `<div class="hud-place-pill" role="status">${
+                  this.ctrl.isDesktop
+                    ? 'Kéo bi trắng · Chốt bi (C) để về ngắm chuột hoặc đánh ngay'
+                    : 'Kéo bi trắng · Chạm ngoài xoay góc'
+                }</div>`
+              : ''
+          }
         </div>
 
-        <div class="hud-tools hud-interactive" role="toolbar" aria-label="Cài đặt">
+        <div class="hud-tools hud-interactive" role="toolbar" aria-label="Công cụ">
+          ${
+            state.matchMode === 'online' && !state.gameOver && !this.isSpectator
+              ? `<button
+                   type="button"
+                   id="hud-voice-mic"
+                   class="hud-icon-btn hud-voice-mic-btn ${this.voiceSnap?.micEnabled ? 'is-mic-on' : ''}"
+                   data-icon-name="${this.voiceSnap?.micEnabled ? 'mic' : 'mic-off'}"
+                   title="${this.voiceSnap?.micEnabled ? 'Tắt mic' : 'Bật mic'}"
+                   aria-pressed="${Boolean(this.voiceSnap?.micEnabled)}"
+                   aria-label="Bật hoặc tắt mic"
+                   ${this.voiceSnap?.micBusy ? 'disabled' : ''}
+                 >
+                   <i data-lucide="${this.voiceSnap?.micEnabled ? 'mic' : 'mic-off'}" aria-hidden="true"></i>
+                 </button>`
+              : ''
+          }
+          ${
+            state.matchMode === 'online' && !state.gameOver
+              ? `<button
+                   type="button"
+                   id="hud-voice-mixer-btn"
+                   class="hud-icon-btn hud-voice-mixer-btn ${this.voicePanelOpen ? 'is-on' : ''} ${
+                     (this.voiceSnap?.mutedSeats.length ?? 0) > 0 ? 'is-has-muted' : ''
+                   } ${this.voiceSnap?.hasAudioBlocked ? 'is-audio-blocked' : ''}"
+                   title="Âm lượng & tắt mic người chơi"
+                   aria-expanded="${this.voicePanelOpen}"
+                   aria-label="Âm lượng và tắt mic người chơi"
+                 >
+                   <i data-lucide="volume-2" aria-hidden="true"></i>
+                 </button>`
+              : ''
+          }
+          ${
+            !isPractice && !state.gameOver
+              ? `<button
+                   type="button"
+                   id="hud-chat-btn"
+                   class="hud-icon-btn hud-chat-btn ${this.chatOpen ? 'is-on' : ''}"
+                   title="Chat bàn (Enter)"
+                   aria-expanded="${this.chatOpen}"
+                   aria-label="Mở chat bàn"
+                 >
+                   <i data-lucide="message-circle" aria-hidden="true"></i>
+                   <span id="hud-chat-unread" class="hud-chat-unread" ${
+                     this.chatUnread > 0 && !this.chatOpen ? '' : 'hidden'
+                   }>${this.chatUnread > 9 ? '9+' : this.chatUnread}</span>
+                 </button>`
+              : ''
+          }
           <button
             type="button"
             id="hud-menu"
@@ -643,7 +1417,7 @@ export class GameHUD {
       </div>
 
       ${
-        this.ctrl.isDesktop && !state.gameOver
+        this.ctrl.isDesktop && !state.gameOver && !this.chatOpen
           ? this.isSpectator
             ? `<aside class="hud-pc-hints" aria-label="Phím tắt khán giả">
                  <div class="hud-pc-hint-row"><kbd>C</kbd><span>${
@@ -652,17 +1426,27 @@ export class GameHUD {
                  <div class="hud-pc-hint-row"><kbd>WASD</kbd><span>Đi lại trong phòng</span></div>
                  <div class="hud-pc-hint-row"><kbd>V</kbd><span>Đổi góc nhìn 1 / 3</span></div>
                  <div class="hud-pc-hint-row"><kbd>F1–F5</kbd><span>Biểu cảm</span></div>
+                 ${!isPractice ? '<div class="hud-pc-hint-row"><kbd>Enter</kbd><span>Chat bàn</span></div>' : ''}
                  <div class="hud-pc-hint-row"><kbd>Esc</kbd><span>Menu</span></div>
                </aside>`
             : `<aside class="hud-pc-hints" aria-label="Phím tắt máy tính">
-                 <div class="hud-pc-hint-row"><kbd>C</kbd><span>${
-                   this.ctrl.cursorUnlocked ? 'Ẩn chuột · Camera' : 'Hiện chuột · Dùng HUD'
-                 }</span></div>
+                 ${
+                   canLocalAct && state.ballInHand && !isWalk
+                     ? `<div class="hud-pc-hint-row"><kbd>Chuột</kbd><span>Kéo bi · Kéo trống xoay</span></div>
+                        <div class="hud-pc-hint-row"><kbd>C</kbd><span>Chốt bi · Về ngắm chuột</span></div>
+                        <div class="hud-pc-hint-row"><kbd>B</kbd><span>${
+                          this.ctrl.placementTopView ? 'Góc ngắm 3D' : 'Góc trên bàn'
+                        }</span></div>`
+                     : `<div class="hud-pc-hint-row"><kbd>C</kbd><span>${
+                          this.ctrl.cursorUnlocked ? 'Ẩn chuột · Camera' : 'Hiện chuột · Dùng HUD'
+                        }</span></div>`
+                 }
                  <div class="hud-pc-hint-row"><kbd>${isWalk ? 'WASD' : 'Space'}</kbd><span>${
                    isWalk ? 'Di chuyển' : 'Giữ lực · Nhả đánh'
                  }</span></div>
                  <div class="hud-pc-hint-row"><kbd>F</kbd><span>${isWalk ? 'Ngắm cơ' : 'Đi bộ'}</span></div>
                  <div class="hud-pc-hint-row"><kbd>F1–F5</kbd><span>Biểu cảm</span></div>
+                 ${!isPractice ? '<div class="hud-pc-hint-row"><kbd>Enter</kbd><span>Chat bàn</span></div>' : ''}
                  <div class="hud-pc-hint-row"><kbd>Esc</kbd><span>Menu</span></div>
                </aside>`
           : ''
@@ -705,6 +1489,29 @@ export class GameHUD {
                 : ''
             }
             ${
+              canLocalAct && state.ballInHand && !isWalk && !state.gameOver
+                ? `<button
+                     type="button"
+                     id="hud-lock-place-btn"
+                     class="hud-topview-btn is-confirm"
+                     title="Chốt vị trí đặt bi để quay lại điều khiển ngắm bình thường (C)"
+                   >
+                     <i data-lucide="check" aria-hidden="true"></i>
+                     <span>Chốt bi<span class="hide-kbd"> (C)</span></span>
+                   </button>
+                   <button
+                     type="button"
+                     id="hud-topview-btn"
+                     class="hud-topview-btn ${this.ctrl.placementTopView ? 'is-on' : ''}"
+                     title="Góc nhìn từ trên cao (B)"
+                     aria-pressed="${this.ctrl.placementTopView}"
+                   >
+                     <i data-lucide="scan" aria-hidden="true"></i>
+                     <span>${this.ctrl.placementTopView ? 'Góc 3D' : 'Góc trên'}</span>
+                   </button>`
+                : ''
+            }
+            ${
               !this.ctrl.isDesktop && isWalk
                 ? `
                   <div class="joystick-pad" id="walk-joystick" aria-label="Cần điều khiển đi lại">
@@ -726,37 +1533,33 @@ export class GameHUD {
                    </button>`
                 : ''
               : canLocalAct && !state.gameOver
-              ? state.ballInHand
-                ? `<button type="button" id="hud-confirm-place" class="hud-shoot-btn">
-                     <span>ĐẶT BI</span>
-                   </button>`
-                : `<div class="hud-shot-dock" aria-label="Điều khiển cú đánh">
-                     <div
-                       class="cue-ball-face"
-                       id="cue-ball-face"
-                       title="Điểm chạm đầu cơ (nhấp đúp để về tâm)"
-                       aria-label="Chọn điểm chạm đầu cơ trên bi cái"
-                     >
-                       <span class="cue-axis-h" aria-hidden="true"></span>
-                       <span class="cue-axis-v" aria-hidden="true"></span>
-                       <div class="cue-tip-dot" id="cue-tip-dot" style="left:${tipPctX}%;top:${tipPctY}%;"></div>
-                     </div>
+              ? `<div class="hud-shot-dock" aria-label="Điều khiển cú đánh">
+                   <div
+                     class="cue-ball-face"
+                     id="cue-ball-face"
+                     title="Điểm chạm đầu cơ (nhấp đúp để về tâm)"
+                     aria-label="Chọn điểm chạm đầu cơ trên bi cái"
+                   >
+                     <span class="cue-axis-h" aria-hidden="true"></span>
+                     <span class="cue-axis-v" aria-hidden="true"></span>
+                     <div class="cue-tip-dot" id="cue-tip-dot" style="left:${tipPctX}%;top:${tipPctY}%;"></div>
+                   </div>
 
-                     <button
-                       type="button"
-                       id="hud-charge-bar"
-                       class="hud-charge-bar ${isCharging ? 'is-charging' : ''}"
-                       aria-label="Nhấn giữ để nạp lực và thả tay để đánh"
-                     >
-                       <span id="hud-charge-fill" class="hud-charge-fill" style="width:${chargePct}%;"></span>
-                       <span class="hud-charge-content">
-                         <span id="hud-charge-label" class="hud-charge-label">${
-                           isCharging ? 'THẢ TAY ĐỂ ĐÁNH' : 'NHẤN GIỮ NẠP LỰC'
-                         }</span>
-                         <span id="hud-charge-pct" class="hud-charge-pct">${isCharging ? `${chargePct}%` : ''}</span>
-                       </span>
-                     </button>
-                   </div>`
+                   <button
+                     type="button"
+                     id="hud-charge-bar"
+                     class="hud-charge-bar ${isCharging ? 'is-charging' : ''}"
+                     aria-label="Nhấn giữ để nạp lực và thả tay để đánh"
+                   >
+                     <span id="hud-charge-fill" class="hud-charge-fill" style="width:${chargePct}%;"></span>
+                     <span class="hud-charge-content">
+                       <span id="hud-charge-label" class="hud-charge-label">${
+                         isCharging ? 'THẢ TAY ĐỂ ĐÁNH' : 'NHẤN GIỮ NẠP LỰC'
+                       }</span>
+                       <span id="hud-charge-pct" class="hud-charge-pct">${isCharging ? `${chargePct}%` : ''}</span>
+                     </span>
+                   </button>
+                 </div>`
               : ''
           }
         </div>
@@ -775,21 +1578,45 @@ export class GameHUD {
                  <div class="hud-settings-list">
                    <div class="hud-settings-field">
                      <div class="hud-settings-field-head">
-                       <span class="hud-settings-btn-left">
-                         <i data-lucide="${this.volumePct <= 0 ? 'volume-x' : 'volume-2'}" aria-hidden="true"></i>
-                         <span>Âm lượng</span>
-                       </span>
-                       <span id="hud-vol-val" class="hud-settings-val">${this.volumePct}%</span>
+                       <button type="button" id="hud-bgm-mute-btn" class="hud-settings-vol-btn" title="Tắt / bật nhanh nhạc nền">
+                         <span id="hud-bgm-ico" class="hud-settings-ico">
+                           <i data-lucide="${this.bgmVolumePct <= 0 ? 'volume-x' : 'music'}" aria-hidden="true"></i>
+                         </span>
+                         <span>Nhạc nền</span>
+                       </button>
+                       <span id="hud-bgm-val" class="hud-settings-val">${this.bgmVolumePct}%</span>
                      </div>
                      <input
                        type="range"
-                       id="hud-vol-slider"
+                       id="hud-bgm-slider"
                        class="hud-range"
                        min="0"
                        max="100"
                        step="1"
-                       value="${this.volumePct}"
-                       aria-label="Âm lượng"
+                       value="${this.bgmVolumePct}"
+                       aria-label="Âm lượng nhạc nền"
+                     />
+                   </div>
+
+                   <div class="hud-settings-field">
+                     <div class="hud-settings-field-head">
+                       <button type="button" id="hud-sfx-mute-btn" class="hud-settings-vol-btn" title="Tắt / bật nhanh âm thanh">
+                         <span id="hud-sfx-ico" class="hud-settings-ico">
+                           <i data-lucide="${this.sfxVolumePct <= 0 ? 'volume-x' : 'volume-2'}" aria-hidden="true"></i>
+                         </span>
+                         <span>Âm thanh</span>
+                       </button>
+                       <span id="hud-sfx-val" class="hud-settings-val">${this.sfxVolumePct}%</span>
+                     </div>
+                     <input
+                       type="range"
+                       id="hud-sfx-slider"
+                       class="hud-range"
+                       min="0"
+                       max="100"
+                       step="1"
+                       value="${this.sfxVolumePct}"
+                       aria-label="Âm lượng hiệu ứng"
                      />
                    </div>
 
@@ -813,6 +1640,20 @@ export class GameHUD {
                      />
                    </div>
 
+                   ${
+                     !isPractice
+                       ? `<button type="button" id="hud-setting-chat" class="hud-settings-btn">
+                            <span class="hud-settings-btn-left">
+                              <i data-lucide="message-circle" aria-hidden="true"></i>
+                              <span>Chat bàn</span>
+                            </span>
+                            <span class="hud-settings-state ${this.chatMuted ? 'is-off' : 'is-on'}">${
+                              this.chatMuted ? 'Ẩn' : 'Hiện'
+                            }</span>
+                          </button>`
+                       : ''
+                   }
+
                    <button type="button" id="hud-setting-exit" class="hud-settings-btn is-danger">
                      <span class="hud-settings-btn-left">
                        <i data-lucide="log-out" aria-hidden="true"></i>
@@ -826,87 +1667,262 @@ export class GameHUD {
       }
 
       ${
+        this.voicePanelOpen && state.matchMode === 'online' && !state.gameOver
+          ? this.renderVoicePopover()
+          : ''
+      }
+
+      ${
         state.gameOver
-          ? `<div class="gameover-card" role="dialog" aria-modal="true" aria-label="Kết thúc ván đấu">
-               <div class="gameover-box">
-                 <div class="gameover-trophy" aria-hidden="true">
-                   <i data-lucide="trophy"></i>
-                 </div>
-                 <h2 class="gameover-title">
-                   ${state.winnerIndex !== null ? `${state.players[state.winnerIndex].name} thắng` : 'Kết thúc'}
-                 </h2>
-                 <p class="gameover-reason">${state.winReason}</p>
+          ? (() => {
+              const rw = this.matchRewards;
+              const isTeam2v2 = state.teamSize === 2 && state.players.length === 4;
+              const winPl = state.winnerIndex !== null ? state.players[state.winnerIndex] : null;
+              const winTeam = winPl ? (winPl.teamIndex ?? (winPl.index % 2)) : null;
+              const localPl =
+                !this.isSpectator && this.localPlayerIndex >= 0
+                  ? state.players[this.localPlayerIndex] ?? null
+                  : null;
+              const localTeam = localPl ? (localPl.teamIndex ?? (localPl.index % 2)) : null;
+              const localWon =
+                rw?.won ??
+                (state.winnerIndex !== null &&
+                  (isTeam2v2
+                    ? localTeam !== null && winTeam !== null && localTeam === winTeam
+                    : state.winnerIndex === this.localPlayerIndex));
+              const winnerHeading = isTeam2v2 && winTeam !== null
+                ? `Đội ${winTeam === 0 ? 'A' : 'B'} thắng`
+                : winPl
+                ? `${this.escHtml(winPl.name)} thắng`
+                : 'Kết thúc';
+              const outcomeTag = !this.isSpectator && !isPractice && state.winnerIndex !== null
+                ? `<span class="gameover-outcome ${localWon ? 'is-win' : 'is-loss'}">${
+                    state.isRanked
+                      ? localWon ? 'CHIẾN THẮNG RANK' : 'THẤT BẠI RANK'
+                      : localWon ? 'CHIẾN THẮNG' : 'THẤT BẠI'
+                  }</span>`
+                : '';
+
+              const rankProg = rw ? getTierProgress(rw.newRankPoints) : null;
+              const rpPillText = rw
+                ? rw.rankDelta > 0
+                  ? `+${rw.rankDelta} RP`
+                  : rw.rankDelta < 0
+                  ? `${rw.rankDelta} RP`
+                  : '0 RP · Bảo vệ hạng'
+                : '';
+              const rewardHtml =
+                rw && (rw.isRanked || rw.coinsDelta > 0)
+                  ? `<div class="gameover-rewards ${rw.promoted ? 'is-promoted' : ''}" style="${
+                      rankProg ? `--rank-accent:${rankProg.tier.color};--rank-glow:${rankProg.tier.glow};` : ''
+                    }">
+                     ${
+                       rw.promoted
+                         ? `<div class="rankup-banner">
+                              ${renderRankBadgeSVG(rw.newTier, { size: 52 })}
+                              <div>
+                                <span class="rankup-kicker">THĂNG HẠNG MỚI!</span>
+                                <strong>${rw.oldTier.name} → ${rw.newTier.name}</strong>
+                              </div>
+                            </div>`
+                         : rw.isRanked
+                         ? `<div class="rank-settle-row">
+                              ${renderRankBadgeSVG(rw.newTier, { size: 46 })}
+                              <div class="rank-settle-meta">
+                                <div class="rank-settle-top">
+                                  <strong>Hạng ${rw.newTier.name}</strong>
+                                  <span>${rw.newRankPoints} RP</span>
+                                </div>
+                                ${
+                                  rankProg
+                                    ? `<div class="rank-settle-track"><i style="width:${rankProg.pct}%;background:${rw.newTier.color};"></i></div>
+                                       <small>${rankProg.next ? `Còn ${rankProg.remaining} RP lên ${rankProg.next.name}` : 'Đỉnh Cao Thủ'}</small>`
+                                    : ''
+                                }
+                              </div>
+                            </div>`
+                         : ''
+                     }
+                     <div class="reward-pills">
+                       ${
+                         rw.isRanked
+                           ? `<span class="reward-pill ${rw.rankDelta > 0 ? 'is-plus' : rw.rankDelta < 0 ? 'is-minus' : 'is-neutral'}">${rpPillText}</span>`
+                           : ''
+                       }
+                       ${
+                         rw.coinsDelta > 0
+                           ? `<span class="reward-pill is-coin">+${rw.coinsDelta} Xu</span>`
+                           : ''
+                       }
+                     </div>
+                   </div>`
+                : '';
+
+              const scoreRowsHtml = isPractice
+                ? `<span class="gameover-score-item">${this.renderHudPlayerName(p1.name, undefined, p1.isAdmin)} <strong>${p1.score}</strong></span>`
+                : state.players
+                    .map(
+                      (pl, idx) =>
+                        `${idx > 0 ? '<span class="hud-score-div" aria-hidden="true"></span>' : ''}<span class="gameover-score-item">${this.renderHudPlayerName(pl.name, undefined, pl.isAdmin)} <strong>${pl.score}</strong></span>`
+                    )
+                    .join('');
+
+              const boxStyle = rankProg && state.isRanked
+                ? `style="--rank-accent:${rankProg.tier.color};--rank-glow:${rankProg.tier.glow};"`
+                : '';
+
+              return `<div class="gameover-card" role="dialog" aria-modal="true" aria-label="Kết thúc ván đấu">
+               <div class="gameover-box ${state.isRanked ? 'is-ranked' : ''} ${localWon ? 'is-win' : 'is-loss'}" ${boxStyle}>
+                 ${outcomeTag}
+                 <h2 class="gameover-title">${winnerHeading}</h2>
+                 <p class="gameover-reason">${this.escHtml(state.winReason)}</p>
+                 ${rewardHtml}
                  <div class="gameover-scores">
-                   ${
-                     isPractice
-                       ? `<span>${p1.name} <strong>${p1.score}</strong></span>`
-                       : state.players
-                           .map(
-                             (pl, idx) =>
-                               `${idx > 0 ? '<span class="hud-score-div" aria-hidden="true"></span>' : ''}<span>${pl.name} <strong>${pl.score}</strong></span>`
-                           )
-                           .join('')
-                   }
+                   ${scoreRowsHtml}
                  </div>
                  <div class="gameover-actions">
                    ${
                      this.isSpectator
                        ? `<span class="gameover-spectator-wait">Đang chờ chủ bàn mở ván mới…</span>
-                          <button type="button" id="hud-gameover-menu" class="hud-chip">Rời phòng xem</button>`
-                       : `<button type="button" id="hud-rematch" class="hud-shoot-btn">Đánh ván mới</button>
-                          <button type="button" id="hud-gameover-menu" class="hud-chip">Thoát trận</button>`
+                          <button type="button" id="hud-gameover-menu" class="btn-gitro-ghost">Rời phòng xem</button>`
+                       : state.isRanked
+                       ? `<button type="button" id="hud-gameover-menu" class="btn-gitro-gold">Về sảnh Rank</button>`
+                       : `<button type="button" id="hud-rematch" class="btn-gitro-gold">Đánh ván mới</button>
+                          <button type="button" id="hud-gameover-menu" class="btn-gitro-ghost">Thoát trận</button>`
                    }
                  </div>
                </div>
-             </div>`
+             </div>`;
+            })()
           : ''
       }
     `;
 
-    createIcons({
-      icons: {
-        ArrowUp,
-        Crosshair,
-        Crown,
-        Eye,
-        Flame,
-        Hand,
-        Laugh,
-        LogOut,
-        Meh,
-        Menu,
-        Smile,
-        Trophy,
-        Volume2,
-        VolumeX,
-        X,
-      },
-    });
-
+    this.renderHUDIcons();
     this.bindDynamicEvents(state);
+    this.syncChatHost(!isPractice && !state.gameOver);
   }
 
   private bindDynamicEvents(state: MatchState) {
-    this.root.querySelectorAll('button').forEach((btn) => {
+    this.hudShellEl.querySelectorAll('button').forEach((btn) => {
       if (btn.id === 'hud-charge-bar') return;
       btn.addEventListener('click', () => (btn as HTMLElement).blur());
     });
 
-    this.root.querySelector('#hud-enter-aim')?.addEventListener('click', () => this.cb.onToggleLookAround());
-    this.root.querySelector('#hud-confirm-place')?.addEventListener('click', () => this.cb.onConfirmBallPlacement());
-    this.root.querySelector('#hud-rematch')?.addEventListener('click', () => this.cb.onRematch());
-    this.root.querySelector('#hud-gameover-menu')?.addEventListener('click', () => this.cb.onOpenMenu());
-    this.root.querySelector('#hud-net-leave-btn')?.addEventListener('click', (e) => {
+    this.hudShellEl.querySelector('#hud-enter-aim')?.addEventListener('click', () => this.cb.onToggleLookAround());
+    this.hudShellEl.querySelector('#hud-lock-place-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.cb.onConfirmBallPlacement?.();
+    });
+    this.hudShellEl.querySelector('#hud-topview-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.ctrl.togglePlacementTopView();
+    });
+    this.hudShellEl.querySelector('#hud-rematch')?.addEventListener('click', () => this.cb.onRematch());
+    this.hudShellEl.querySelector('#hud-gameover-menu')?.addEventListener('click', () => this.cb.onOpenMenu());
+    this.hudShellEl.querySelector('#hud-net-leave-btn')?.addEventListener('click', (e) => {
       e.stopPropagation();
       this.netModal = null;
       this.cb.onOpenMenu();
+    });
+
+    // Top-right Voice Mic toggle (seated players only in online matches)
+    this.hudShellEl.querySelector('#hud-voice-mic')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.cb.onUnlockVoiceAudio?.();
+      this.cb.onToggleMic?.();
+    });
+
+    // Top-right Voice Mixer toggle (volume & unilateral mute per player)
+    const toggleVoicePanel = (e: Event) => {
+      e.stopPropagation();
+      this.cb.onUnlockVoiceAudio?.();
+      this.voicePanelOpen = !this.voicePanelOpen;
+      if (this.voicePanelOpen) {
+        this.settingsOpen = false;
+        this.chatOpen = false;
+        this.emoteMenuOpen = false;
+      }
+      this.ctrl.syncPointerLockState();
+      if (!this.voicePanelOpen && !this.ctrl.cursorUnlocked) {
+        this.ctrl.requestCameraPointerLock();
+      }
+      this.render(state, this.lastCanLocalAct, this.lastBalls);
+    };
+    this.hudShellEl.querySelector('#hud-voice-mixer-btn')?.addEventListener('click', toggleVoicePanel);
+
+    // Quick-open Voice Mixer by clicking the top scorebar in online matches
+    if (state.matchMode === 'online' && !state.gameOver) {
+      this.hudShellEl.querySelector('.hud-scorebar')?.addEventListener('click', (e) => {
+        if (this.voicePanelOpen) return;
+        toggleVoicePanel(e);
+      });
+    }
+
+    this.hudShellEl.querySelector('#hud-voice-close')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.voicePanelOpen = false;
+      this.render(state, this.lastCanLocalAct, this.lastBalls);
+      if (!this.ctrl.cursorUnlocked) {
+        this.ctrl.requestCameraPointerLock();
+      }
+    });
+
+    this.hudShellEl.querySelector('#hud-voice-backdrop')?.addEventListener('click', (e) => {
+      if ((e.target as HTMLElement | null)?.id === 'hud-voice-backdrop') {
+        this.voicePanelOpen = false;
+        this.render(state, this.lastCanLocalAct, this.lastBalls);
+        if (!this.ctrl.cursorUnlocked) {
+          this.ctrl.requestCameraPointerLock();
+        }
+      }
+    });
+
+    this.hudShellEl.querySelectorAll<HTMLButtonElement>('[data-hud-voice-mute]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const seatIdx = Number(btn.dataset.hudVoiceMute);
+        if (Number.isInteger(seatIdx) && seatIdx >= 0) {
+          this.cb.onToggleVoicePeerMuted?.(seatIdx);
+        }
+      });
+    });
+
+    this.hudShellEl.querySelectorAll<HTMLInputElement>('input[data-hud-voice-vol]').forEach((slider) => {
+      this.syncRangeVisual(slider);
+      slider.addEventListener('pointerdown', (e) => e.stopPropagation());
+      const applyVoiceVol = () => {
+        const seatIdx = Number(slider.dataset.hudVoiceVol);
+        const pct = Math.max(0, Math.min(100, Math.round(Number(slider.value))));
+        this.syncRangeVisual(slider);
+        if (Number.isInteger(seatIdx) && seatIdx >= 0) {
+          this.cb.onSetVoicePeerVolume?.(seatIdx, pct / 100);
+          const valEl = this.hudShellEl.querySelector<HTMLElement>(`[data-hud-voice-vol-val="${seatIdx}"]`);
+          if (valEl) valEl.textContent = `${pct}%`;
+        }
+      };
+      slider.addEventListener('input', applyVoiceVol);
+      slider.addEventListener('change', applyVoiceVol);
+    });
+
+    // Top-right Chat Drawer toggle
+    this.hudShellEl.querySelector('#hud-chat-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (this.chatOpen) {
+        this.closeChat(true);
+      } else {
+        this.openChat();
+      }
     });
 
     // Top-right 3-bar Settings Menu toggle
     this.root.querySelector('#hud-menu')?.addEventListener('click', (e) => {
       e.stopPropagation();
       this.settingsOpen = !this.settingsOpen;
-      if (this.settingsOpen) this.emoteMenuOpen = false;
+      if (this.settingsOpen) {
+        this.chatOpen = false;
+        this.emoteMenuOpen = false;
+      }
       this.ctrl.syncPointerLockState();
       if (!this.settingsOpen && !this.ctrl.cursorUnlocked) {
         this.ctrl.requestCameraPointerLock();
@@ -933,21 +1949,80 @@ export class GameHUD {
       }
     });
 
-    const volSlider = this.root.querySelector('#hud-vol-slider') as HTMLInputElement | null;
-    const volVal = this.root.querySelector('#hud-vol-val') as HTMLElement | null;
-    this.syncRangeVisual(volSlider);
-    volSlider?.addEventListener('pointerdown', (e) => e.stopPropagation());
-    volSlider?.addEventListener('input', () => {
-      const pct = Math.max(0, Math.min(100, Math.round(Number(volSlider.value))));
-      this.volumePct = pct;
+    const syncAudioIcon = (hostId: string, iconName: string) => {
+      const host = this.root.querySelector(hostId) as HTMLElement | null;
+      if (!host || host.dataset.iconName === iconName) return;
+      host.dataset.iconName = iconName;
+      host.innerHTML = `<i data-lucide="${iconName}" aria-hidden="true"></i>`;
+      this.renderHUDIcons();
+    };
+
+    const bgmSlider = this.root.querySelector('#hud-bgm-slider') as HTMLInputElement | null;
+    const bgmVal = this.root.querySelector('#hud-bgm-val') as HTMLElement | null;
+    this.syncRangeVisual(bgmSlider);
+    bgmSlider?.addEventListener('pointerdown', (e) => e.stopPropagation());
+    const applyBgmSlider = () => {
+      if (!bgmSlider) return;
+      const pct = Math.max(0, Math.min(100, Math.round(Number(bgmSlider.value))));
+      this.bgmVolumePct = pct;
+      this.syncRangeVisual(bgmSlider);
+      if (bgmVal) bgmVal.textContent = `${pct}%`;
+      syncAudioIcon('#hud-bgm-ico', pct <= 0 ? 'volume-x' : 'music');
+      this.cb.onSetBgmVolume?.(pct / 100);
+    };
+    bgmSlider?.addEventListener('input', applyBgmSlider);
+    bgmSlider?.addEventListener('change', applyBgmSlider);
+    this.root.querySelector('#hud-bgm-mute-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!this.cb.onToggleBgmMute) return;
+      const nextPct = Math.round(this.cb.onToggleBgmMute() * 100);
+      this.bgmVolumePct = nextPct;
+      if (bgmSlider) {
+        bgmSlider.value = String(nextPct);
+        this.syncRangeVisual(bgmSlider);
+      }
+      if (bgmVal) bgmVal.textContent = `${nextPct}%`;
+      syncAudioIcon('#hud-bgm-ico', nextPct <= 0 ? 'volume-x' : 'music');
+    });
+
+    const sfxSlider = this.root.querySelector('#hud-sfx-slider') as HTMLInputElement | null;
+    const sfxVal = this.root.querySelector('#hud-sfx-val') as HTMLElement | null;
+    this.syncRangeVisual(sfxSlider);
+    sfxSlider?.addEventListener('pointerdown', (e) => e.stopPropagation());
+    const applySfxSlider = () => {
+      if (!sfxSlider) return;
+      const pct = Math.max(0, Math.min(100, Math.round(Number(sfxSlider.value))));
+      this.sfxVolumePct = pct;
       this.isMuted = pct <= 0;
-      this.syncRangeVisual(volSlider);
-      if (volVal) volVal.textContent = `${pct}%`;
-      if (this.cb.onSetVolume) {
+      this.syncRangeVisual(sfxSlider);
+      if (sfxVal) sfxVal.textContent = `${pct}%`;
+      syncAudioIcon('#hud-sfx-ico', pct <= 0 ? 'volume-x' : 'volume-2');
+      if (this.cb.onSetSfxVolume) {
+        this.cb.onSetSfxVolume(pct / 100);
+      } else if (this.cb.onSetVolume) {
         this.cb.onSetVolume(pct / 100);
       } else {
         this.cb.onToggleMuted();
       }
+    };
+    sfxSlider?.addEventListener('input', applySfxSlider);
+    sfxSlider?.addEventListener('change', () => {
+      applySfxSlider();
+      if (this.sfxVolumePct > 0) this.cb.onUiClick?.('tap');
+    });
+    this.root.querySelector('#hud-sfx-mute-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!this.cb.onToggleSfxMute) return;
+      const nextPct = Math.round(this.cb.onToggleSfxMute() * 100);
+      this.sfxVolumePct = nextPct;
+      this.isMuted = nextPct <= 0;
+      if (sfxSlider) {
+        sfxSlider.value = String(nextPct);
+        this.syncRangeVisual(sfxSlider);
+      }
+      if (sfxVal) sfxVal.textContent = `${nextPct}%`;
+      syncAudioIcon('#hud-sfx-ico', nextPct <= 0 ? 'volume-x' : 'volume-2');
+      if (nextPct > 0) this.cb.onUiClick?.('tap');
     });
 
     const opacitySlider = this.root.querySelector('#hud-opacity-slider') as HTMLInputElement | null;
@@ -965,6 +2040,23 @@ export class GameHUD {
       } catch {
         // ignore
       }
+    });
+
+    this.root.querySelector('#hud-setting-chat')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.chatMuted = !this.chatMuted;
+      if (this.chatMuted) {
+        this.chatFeedVisible = false;
+        this.chatFadingOut = false;
+        this.clearChatFadeTimers();
+      }
+      try {
+        localStorage.setItem('bida3d_match_chat_muted', this.chatMuted ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      this.patchChatFeedDOM();
+      this.render(state, this.lastCanLocalAct, this.lastBalls);
     });
 
     this.root.querySelector('#hud-setting-exit')?.addEventListener('click', (e) => {
@@ -1032,8 +2124,13 @@ export class GameHUD {
   }
 
   private onGlobalPointerDown = (e: PointerEvent) => {
-    if (!this.emoteMenuOpen) return;
     const target = e.target as HTMLElement | null;
+    if (this.chatOpen) {
+      if (!target?.closest('.hud-chat-drawer') && !target?.closest('#hud-chat-btn')) {
+        this.closeChat(false);
+      }
+    }
+    if (!this.emoteMenuOpen) return;
     if (target?.closest('.hud-emote-menu') || target?.closest('#hud-emote-btn')) {
       return;
     }

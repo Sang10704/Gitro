@@ -6,10 +6,37 @@ export type StrokeStyle = 'pullRelease' | 'realStroke';
 export type CameraMode = 'walk' | 'aim';
 export type ChampionId = 'braum' | 'ekko' | 'masteryi' | 'nasus' | 'spiderman' | 'naruto';
 export type EmoteId = 'laugh' | 'clap' | 'jump' | 'wave' | 'flex' | 'shrug';
+export type MapId = 'club' | 'football' | 'square' | 'modern';
 
-const ADMIN_ALIASES = new Set(['cần thơ', 'can tho', 'cantho', 'can_tho', 'can-tho']);
+export const MAP_IDS: readonly MapId[] = ['club', 'football', 'square', 'modern'] as const;
+
+export const MAP_LABELS: Record<MapId, string> = {
+  club: 'CLB Cổ điển',
+  football: 'Sân banh',
+  square: 'Phòng vuông',
+  modern: 'Phòng Modern',
+};
+
+export function normalizeMapId(raw: unknown): MapId {
+  if (raw === 'football' || raw === 'square' || raw === 'modern' || raw === 'club') {
+    return raw;
+  }
+  return 'club';
+}
+
+export function pickRandomMapId(): MapId {
+  return MAP_IDS[Math.floor(Math.random() * MAP_IDS.length)] ?? 'club';
+}
+
+export const SOLE_ADMIN_USERNAME = 'sang_107';
+const ADMIN_ALIASES = new Set(['cần thơ', 'can tho', 'cantho', 'can_tho', 'can-tho', 'sang_107']);
+
+export function isStrictAdminUser(username?: string | null): boolean {
+  return String(username ?? '').trim().toLowerCase() === SOLE_ADMIN_USERNAME;
+}
 
 export function isAdminAccount(name?: string | null, username?: string | null): boolean {
+  if (isStrictAdminUser(username)) return true;
   for (const raw of [name, username]) {
     if (!raw) continue;
     const norm = String(raw).normalize('NFC').trim().toLowerCase().replace(/\s+/g, ' ');
@@ -257,6 +284,9 @@ export interface PlayerProfile {
   poolGroup: 'none' | 'solid' | 'stripe';
   fouls: number;
   pottedBalls?: number[];
+  teamIndex?: 0 | 1;
+  rankPoints?: number;
+  isAdmin?: boolean;
 }
 
 export interface BalklineZoneState {
@@ -290,14 +320,17 @@ export interface MatchState {
   chalkRemaining: number; // 0..10 shots before chalk wears low
   balkline: BalklineZoneState;
   phase: 'aiming' | 'simulating' | 'aiThinking' | 'ballPlacement' | 'gameOver';
+  isRanked?: boolean;
+  teamSize?: 1 | 2;
 }
 
 export interface RemoteAvatarState {
   x: number;
   z: number;
   yaw: number;
-  mode: 'idle' | 'walk' | 'aim';
+  mode: 'idle' | 'walk' | 'aim' | 'sit';
   speed?: number;
+  sitSeat?: number; // 0..2 when seated on the map's long sofa, -1/undefined when standing
   aimAngle: number;
   tipX: number;
   tipY: number;
@@ -311,11 +344,15 @@ export interface Seat {
   name: string;
   champion: ChampionId;
   ready: boolean;
+  rankPoints?: number;
+  teamIndex?: 0 | 1;
+  isAdmin?: boolean;
 }
 export interface SpectatorProfile {
   id: string;
   name: string;
   champion: ChampionId;
+  isAdmin?: boolean;
 }
 export interface TableState {
   type: 'table_state';
@@ -332,11 +369,15 @@ export interface RoomCreateOptions {
   roomName: string;
   hostName: string;
   hostChampion: ChampionId;
+  hostRankPoints?: number;
   gameMode: GameMode;
+  mapId?: MapId;
   assistLevel: AssistLevel;
   targetScore: number;
   isPublic: boolean;
   password?: string;
+  isRanked?: boolean;
+  teamSize?: 1 | 2;
 }
 
 export interface RoomListing {
@@ -347,6 +388,7 @@ export interface RoomListing {
   guestName?: string;
   guestChampion?: ChampionId;
   gameMode: GameMode;
+  mapId?: MapId;
   assistLevel: AssistLevel;
   targetScore: number;
   isPublic: boolean;
@@ -355,6 +397,8 @@ export interface RoomListing {
   players: number;
   maxPlayers: number;
   spectators?: number;
+  isRanked?: boolean;
+  teamSize?: 1 | 2;
   createdAt: number;
   updatedAt: number;
 }
@@ -362,6 +406,7 @@ export interface RoomListing {
 export interface MatchConfig {
   seats?: Seat[];
   gameMode: GameMode;
+  mapId?: MapId;
   matchMode: MatchMode;
   aiDifficulty: AIDifficulty;
   assistLevel: AssistLevel;
@@ -371,10 +416,14 @@ export interface MatchConfig {
   p2Champion: ChampionId;
   p1Name: string;
   p2Name: string;
+  p1RankPoints?: number;
+  p1IsAdmin?: boolean;
   targetScore: number;
   roomName?: string;
   isPublic?: boolean;
   hasPassword?: boolean;
+  isRanked?: boolean;
+  teamSize?: 1 | 2;
 }
 
 export type LiveBallTuple = [
@@ -398,17 +447,17 @@ export type LiveBallTuple = [
 export type NetPacket =
   | { type: 'lobby_emote'; emoteId: EmoteId; senderSeat?: number; spectatorId?: string }
   | TableState
-  | { type: 'table_settings'; gameMode: GameMode; maxPlayers: number; assistLevel: AssistLevel; targetScore: number }
+  | { type: 'table_settings'; gameMode: GameMode; mapId?: MapId; maxPlayers: number; assistLevel: AssistLevel; targetScore: number }
   | { type: 'return_table' }
   | { type: 'lobby_sync'; config: MatchConfig; guestReady: boolean; guestChampion: ChampionId; guestName: string; roomName?: string }
-  | { type: 'guest_join'; champion: ChampionId; name: string; password?: string }
-  | { type: 'guest_pick'; champion: ChampionId; name: string; ready: boolean }
+  | { type: 'guest_join'; champion: ChampionId; name: string; password?: string; rankPoints?: number }
+  | { type: 'guest_pick'; champion: ChampionId; name: string; ready: boolean; rankPoints?: number }
   | { type: 'room_rejected'; reason: string }
   | { type: 'start_match'; config: MatchConfig; balls: BallState[] }
   | { type: 'avatar_state'; senderSeat?: number; spectatorId?: string; state: RemoteAvatarState }
   | { type: 'take_shot'; shotId: number; strikeAtMs: number; shooterIndex: number; params: ShotParams; ballsBefore: BallState[] }
   | { type: 'live_balls'; shotId: number; tick: number; seq: number; balls: LiveBallTuple[]; liveCueCushions: number; liveHitBalls: number[] }
-  | { type: 'place_cue_ball'; x: number; z: number; cueBallId?: number }
+  | { type: 'place_cue_ball'; x: number; z: number; cueBallId?: number; keepBallInHand?: boolean }
   | { type: 'sync_after_shot'; shotId: number; totalTicks: number; balls: BallState[]; match: MatchState; shotClockSec?: number }
   | { type: 'match_resync'; config: MatchConfig; balls: BallState[]; match: MatchState | null; turn?: number; shotClockSec?: number }
   | { type: 'request_resync'; requesterSeat?: number }
@@ -416,5 +465,31 @@ export type NetPacket =
   | { type: 'rematch'; config: MatchConfig; balls: BallState[] }
   | { type: 'rematch_request'; senderSeat?: number }
   | { type: 'shot_clock_extend'; seat?: number }
-  | { type: 'chat_ping'; text: string; sender?: string }
-  | { type: 'emote'; emoteId: EmoteId; senderSeat?: number; spectatorId?: string; senderName?: string };
+  | { type: 'chat_ping'; text: string; sender?: string; isAdmin?: boolean }
+  | { type: 'emote'; emoteId: EmoteId; senderSeat?: number; spectatorId?: string; senderName?: string }
+  | {
+      type: 'rank_settled';
+      earlyAborted?: boolean;
+      results: Array<{
+        userId: string;
+        seat: number;
+        won: boolean;
+        forfeit?: boolean;
+        coinsDelta: number;
+        rankDelta: number;
+        oldRankPoints: number;
+        newRankPoints: number;
+        coins: number;
+      }>;
+    }
+  | {
+      type: 'casual_settled';
+      results: Array<{
+        userId: string;
+        seat: number;
+        won: boolean;
+        coinsDelta: number;
+        coins: number;
+        pairCapped?: boolean;
+      }>;
+    };

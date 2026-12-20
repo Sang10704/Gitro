@@ -1,4 +1,6 @@
 // Shared by the Node relay and the per-table Durable Object. Never publish client ids.
+import { isReservedAdminDisplayName, sanitizeDisplayName } from './rankRules.mjs';
+
 export const MAX_SPECTATORS = 12;
 
 export function capacity(mode, value) {
@@ -6,14 +8,100 @@ export function capacity(mode, value) {
   return Math.max(pool ? 2 : 1, Math.min(pool ? 4 : 3, Math.trunc(Number(value)) || 2));
 }
 
-const clean = (value, fallback = 'Cơ thủ') => String(value || '').replace(/[<>&]/g, '').trim().slice(0, 22) || fallback;
+const clean = (value, fallback = 'Cơ thủ', allowAdmin = false) => {
+  const sanitized = sanitizeDisplayName(value, fallback);
+  if (!allowAdmin && isReservedAdminDisplayName(sanitized)) return fallback;
+  return sanitized;
+};
 const champion = id => ['braum','ekko','masteryi','nasus','spiderman','naruto'].includes(id) ? id : 'braum';
-const profiles = room => room.seats.map(({name, champion, ready}) => ({name, champion, ready}));
-const spectatorProfiles = room => (room.spectators || []).map(({publicId, name, champion}) => ({id: publicId, name, champion}));
+export const VALID_MAPS = ['club', 'football', 'square', 'modern'];
+export const validMap = id => VALID_MAPS.includes(id) ? id : 'club';
+export const randomMap = () => VALID_MAPS[Math.floor(Math.random() * VALID_MAPS.length)] || 'club';
+const sanitizeRp = val => (Number.isFinite(Number(val)) ? Math.max(0, Math.min(99999, Math.floor(Number(val)))) : undefined);
+const validVoiceSdp = sdp =>
+  sdp && typeof sdp === 'object' && (sdp.type === 'offer' || sdp.type === 'answer') &&
+  typeof sdp.sdp === 'string' && sdp.sdp.length > 0 && sdp.sdp.length <= 24000;
+const validVoiceIce = cand =>
+  cand && typeof cand === 'object' && typeof cand.candidate === 'string' && cand.candidate.length <= 2048;
+
+function getTableExtents(gameMode) {
+  const isCarom = gameMode === 'carom3c' || gameMode === 'libre';
+  const halfLength = isCarom ? 1.42 : 1.27;
+  const halfWidth = isCarom ? 0.71 : 0.635;
+  const ballRadius = isCarom ? 0.03075 : 0.028575;
+  const headStringX = -halfLength * 0.5;
+  return { isCarom, halfLength, halfWidth, ballRadius, headStringX };
+}
+
+function validateBallsSnapshotMatch(expectedBalls, incomingBalls) {
+  if (!Array.isArray(expectedBalls) || expectedBalls.length === 0) return true;
+  if (!Array.isArray(incomingBalls) || incomingBalls.length !== expectedBalls.length) return false;
+  const byId = new Map();
+  for (const b of expectedBalls) {
+    if (!b || typeof b.id !== 'number') return false;
+    byId.set(b.id, b);
+  }
+  for (const b of incomingBalls) {
+    if (!b || typeof b.id !== 'number' || !b.pos) return false;
+    const exp = byId.get(b.id);
+    if (!exp || !exp.pos) return false;
+    if (Boolean(b.pocketed) !== Boolean(exp.pocketed)) return false;
+    if (exp.pocketed) continue;
+    const dx = Number(b.pos.x) - Number(exp.pos.x);
+    const dz = Number(b.pos.z) - Number(exp.pos.z);
+    if (!Number.isFinite(dx) || !Number.isFinite(dz)) return false;
+    if (Math.hypot(dx, dz) > 0.045) return false;
+  }
+  return true;
+}
+
+function findVoiceTargetPeer(room, peers, targetKey) {
+  if (typeof targetKey !== 'string') return null;
+  if (targetKey.startsWith('seat:')) {
+    const idx = Number(targetKey.slice(5));
+    if (!Number.isInteger(idx) || idx < 0 || idx >= room.seats.length) return null;
+    const targetSeat = room.seats[idx];
+    if (!targetSeat || targetSeat.left) return null;
+    return peers.find(peer => peer.id === targetSeat.id) || null;
+  }
+  if (targetKey.startsWith('sp')) {
+    const targetSpec = (room.spectators || []).find(s => s.publicId === targetKey);
+    if (!targetSpec) return null;
+    return peers.find(peer => peer.id === targetSpec.id) || null;
+  }
+  return null;
+}
+const profiles = room =>
+  room.seats.map(({ name, champion, ready, rankPoints, teamIndex, isAdmin }, idx) => ({
+    name,
+    champion,
+    ready,
+    rankPoints: sanitizeRp(rankPoints),
+    teamIndex: room.teamSize === 2 ? (teamIndex ?? (idx % 2)) : undefined,
+    ...(isAdmin ? { isAdmin: true } : {}),
+  }));
+const spectatorProfiles = room =>
+  (room.spectators || []).map(({ publicId, name, champion, isAdmin }) => ({
+    id: publicId,
+    name,
+    champion,
+    ...(isAdmin ? { isAdmin: true } : {}),
+  }));
 
 export function initialize(room) {
   room.maxPlayers = capacity(room.gameMode, room.maxPlayers);
-  room.seats ??= [{id: room.hostClientId, name: clean(room.hostName), champion: champion(room.hostChampion), ready: true}];
+  room.mapId = validMap(room.mapId);
+  room.teamSize = room.teamSize === 2 ? 2 : 1;
+  room.isRanked = Boolean(room.isRanked);
+  room.seats ??= [{
+    id: room.hostClientId,
+    userId: room.hostUserId || undefined,
+    isAdmin: Boolean(room.hostIsAdmin),
+    name: clean(room.hostName, 'Cơ thủ', Boolean(room.hostIsAdmin)),
+    champion: champion(room.hostChampion),
+    ready: true,
+    rankPoints: sanitizeRp(room.hostRankPoints),
+  }];
   room.spectators ??= [];
   room.nextSpecSeq ??= 1;
 }
@@ -39,24 +127,64 @@ function reset(room) {
   room.seats.forEach((s,i) => { s.ready = i === 0; });
 }
 
-export function arrive(room, id, asSpectator = false) {
+/**
+ * @param {any} room
+ * @param {string} id
+ * @param {boolean} [asSpectator]
+ * @param {{ id: string; displayName?: string; rankPoints?: number; isAdmin?: boolean } | null} [authUser]
+ */
+export function arrive(room, id, asSpectator = false, authUser = null) {
   initialize(room);
+  const verifiedUid = authUser?.id ? String(authUser.id) : undefined;
+  const verifiedAdmin = Boolean(authUser?.isAdmin);
+  const verifiedRp = authUser && Number.isFinite(Number(authUser.rankPoints))
+    ? sanitizeRp(authUser.rankPoints)
+    : undefined;
+
   if (asSpectator) {
     if (room.status === 'waiting' && room.seats.some(s => s.id === id && s.id !== room.hostClientId)) {
       room.seats = room.seats.filter(s => s.id !== id);
       reset(room);
     }
-    if (!room.spectators.some(s => s.id === id)) {
+    const existingSpec = room.spectators.find(s => s.id === id);
+    if (!existingSpec) {
       const publicId = `sp${room.nextSpecSeq++}`;
-      room.spectators.push({id, publicId, name: 'Khán giả', champion: 'braum'});
+      const seedName = verifiedUid
+        ? clean(authUser.displayName, 'Khán giả', verifiedAdmin)
+        : 'Khán giả';
+      room.spectators.push({ id, publicId, name: seedName, champion: 'braum', isAdmin: verifiedAdmin, userId: verifiedUid });
+    } else if (verifiedUid) {
+      existingSpec.userId = verifiedUid;
+      existingSpec.isAdmin = verifiedAdmin;
+      existingSpec.name = clean(existingSpec.name, 'Khán giả', verifiedAdmin);
     }
     return;
   }
   if (room.spectators.some(s => s.id === id)) {
     room.spectators = room.spectators.filter(s => s.id !== id);
   }
-  if (!room.seats.some(s => s.id === id)) {
-    room.seats.push({id, name: 'Cơ thủ', champion: 'braum', ready: false});
+  const existingSeat = room.seats.find(s => s.id === id);
+  if (existingSeat) {
+    if (verifiedUid) {
+      existingSeat.userId = verifiedUid;
+      existingSeat.isAdmin = verifiedAdmin;
+      if (verifiedRp !== undefined) existingSeat.rankPoints = verifiedRp;
+      existingSeat.name = clean(existingSeat.name, 'Cơ thủ', verifiedAdmin);
+    }
+    if (room.isRanked) existingSeat.ready = true;
+  } else {
+    const seedName = verifiedUid
+      ? clean(authUser.displayName, 'Cơ thủ', verifiedAdmin)
+      : 'Cơ thủ';
+    room.seats.push({
+      id,
+      userId: verifiedUid,
+      isAdmin: verifiedAdmin,
+      rankPoints: verifiedRp,
+      name: seedName,
+      champion: 'braum',
+      ready: false,
+    });
     reset(room);
   }
 }
@@ -68,6 +196,11 @@ export function depart(room, id) {
     return;
   }
   if (room.status === 'playing' || id === room.hostClientId) return;
+  if (room.isRanked) {
+    const seat = room.seats.find(s => s.id === id);
+    if (seat) seat.ready = false;
+    return;
+  }
   room.seats = room.seats.filter(s => s.id !== id);
   reset(room);
 }
@@ -123,7 +256,7 @@ export function route(room, id, text, peers) {
     switch (p.type) {
       case 'guest_join':
       case 'guest_pick':
-        spec.name = clean(p.name, 'Khán giả');
+        spec.name = clean(p.name, 'Khán giả', Boolean(spec.isAdmin));
         spec.champion = champion(p.champion);
         return true;
       case 'lobby_emote':
@@ -139,12 +272,57 @@ export function route(room, id, text, peers) {
         p = {type:'emote', emoteId:p.emoteId, spectatorId:spec.publicId, senderName:spec.name};
         break;
       case 'chat_ping':
-        p = {type:'chat_ping', sender:`${spec.name} (Xem)`, text:String(p.text || '').slice(0,160)};
+        p = {
+          type: 'chat_ping',
+          sender: `${spec.name} (Xem)`,
+          text: String(p.text || '').replace(/[\r\n\t\u0000-\u001F\u007F]/g, '').trim().slice(0, 140),
+          ...(spec.isAdmin ? { isAdmin: true } : {}),
+        };
+        if (!p.text) return false;
         break;
       case 'request_resync': {
         if (!waiting && !room.busy) {
           const sender = peers.find(peer => peer.id === id);
           if (sender) resyncSeat(room, id, sender.send);
+        }
+        return false;
+      }
+      case 'voice_hello': {
+        // Spectators are strictly listen-only: notify seated players so active speakers can send recvonly offer.
+        const out = { type: 'voice_hello', from: spec.publicId, listenOnly: true };
+        for (const s of room.seats) {
+          if (s.left) continue;
+          peers.find(peer => peer.id === s.id)?.send(out);
+        }
+        return false;
+      }
+      case 'voice_answer': {
+        if (typeof p.to !== 'string' || !p.to.startsWith('seat:') || !validVoiceSdp(p.sdp)) return false;
+        findVoiceTargetPeer(room, peers, p.to)?.send({
+          type: 'voice_answer',
+          from: spec.publicId,
+          sdp: { type: 'answer', sdp: p.sdp.sdp },
+        });
+        return false;
+      }
+      case 'voice_ice': {
+        if (typeof p.to !== 'string' || !p.to.startsWith('seat:') || !validVoiceIce(p.candidate)) return false;
+        findVoiceTargetPeer(room, peers, p.to)?.send({
+          type: 'voice_ice',
+          from: spec.publicId,
+          candidate: {
+            candidate: p.candidate.candidate,
+            sdpMid: typeof p.candidate.sdpMid === 'string' ? p.candidate.sdpMid.slice(0, 32) : null,
+            sdpMLineIndex: typeof p.candidate.sdpMLineIndex === 'number' ? p.candidate.sdpMLineIndex : null,
+          },
+        });
+        return false;
+      }
+      case 'voice_bye': {
+        const out = { type: 'voice_bye', from: spec.publicId };
+        for (const s of room.seats) {
+          if (s.left) continue;
+          peers.find(peer => peer.id === s.id)?.send(out);
         }
         return false;
       }
@@ -162,14 +340,16 @@ export function route(room, id, text, peers) {
     case 'guest_join':
     case 'guest_pick':
       if (host || !waiting) return false;
-      me.name = clean(p.name);
+      me.name = clean(p.name, 'Cơ thủ', Boolean(me.isAdmin));
       me.champion = champion(p.champion);
-      if (p.type === 'guest_pick') me.ready = p.ready === true;
+      // Never accept client-claimed rankPoints on WS frames
+      if (p.type === 'guest_pick') me.ready = room.isRanked ? true : p.ready === true;
       return true;
     case 'table_settings':
-      if (!host || !waiting || !['pool8','pool9','libre','carom3c'].includes(p.gameMode)) return false;
+      if (room.isRanked || !host || !waiting || !['pool8','pool9','libre','carom3c'].includes(p.gameMode)) return false;
       if (capacity(p.gameMode,p.maxPlayers) < room.seats.length) return false;
       room.gameMode = p.gameMode;
+      if (p.mapId) room.mapId = validMap(p.mapId);
       room.maxPlayers = capacity(p.gameMode,p.maxPlayers);
       room.assistLevel = ['short','full','realistic'].includes(p.assistLevel) ? p.assistLevel : 'short';
       room.targetScore = Math.min(50, Math.max(5, Number(p.targetScore) || 12));
@@ -181,6 +361,8 @@ export function route(room, id, text, peers) {
       room.busy = false;
       room.busySince = 0;
       room.liveMatch = null;
+      room.casualSettled = false;
+      room.matchNum = (Number(room.matchNum) || 1) + 1;
       room.seats = room.seats.filter(s => peers.some(peer => peer.id === s.id));
       room.spectators = room.spectators.filter(s => peers.some(peer => peer.id === s.id));
       reset(room);
@@ -198,35 +380,75 @@ export function route(room, id, text, peers) {
       room.turn = 0;
       room.busy = false;
       room.busySince = 0;
-      Object.assign(p.config, {seats, matchMode:'online', gameMode:room.gameMode,
-        assistLevel:room.assistLevel, targetScore:room.targetScore,
-        p1Name:me.name, p1Champion:me.champion, p2Name:seats[1]?.name, p2Champion:seats[1]?.champion});
-      room.liveMatch = { config: p.config, balls: p.balls, match: null };
+      room.casualSettled = false;
+      const isPool = room.gameMode === 'pool8' || room.gameMode === 'pool9';
+      Object.assign(p.config, {
+        seats,
+        matchMode: 'online',
+        gameMode: room.gameMode,
+        mapId: validMap(room.mapId),
+        assistLevel: room.assistLevel,
+        targetScore: room.targetScore,
+        isRanked: Boolean(room.isRanked),
+        teamSize: room.teamSize === 2 ? 2 : 1,
+        p1Name: me.name,
+        p1Champion: me.champion,
+        p2Name: seats[1]?.name,
+        p2Champion: seats[1]?.champion,
+      });
+      room.liveMatch = {
+        config: p.config,
+        balls: p.balls,
+        match: null,
+        shotCount: 0,
+        shotsBySeat: {},
+        matchStartedAt: Date.now(),
+        breakPlacementOpen: isPool,
+        extendUsedBySeat: {},
+      };
       sendAll(p);
       return true;
     }
     case 'rematch': {
+      if (room.isRanked) return false;
       if (!host || waiting || !p.config || !Array.isArray(p.balls)) return false;
       const seats = profiles(room);
       room.turn = 0;
       room.busy = false;
       room.busySince = 0;
+      room.casualSettled = false;
+      room.matchNum = (Number(room.matchNum) || 1) + 1;
+      const isPool = room.gameMode === 'pool8' || room.gameMode === 'pool9';
       Object.assign(p.config, {seats, matchMode:'online', gameMode:room.gameMode,
+        mapId: validMap(room.mapId),
         assistLevel:room.assistLevel, targetScore:room.targetScore,
         p1Name:me.name, p1Champion:me.champion, p2Name:seats[1]?.name, p2Champion:seats[1]?.champion});
-      room.liveMatch = { config: p.config, balls: p.balls, match: null };
+      room.liveMatch = {
+        config: p.config,
+        balls: p.balls,
+        match: null,
+        shotCount: 0,
+        shotsBySeat: {},
+        matchStartedAt: Date.now(),
+        breakPlacementOpen: isPool,
+        extendUsedBySeat: {},
+      };
       break;
     }
     case 'rematch_request':
       if (waiting) return false;
       p.senderSeat = i;
       break;
-    case 'shot_clock_extend':
-      if (waiting || room.busy || room.turn !== i) return false;
+    case 'shot_clock_extend': {
+      if (waiting || room.busy || room.turn !== i || !room.liveMatch) return false;
+      room.liveMatch.extendUsedBySeat ??= {};
+      if (room.liveMatch.extendUsedBySeat[i]) return false;
+      room.liveMatch.extendUsedBySeat[i] = true;
       p.seat = i;
       break;
+    }
     case 'take_shot': {
-      if (waiting) return false;
+      if (waiting || !room.liveMatch) return false;
       if (room.busy || room.turn !== i) {
         const sender = peers.find(peer => peer.id === id);
         if (sender) {
@@ -235,14 +457,39 @@ export function route(room, id, text, peers) {
         }
         return false;
       }
+      if (!p.params || !Number.isFinite(Number(p.params.aimAngle)) || !Number.isFinite(Number(p.params.power))) {
+        return false;
+      }
+      if (!validateBallsSnapshotMatch(room.liveMatch.balls, p.ballsBefore)) {
+        const sender = peers.find(peer => peer.id === id);
+        if (sender) {
+          sender.send({ type: 'shot_rejected', turn: room.turn ?? 0, busy: false, reason: 'Trạng thái bi không hợp lệ.' });
+          resyncSeat(room, id, sender.send);
+        }
+        return false;
+      }
+      p.params = {
+        ...p.params,
+        aimAngle: Number(p.params.aimAngle),
+        elevationDeg: Math.max(0, Math.min(80, Number(p.params.elevationDeg) || 4)),
+        tipOffsetX: Math.max(-0.85, Math.min(0.85, Number(p.params.tipOffsetX) || 0)),
+        tipOffsetY: Math.max(-0.85, Math.min(0.85, Number(p.params.tipOffsetY) || 0)),
+        power: Math.max(0.02, Math.min(1.0, Number(p.params.power) || 0.25)),
+      };
       p.shooterIndex = i;
       room.busy = true;
       room.busySince = Date.now();
+      room.liveMatch.shotCount = (room.liveMatch.shotCount || 0) + 1;
+      room.liveMatch.shotsBySeat ??= {};
+      room.liveMatch.shotsBySeat[i] = (Number(room.liveMatch.shotsBySeat[i]) || 0) + 1;
+      room.liveMatch.breakPlacementOpen = false;
       break;
     }
     case 'place_cue_ball': {
-      if (waiting) return false;
-      if (room.busy || room.turn !== i) {
+      if (waiting || !room.liveMatch) return false;
+      const canBreakPlace = (room.liveMatch.shotCount || 0) === 0 && Boolean(room.liveMatch.breakPlacementOpen);
+      const hasBallInHand = canBreakPlace || Boolean(room.liveMatch.match?.ballInHand);
+      if (room.busy || room.turn !== i || !hasBallInHand) {
         const sender = peers.find(peer => peer.id === id);
         if (sender) {
           sender.send({ type: 'shot_rejected', turn: room.turn ?? 0, busy: !!room.busy });
@@ -250,42 +497,100 @@ export function route(room, id, text, peers) {
         }
         return false;
       }
-      if (Array.isArray(room.liveMatch?.balls) && Number.isFinite(p.x) && Number.isFinite(p.z)) {
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.z)) return false;
+      const ext = getTableExtents(room.gameMode);
+      const maxX = ext.halfLength - ext.ballRadius;
+      const maxZ = ext.halfWidth - ext.ballRadius;
+      const behindHead =
+        canBreakPlace || Boolean(room.liveMatch.match?.ballInHandBehindHeadString);
+      let clampedX = Math.max(-maxX, Math.min(maxX, Number(p.x)));
+      const clampedZ = Math.max(-maxZ, Math.min(maxZ, Number(p.z)));
+      if (behindHead) {
+        clampedX = Math.min(ext.headStringX, clampedX);
+      }
+      p.x = clampedX;
+      p.z = clampedZ;
+
+      if (Array.isArray(room.liveMatch?.balls)) {
         const cueId = Number.isFinite(p.cueBallId) ? Number(p.cueBallId) : 0;
         const cue =
           room.liveMatch.balls.find(b => b && b.id === cueId) ||
           room.liveMatch.balls.find(b => b && b.id === 0);
         if (cue && cue.pos) {
-          cue.pos.x = Number(p.x);
-          cue.pos.z = Number(p.z);
+          cue.pos.x = clampedX;
+          cue.pos.z = clampedZ;
           cue.pocketed = false;
           cue.offTable = false;
           cue.pocketIndex = -1;
           if (cue.vel) { cue.vel.x = 0; cue.vel.y = 0; cue.vel.z = 0; }
         }
       }
-      if (room.liveMatch?.match && typeof room.liveMatch.match === 'object') {
-        room.liveMatch.match.ballInHand = false;
-        if (room.liveMatch.match.phase === 'ballPlacement') {
-          room.liveMatch.match.phase = 'aiming';
+      if (p.keepBallInHand !== true) {
+        room.liveMatch.breakPlacementOpen = false;
+        if (room.liveMatch?.match && typeof room.liveMatch.match === 'object') {
+          room.liveMatch.match.ballInHand = false;
+          room.liveMatch.match.ballInHandBehindHeadString = false;
+          if (room.liveMatch.match.phase === 'ballPlacement') {
+            room.liveMatch.match.phase = 'aiming';
+          }
         }
       }
       break;
     }
-    case 'sync_after_shot':
+    case 'sync_after_shot': {
       if (!host || !p.match) return false;
-      room.turn = p.match.activePlayerIndex;
+      const seatCount = Math.max(1, room.seats.length);
+      const rawTurn = Math.trunc(Number(p.match.activePlayerIndex) || 0);
+      room.turn = Math.max(0, Math.min(seatCount - 1, rawTurn));
       room.busy = false;
       room.busySince = 0;
+
+      // Authoritative shot count: NEVER trust client-inflated p.match.shotCount
+      const serverShots = Math.max(0, Number(room.liveMatch?.shotCount) || 0);
+      p.match.shotCount = serverShots;
+      if (Array.isArray(p.match.players)) {
+        const maxPlausibleRun = Math.min(150, serverShots + 14);
+        for (const pl of p.match.players) {
+          if (pl && typeof pl === 'object') {
+            pl.highRun = Math.max(0, Math.min(maxPlausibleRun, Math.floor(Number(pl.highRun) || 0)));
+          }
+        }
+      }
+
+      if (p.match.gameOver) {
+        let validGameOver = serverShots >= 1 && Array.isArray(p.balls);
+        if (validGameOver && room.gameMode === 'pool8') {
+          const b8 = p.balls.find(b => b && b.id === 8);
+          if (!b8 || !b8.pocketed) validGameOver = false;
+        } else if (validGameOver && room.gameMode === 'pool9') {
+          const b9 = p.balls.find(b => b && b.id === 9);
+          if (!b9 || !b9.pocketed) validGameOver = false;
+        } else if (validGameOver && (room.gameMode === 'carom3c' || room.gameMode === 'libre')) {
+          const wIdx = Math.trunc(Number(p.match.winnerIndex));
+          const wScore = Number(p.match.players?.[wIdx]?.score) || 0;
+          if (wScore < (Number(room.targetScore) || 12)) validGameOver = false;
+        }
+        if (!validGameOver) {
+          p.match.gameOver = false;
+          p.match.winnerIndex = null;
+        }
+      }
+
       if (Array.isArray(p.balls)) {
         room.liveMatch = {
           config: room.liveMatch?.config || null,
           balls: p.balls,
           match: p.match,
+          shotCount: serverShots,
+          shotsBySeat: room.liveMatch?.shotsBySeat || {},
+          matchStartedAt: room.liveMatch?.matchStartedAt || Date.now(),
+          breakPlacementOpen: false,
+          extendUsedBySeat: room.liveMatch?.extendUsedBySeat || {},
           shotClockSec: typeof p.shotClockSec === 'number' ? p.shotClockSec : undefined,
         };
       }
       break;
+    }
     case 'request_resync': {
       if (waiting) return false;
       const sender = peers.find(peer => peer.id === id);
@@ -308,25 +613,93 @@ export function route(room, id, text, peers) {
           config: p.config || room.liveMatch?.config || null,
           balls: p.balls,
           match: p.match || room.liveMatch?.match || null,
+          shotCount: room.liveMatch?.shotCount || 0,
+          shotsBySeat: room.liveMatch?.shotsBySeat || {},
+          matchStartedAt: room.liveMatch?.matchStartedAt || Date.now(),
+          breakPlacementOpen: Boolean(room.liveMatch?.breakPlacementOpen),
+          extendUsedBySeat: room.liveMatch?.extendUsedBySeat || {},
           shotClockSec: typeof p.shotClockSec === 'number' ? p.shotClockSec : room.liveMatch?.shotClockSec,
         };
       }
       break;
-    case 'lobby_emote':
+    case 'lobby_emote': {
       if (!waiting || !['laugh','clap','jump','wave','flex','shrug'].includes(p.emoteId)) return false;
+      const now = Date.now();
+      room._emoteCooldown ??= {};
+      if (now - (room._emoteCooldown[id] || 0) < 450) return false;
+      room._emoteCooldown[id] = now;
       p = {type:'lobby_emote', emoteId:p.emoteId, senderSeat:i};
       break;
+    }
     case 'avatar_state':
-    case 'emote':
-      if (waiting) return false;
+      if (waiting || !p.state || typeof p.state !== 'object') return false;
+      if (!Number.isFinite(Number(p.state.x)) || !Number.isFinite(Number(p.state.z))) return false;
       p.senderSeat = i;
       break;
-    case 'chat_ping':
-      p.sender = me.name;
-      p.text = String(p.text || '').slice(0,160);
+    case 'emote': {
+      if (waiting || !['laugh','clap','jump','wave','flex','shrug'].includes(p.emoteId)) return false;
+      const now = Date.now();
+      room._emoteCooldown ??= {};
+      if (now - (room._emoteCooldown[id] || 0) < 450) return false;
+      room._emoteCooldown[id] = now;
+      p.senderSeat = i;
       break;
+    }
+    case 'chat_ping': {
+      const now = Date.now();
+      room._chatCooldown ??= {};
+      if (now - (room._chatCooldown[id] || 0) < 450) return false;
+      room._chatCooldown[id] = now;
+      const cleanTxt = String(p.text || '').replace(/[\r\n\t\u0000-\u001F\u007F]/g, '').trim().slice(0, 140);
+      if (!cleanTxt) return false;
+      p = {
+        type: 'chat_ping',
+        sender: me.name,
+        text: cleanTxt,
+        ...(me.isAdmin ? { isAdmin: true } : {}),
+      };
+      break;
+    }
+    case 'voice_hello':
+      p = { type: 'voice_hello', from: `seat:${i}`, active: Boolean(p.active) };
+      break;
+    case 'voice_bye':
+      p = { type: 'voice_bye', from: `seat:${i}` };
+      break;
+    case 'voice_offer': {
+      if (!validVoiceSdp(p.sdp) || p.sdp.type !== 'offer') return false;
+      const target = findVoiceTargetPeer(room, peers, p.to);
+      if (target && target.id !== id) {
+        target.send({ type: 'voice_offer', from: `seat:${i}`, sdp: { type: 'offer', sdp: p.sdp.sdp } });
+      }
+      return false;
+    }
+    case 'voice_answer': {
+      if (!validVoiceSdp(p.sdp) || p.sdp.type !== 'answer') return false;
+      const target = findVoiceTargetPeer(room, peers, p.to);
+      if (target && target.id !== id) {
+        target.send({ type: 'voice_answer', from: `seat:${i}`, sdp: { type: 'answer', sdp: p.sdp.sdp } });
+      }
+      return false;
+    }
+    case 'voice_ice': {
+      if (!validVoiceIce(p.candidate)) return false;
+      const target = findVoiceTargetPeer(room, peers, p.to);
+      if (target && target.id !== id) {
+        target.send({
+          type: 'voice_ice',
+          from: `seat:${i}`,
+          candidate: {
+            candidate: p.candidate.candidate,
+            sdpMid: typeof p.candidate.sdpMid === 'string' ? p.candidate.sdpMid.slice(0, 32) : null,
+            sdpMLineIndex: typeof p.candidate.sdpMLineIndex === 'number' ? p.candidate.sdpMLineIndex : null,
+          },
+        });
+      }
+      return false;
+    }
     default: return false;
   }
   for (const peer of peers) if (peer.id !== id) peer.send(p);
-  return p.type === 'sync_after_shot' || p.type === 'take_shot' || p.type === 'rematch' || p.type === 'place_cue_ball';
+  return p.type === 'sync_after_shot' || p.type === 'rematch' || p.type === 'place_cue_ball';
 }

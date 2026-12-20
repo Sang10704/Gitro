@@ -1,4 +1,5 @@
 import type { TableSpec } from '../types/game';
+import type { ObstacleBox2D } from '../scene/MapConfig';
 
 export interface TableOuterBounds {
   outerHalfX: number;
@@ -16,6 +17,26 @@ export const PLAYER_AIM_CLEARANCE = 0.28;
 /** Minimum center-to-center distance between the two players (meters). */
 export const MIN_PLAYER_SEPARATION = 0.92;
 
+let activeRoomHalfX = 4.85;
+let activeRoomHalfZ = 3.55;
+let activeObstacles: ObstacleBox2D[] = [
+  { minX: -1.38, maxX: 1.38, minZ: -3.55, maxZ: -2.30 },
+];
+
+/**
+ * Updates the active walkable room bounds & solid 2D obstacles (e.g. long sofa)
+ * whenever the game switches maps so players never clip through walls or furniture.
+ */
+export function setActiveMapCollision(
+  roomHalfX: number,
+  roomHalfZ: number,
+  obstacles: ObstacleBox2D[] = []
+) {
+  activeRoomHalfX = Math.max(3.2, Number.isFinite(roomHalfX) ? roomHalfX : 4.85);
+  activeRoomHalfZ = Math.max(2.6, Number.isFinite(roomHalfZ) ? roomHalfZ : 3.55);
+  activeObstacles = obstacles.slice();
+}
+
 /**
  * Exact physical outer wooden rail footprint of the scaled 3D table meshes:
  * - Hitman 9ft Pool Table scaled OBJ bounds: X in [-1.396, +1.396], Z in [-0.798, +0.798]
@@ -25,8 +46,8 @@ export function getTableOuterBounds(spec: TableSpec): TableOuterBounds {
   return {
     outerHalfX: spec.isCarom ? 1.59 : 1.42,
     outerHalfZ: spec.isCarom ? 0.88 : 0.81,
-    roomHalfX: 4.85,
-    roomHalfZ: 3.55,
+    roomHalfX: activeRoomHalfX,
+    roomHalfZ: activeRoomHalfZ,
   };
 }
 
@@ -36,8 +57,8 @@ function clampVal(v: number, min: number, max: number): number {
 
 /**
  * Exact 2D Circle-vs-AABB resolution against the solid wooden table footprint,
- * room walls, and optional other player cylinder.
- * Guarantees smooth rounded-corner sliding and ZERO sticking/clipping into the table edge.
+ * room walls, map furniture obstacles (e.g. long sofa), and optional other player cylinder.
+ * Guarantees smooth rounded-corner sliding and ZERO sticking/clipping into edges.
  */
 export function clampAvatarPosition(
   x: number,
@@ -46,6 +67,7 @@ export function clampAvatarPosition(
   opts?: {
     clearance?: number;
     otherPos?: { x: number; z: number } | null;
+    ignoreObstacles?: boolean;
   }
 ): { x: number; z: number } {
   const b = getTableOuterBounds(spec);
@@ -54,31 +76,41 @@ export function clampAvatarPosition(
   let nx = clampVal(x, -b.roomHalfX, b.roomHalfX);
   let nz = clampVal(z, -b.roomHalfZ, b.roomHalfZ);
 
-  const resolveTable = () => {
-    const cx = clampVal(nx, -b.outerHalfX, b.outerHalfX);
-    const cz = clampVal(nz, -b.outerHalfZ, b.outerHalfZ);
+  const resolveBox = (minX: number, maxX: number, minZ: number, maxZ: number, radius: number) => {
+    const cx = clampVal(nx, minX, maxX);
+    const cz = clampVal(nz, minZ, maxZ);
     const dx = nx - cx;
     const dz = nz - cz;
     const dist = Math.hypot(dx, dz);
 
-    if (dist > 1e-5 && dist < R) {
-      // Outside the solid wood box but within clearance radius -> push along smooth radial normal
-      const inv = R / dist;
+    if (dist > 1e-5 && dist < radius) {
+      const inv = radius / dist;
       nx = cx + dx * inv;
       nz = cz + dz * inv;
     } else if (dist <= 1e-5) {
-      // Center fell inside the solid wooden table -> push out along shortest escape axis
-      const penX = b.outerHalfX - Math.abs(nx);
-      const penZ = b.outerHalfZ - Math.abs(nz);
-      if (penX < penZ) {
-        nx = (nx >= 0 ? 1 : -1) * (b.outerHalfX + R);
-      } else {
-        nz = (nz >= 0 ? 1 : -1) * (b.outerHalfZ + R);
+      const dLeft = Math.abs(nx - minX);
+      const dRight = Math.abs(maxX - nx);
+      const dBack = Math.abs(nz - minZ);
+      const dFront = Math.abs(maxZ - nz);
+      const m = Math.min(dLeft, dRight, dBack, dFront);
+      if (m === dFront) nz = maxZ + radius;
+      else if (m === dBack) nz = minZ - radius;
+      else if (m === dRight) nx = maxX + radius;
+      else nx = minX - radius;
+    }
+  };
+
+  const resolveTableAndObstacles = () => {
+    resolveBox(-b.outerHalfX, b.outerHalfX, -b.outerHalfZ, b.outerHalfZ, R);
+    if (!opts?.ignoreObstacles && activeObstacles.length > 0) {
+      const obsR = Math.min(R, 0.34);
+      for (const box of activeObstacles) {
+        resolveBox(box.minX, box.maxX, box.minZ, box.maxZ, obsR);
       }
     }
   };
 
-  resolveTable();
+  resolveTableAndObstacles();
 
   // Separate from other player if overlapping
   const other = opts?.otherPos;
@@ -91,7 +123,7 @@ export function clampAvatarPosition(
       const uz = pd > 1e-4 ? pdz / pd : 0;
       nx = other.x + ux * MIN_PLAYER_SEPARATION;
       nz = other.z + uz * MIN_PLAYER_SEPARATION;
-      resolveTable();
+      resolveTableAndObstacles();
     }
   }
 
@@ -278,7 +310,7 @@ export interface AIWalk {
 /** Follow each segment without skipping corners, then take the short step
  * from walking clearance to the actual cue stance. */
 export function advanceAIWalk(
-  walk: AIWalk, actor: Point & {yaw: number; speed: number; mode: 'idle' | 'walk' | 'aim'},
+  walk: AIWalk, actor: Point & {yaw: number; speed: number; mode: 'idle' | 'walk' | 'aim' | 'sit'},
   spectator: Point | null, spec: TableSpec, dt: number, speedScale = 1
 ): boolean {
   if (dt <= 0) return false;

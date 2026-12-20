@@ -3,10 +3,12 @@ import * as THREE from 'three';
 import { ColladaLoader } from 'three/examples/jsm/loaders/ColladaLoader.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { MTLLoader } from 'three/examples/jsm/loaders/MTLLoader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
-import { CHAMPIONS, type ChampionId } from '../types/game';
+import { CHAMPIONS, type ChampionId, type MapId } from '../types/game';
+import { getMapDefinition, type MapLightingPreset } from '../scene/MapConfig';
 import {
   captureArmMetrics,
   captureRestBoneAxes,
@@ -217,36 +219,172 @@ function makeCaromBallTexture(baseColor: string, dotColor: string): THREE.Canvas
   return tex;
 }
 
-function makeProceduralRoomEnv(renderer: THREE.WebGLRenderer): THREE.Texture {
+export function makeProceduralMapEnv(
+  renderer: THREE.WebGLRenderer,
+  preset?: MapLightingPreset
+): THREE.WebGLRenderTarget {
   const pmrem = new THREE.PMREMGenerator(renderer);
   const envScene = new THREE.Scene();
-  envScene.background = new THREE.Color('#131624');
+  envScene.background = new THREE.Color(preset?.envBgColor ?? '#131624');
 
-  // Overhead pool lamp bright softboxes for authentic ball specular reflections
+  const lampRgb = preset?.envLampColor ?? [4.5, 4.1, 3.2];
+  // Overhead pool lamp / sky bright softbox for authentic phenolic ball specular reflections
   const lampGeo = new THREE.PlaneGeometry(2.6, 0.9);
-  const lampMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(4.5, 4.1, 3.2), side: THREE.DoubleSide });
+  const lampMat = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(lampRgb[0], lampRgb[1], lampRgb[2]),
+    side: THREE.DoubleSide,
+  });
   const lamp = new THREE.Mesh(lampGeo, lampMat);
   lamp.position.set(0, 2.4, 0);
   lamp.rotation.x = Math.PI / 2;
   envScene.add(lamp);
 
-  const wallMat1 = new THREE.MeshBasicMaterial({ color: '#2b1e17', side: THREE.DoubleSide });
-  const wall1 = new THREE.Mesh(new THREE.PlaneGeometry(8, 4), wallMat1);
+  const wallGeo = new THREE.PlaneGeometry(8, 4);
+  const wallMat1 = new THREE.MeshBasicMaterial({
+    color: preset?.envWall1Color ?? '#2b1e17',
+    side: THREE.DoubleSide,
+  });
+  const wall1 = new THREE.Mesh(wallGeo, wallMat1);
   wall1.position.set(0, 1, -4);
   envScene.add(wall1);
 
-  const wall2 = new THREE.Mesh(new THREE.PlaneGeometry(8, 4), new THREE.MeshBasicMaterial({ color: '#1b263b', side: THREE.DoubleSide }));
+  const wallMat2 = new THREE.MeshBasicMaterial({
+    color: preset?.envWall2Color ?? '#1b263b',
+    side: THREE.DoubleSide,
+  });
+  const wall2 = new THREE.Mesh(wallGeo, wallMat2);
   wall2.position.set(0, 1, 4);
   envScene.add(wall2);
 
   const rt = pmrem.fromScene(envScene, 0.03);
+  lampGeo.dispose();
+  lampMat.dispose();
+  wallGeo.dispose();
+  wallMat1.dispose();
+  wallMat2.dispose();
   pmrem.dispose();
-  return rt.texture;
+  return rt;
+}
+
+function makeProceduralRoomEnv(renderer: THREE.WebGLRenderer): THREE.Texture {
+  return makeProceduralMapEnv(renderer).texture;
+}
+
+export function disposeObject3D(root: THREE.Object3D) {
+  const seenGeos = new Set<THREE.BufferGeometry>();
+  const seenMats = new Set<THREE.Material>();
+  const seenTex = new Set<THREE.Texture>();
+
+  root.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    if (obj.geometry && !seenGeos.has(obj.geometry)) {
+      seenGeos.add(obj.geometry);
+      obj.geometry.dispose();
+    }
+    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+    for (const m of mats) {
+      if (!m || seenMats.has(m)) continue;
+      seenMats.add(m);
+      for (const val of Object.values(m as unknown as Record<string, unknown>)) {
+        if (val instanceof THREE.Texture && !seenTex.has(val)) {
+          seenTex.add(val);
+          val.dispose();
+        }
+      }
+      m.dispose();
+    }
+  });
 }
 
 export class AssetLoader {
   private texLoader = new THREE.TextureLoader();
   private inFlightChamps = new Map<ChampionId, Promise<THREE.Group>>();
+  private sofaTemplatePromise: Promise<THREE.Group> | null = null;
+
+  private createGltfLoader(): GLTFLoader {
+    const loader = new GLTFLoader();
+    loader.setMeshoptDecoder(MeshoptDecoder);
+    return loader;
+  }
+
+  /**
+   * Lazy-loads a compressed map GLB (Meshopt + WebP) on demand so low-end devices
+   * never download or keep unused map geometry/textures in VRAM.
+   */
+  async loadMapEnvironment(mapId: MapId): Promise<THREE.Group | null> {
+    const def = getMapDefinition(mapId);
+    if (!def.modelUrl) return null;
+    const url = def.modelUrl;
+    const raw = await new Promise<THREE.Group>((resolve, reject) => {
+      const loader = this.createGltfLoader();
+      loader.load(url, (gltf) => resolve(gltf.scene), undefined, reject);
+    });
+
+    raw.traverse((ch) => {
+      if (!(ch instanceof THREE.Mesh)) return;
+      ch.castShadow = false;
+      ch.receiveShadow = false;
+      const mats = Array.isArray(ch.material) ? ch.material : [ch.material];
+      for (const m of mats) {
+        if (!m) continue;
+        if ('map' in m && m.map instanceof THREE.Texture) {
+          m.map.colorSpace = THREE.SRGBColorSpace;
+          m.map.anisotropy = 4;
+          m.map.needsUpdate = true;
+        }
+      }
+    });
+
+    const wrapper = new THREE.Group();
+    wrapper.name = `map_env_${mapId}`;
+    raw.scale.set(def.scale[0], def.scale[1], def.scale[2]);
+    raw.position.set(def.offset[0], def.offset[1], def.offset[2]);
+    wrapper.add(raw);
+    return wrapper;
+  }
+
+  /**
+   * Lazy-loads the shared 128 KB long vintage sofa once and normalizes it to:
+   * width 2.60m, base on y = 0, centered on X/Z, facing +Z toward the billiard table.
+   */
+  loadSofaTemplate(): Promise<THREE.Group> {
+    if (!this.sofaTemplatePromise) {
+      this.sofaTemplatePromise = new Promise<THREE.Group>((resolve, reject) => {
+        const loader = this.createGltfLoader();
+        loader.load(
+          './assets/maps/sofa.glb',
+          (gltf) => {
+            const raw = gltf.scene;
+            enhanceTextures(raw, 4, false);
+            raw.updateMatrixWorld(true);
+            const box = new THREE.Box3().setFromObject(raw);
+            const size = new THREE.Vector3();
+            box.getSize(size);
+            const scaleXZ = size.x > 0.01 ? 2.35 / size.x : 0.65;
+            // Real-world lounge proportions (~0.74m deep, cushion top ~0.42m) so all champions' knees & shins clear the front edge cleanly
+            const scaleY = scaleXZ * 0.84;
+            const scaleZ = scaleXZ * 0.70;
+            raw.scale.set(raw.scale.x * scaleXZ, raw.scale.y * scaleY, raw.scale.z * scaleZ);
+            raw.updateMatrixWorld(true);
+            const finalBox = new THREE.Box3().setFromObject(raw);
+            const center = finalBox.getCenter(new THREE.Vector3());
+            raw.position.set(-center.x, -finalBox.min.y, -center.z);
+
+            const wrap = new THREE.Group();
+            wrap.name = 'shared_long_sofa';
+            wrap.add(raw);
+            resolve(wrap);
+          },
+          undefined,
+          (err) => {
+            this.sofaTemplatePromise = null;
+            reject(err);
+          }
+        );
+      });
+    }
+    return this.sofaTemplatePromise;
+  }
 
   private loadTex(path: string, srgb = true): Promise<THREE.Texture> {
     return new Promise((resolve, reject) => {
@@ -1257,7 +1395,7 @@ const _carryButtDir = new THREE.Vector3();
 export function poseChampionAvatar(
   rig: ChampionRig,
   opts: {
-    mode: 'idle' | 'walk' | 'aim';
+    mode: 'idle' | 'walk' | 'aim' | 'sit';
     walkSpeed: number;
     time: number;
     dt?: number;
@@ -1314,7 +1452,7 @@ export function poseChampionAvatar(
       });
 
   const activeEmoteHidesCue = Boolean(emote && mode !== 'aim');
-  rig.cueAnchor.visible = showCue && !activeEmoteHidesCue;
+  rig.cueAnchor.visible = showCue && !activeEmoteHidesCue && mode !== 'sit';
   if (!rig.cueAnchor.visible) return;
 
   const action = rig.nativeMixamoAnim?.actions.aim;

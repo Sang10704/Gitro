@@ -1121,6 +1121,75 @@ function alignHands(
   return gripAt;
 }
 
+const sitPoses = new WeakMap<THREE.Group, Map<THREE.Object3D, THREE.Quaternion>>();
+const _sitRootQ = new THREE.Quaternion();
+const _sitParentInvQ = new THREE.Quaternion();
+const _sitAxis = new THREE.Vector3();
+const _sitDeltaQ = new THREE.Quaternion();
+
+function rotateBoneAroundRigAxis(
+  rootWorldQ: THREE.Quaternion,
+  bone: THREE.Object3D | undefined,
+  rigAxisX: number,
+  rigAxisY: number,
+  rigAxisZ: number,
+  angleRad: number,
+  remember: (b: THREE.Object3D) => void
+) {
+  if (!bone || !bone.parent) return;
+  remember(bone);
+  bone.parent.updateWorldMatrix(true, false);
+  bone.parent.getWorldQuaternion(_sitParentInvQ).invert();
+  _sitAxis.set(rigAxisX, rigAxisY, rigAxisZ).applyQuaternion(rootWorldQ).applyQuaternion(_sitParentInvQ).normalize();
+  _sitDeltaQ.setFromAxisAngle(_sitAxis, angleRad);
+  bone.quaternion.premultiply(_sitDeltaQ);
+  bone.updateMatrixWorld(false);
+}
+
+const _sitPelvisPos = new THREE.Vector3();
+
+function applySittingPose(
+  root: THREE.Group,
+  modelHolder: THREE.Group,
+  bones: HumanoidBones
+) {
+  const saved = new Map<THREE.Object3D, THREE.Quaternion>();
+  const remember = (b: THREE.Object3D) => {
+    if (!saved.has(b)) saved.set(b, b.quaternion.clone());
+  };
+  modelHolder.position.set(0, 0, 0);
+  root.updateWorldMatrix(true, true);
+  root.getWorldQuaternion(_sitRootQ);
+
+  // Measure actual standing pelvis height so every champion (Ekko..Nasus/Braum) sits flush ON TOP of the 0.44m cushion
+  let targetDropY = -0.22;
+  const pelvis = bones.pelvis ?? bones.root;
+  if (pelvis) {
+    pelvis.getWorldPosition(_sitPelvisPos);
+    const standingPelvisY = _sitPelvisPos.y - root.position.y;
+    if (standingPelvisY > 0.45 && standingPelvisY < 1.25) {
+      // Cushion top (~0.42m) + pelvis-center-to-seat offset (~0.155m) = 0.575m
+      targetDropY = Math.min(-0.08, Math.max(-0.32, 0.575 - standingPelvisY));
+    }
+  }
+
+  // Relaxed seated posture: thighs forward (+84 deg around rig +X), shins slightly forward (-72 deg) to clear sofa front lip cleanly
+  rotateBoneAroundRigAxis(_sitRootQ, bones.lHip, 1, 0, 0, 1.47, remember);
+  rotateBoneAroundRigAxis(_sitRootQ, bones.lHip, 0, 1, 0, 0.11, remember);
+  rotateBoneAroundRigAxis(_sitRootQ, bones.rHip, 1, 0, 0, 1.47, remember);
+  rotateBoneAroundRigAxis(_sitRootQ, bones.rHip, 0, 1, 0, -0.11, remember);
+  rotateBoneAroundRigAxis(_sitRootQ, bones.lKnee, 1, 0, 0, -1.26, remember);
+  rotateBoneAroundRigAxis(_sitRootQ, bones.rKnee, 1, 0, 0, -1.26, remember);
+  rotateBoneAroundRigAxis(_sitRootQ, bones.spine1, 1, 0, 0, -0.10, remember);
+  rotateBoneAroundRigAxis(_sitRootQ, bones.lShoulder, 1, 0, 0, 0.24, remember);
+  rotateBoneAroundRigAxis(_sitRootQ, bones.rShoulder, 1, 0, 0, 0.24, remember);
+  rotateBoneAroundRigAxis(_sitRootQ, bones.lElbow, 1, 0, 0, 0.42, remember);
+  rotateBoneAroundRigAxis(_sitRootQ, bones.rElbow, 1, 0, 0, 0.42, remember);
+
+  modelHolder.position.set(0, targetDropY, 0);
+  sitPoses.set(root, saved);
+}
+
 /**
  * Updates a Mixamo-rigged champion via native THREE.AnimationMixer + world-baked clips.
  * Advances cross-fade blending even when scrubbing the billiards `aim` clip (`timeScale = 0, paused = false`).
@@ -1132,7 +1201,7 @@ export function updateNativeMixamoRig(opts: {
   bones: HumanoidBones;
   armMetrics: ArmMetrics;
   restFrames: Map<THREE.Object3D, BoneRestFrame>;
-  mode: 'idle' | 'walk' | 'aim';
+  mode: 'idle' | 'walk' | 'aim' | 'sit';
   walkSpeed: number;
   pullback: number;
   strikeThrust: number;
@@ -1156,15 +1225,21 @@ export function updateNativeMixamoRig(opts: {
     worldCue = null,
   } = opts;
 
+  const prevSit = sitPoses.get(root);
+  if (prevSit) {
+    prevSit.forEach((q, bone) => bone.quaternion.copy(q));
+    sitPoses.delete(root);
+  }
   const carry = carryPoses.get(root);
   carry?.forEach((q, bone) => bone.quaternion.copy(q));
-  if (carry && (mode === 'aim' || emote)) carryPoses.delete(root);
+  if (carry && (mode === 'aim' || mode === 'sit' || emote)) carryPoses.delete(root);
   const previous = aimPoses.get(root);
   previous?.base.forEach((q, bone) => bone.quaternion.copy(q));
-  let desiredKey: SharedAnimKey = mode;
+  const animBaseMode: SharedAnimKey = mode === 'sit' ? 'idle' : mode;
+  let desiredKey: SharedAnimKey = animBaseMode;
   if (!worldCue && mode === 'aim' && anim.hasCustomAimClip && strikeThrust > 0.08 && anim.actions.shoot) {
     desiredKey = 'shoot';
-  } else if (emote && mode !== 'aim') {
+  } else if (emote && mode !== 'aim' && mode !== 'sit') {
     const emoteAct = ensureEmoteAction(anim, modelHolder, emote.id);
     if (emoteAct) desiredKey = emote.id;
   }
@@ -1219,6 +1294,10 @@ export function updateNativeMixamoRig(opts: {
     } else {
       aimPoses.delete(root);
     }
+    if (mode === 'sit') {
+      applySittingPose(root, modelHolder, bones);
+      return null;
+    }
     if (mode !== 'aim') {
       if (bones.rHand && !emote && !aimPoses.has(root)) {
         const base = carry ?? new Map<THREE.Object3D, THREE.Quaternion>();
@@ -1258,7 +1337,7 @@ export function updateSafeLegacyRig(opts: {
   root: THREE.Group;
   modelHolder: THREE.Group;
   restFrames: Map<THREE.Object3D, BoneRestFrame>;
-  mode: 'idle' | 'walk' | 'aim';
+  mode: 'idle' | 'walk' | 'aim' | 'sit';
   walkSpeed: number;
   time: number;
   pullback: number;
@@ -1306,6 +1385,12 @@ export function updateSafeLegacyRig(opts: {
     const t = emote.time;
     const env = Math.sin(Math.min(1, emote.progress) * Math.PI);
     modelHolder.position.y = Math.abs(Math.sin(t * 7.5)) * 0.14 * env;
+    return null;
+  }
+
+  if (mode === 'sit') {
+    modelHolder.position.y = -0.20;
+    modelHolder.scale.y = 1 + Math.sin(time * 1.9) * 0.006;
     return null;
   }
 

@@ -41,10 +41,24 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
     strokeStyle: config.strokeStyle,
     autoChalk: config.autoChalk,
     targetScore: config.targetScore,
+    isRanked: Boolean(config.isRanked),
+    teamSize: config.teamSize === 2 ? 2 : 1,
     players: config.matchMode === 'online' && config.seats?.length
-      ? config.seats.map(({name, champion}, index) => ({
-          name, champion, index, isRemote: index !== 0, isAI: false,
-          score: 0, highRun: 0, currentRun: 0, poolGroup: 'none', fouls: 0, pottedBalls: [],
+      ? config.seats.map(({ name, champion, rankPoints, teamIndex, isAdmin }, index) => ({
+          name,
+          champion,
+          index,
+          isRemote: index !== 0,
+          isAI: false,
+          score: 0,
+          highRun: 0,
+          currentRun: 0,
+          poolGroup: 'none',
+          fouls: 0,
+          pottedBalls: [],
+          rankPoints,
+          teamIndex: config.teamSize === 2 ? (teamIndex ?? ((index % 2) as 0 | 1)) : undefined,
+          isAdmin: Boolean(isAdmin),
         }))
       : [
       {
@@ -59,6 +73,8 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
         poolGroup: 'none',
         fouls: 0,
         pottedBalls: [],
+        rankPoints: config.p1RankPoints,
+        isAdmin: Boolean(config.p1IsAdmin),
       },
       {
         index: 1,
@@ -139,6 +155,55 @@ export function findSafeBallSpot(
     }
   }
   return { x: spec.headStringX, z: 0 };
+}
+
+export function clampAndResolveCueBallSpot(
+  rawX: number,
+  rawZ: number,
+  cueBallId: number,
+  balls: BallState[],
+  spec: TableSpec,
+  behindHeadString: boolean,
+  prevPos?: { x: number; z: number } | null
+): { x: number; z: number; valid: boolean } {
+  const margin = spec.ballRadius + 0.004;
+  const minX = -spec.halfLength + margin;
+  const maxX = behindHeadString ? spec.headStringX : spec.halfLength - margin;
+  const minZ = -spec.halfWidth + margin;
+  const maxZ = spec.halfWidth - margin;
+
+  const cx = Math.max(minX, Math.min(maxX, rawX));
+  const cz = Math.max(minZ, Math.min(maxZ, rawZ));
+
+  if (isValidBallPlacement(cx, cz, cueBallId, balls, spec, behindHeadString)) {
+    return { x: cx, z: cz, valid: true };
+  }
+
+  // Magnetic collision slide: glide cleanly to nearest non-overlapping point around obstacles
+  const r = spec.ballRadius;
+  let best: { x: number; z: number; score: number } | null = null;
+  for (let rad = r * 0.35; rad <= r * 5.2; rad += r * 0.35) {
+    for (let a = 0; a < 24; a++) {
+      const ang = (a / 24) * Math.PI * 2;
+      const sx = Math.max(minX, Math.min(maxX, cx + Math.cos(ang) * rad));
+      const sz = Math.max(minZ, Math.min(maxZ, cz + Math.sin(ang) * rad));
+      if (!isValidBallPlacement(sx, sz, cueBallId, balls, spec, behindHeadString)) continue;
+      const distCursor = Math.hypot(sx - cx, sz - cz);
+      const distPrev = prevPos ? Math.hypot(sx - prevPos.x, sz - prevPos.z) * 0.08 : 0;
+      const score = distCursor + distPrev;
+      if (!best || score < best.score) {
+        best = { x: sx, z: sz, score };
+      }
+    }
+    if (best) {
+      return { x: best.x, z: best.z, valid: true };
+    }
+  }
+
+  if (prevPos && isValidBallPlacement(prevPos.x, prevPos.z, cueBallId, balls, spec, behindHeadString)) {
+    return { x: prevPos.x, z: prevPos.z, valid: true };
+  }
+  return { x: cx, z: cz, valid: false };
 }
 
 export function respotBall(
@@ -499,9 +564,15 @@ export function evaluateShotRules(
     }
   }
 
+  const isTeam2v2 = state.teamSize === 2 && state.players.length === 4;
+  const activeTeam = (active.teamIndex ?? (active.index % 2)) as 0 | 1;
+  const oppTeam = (activeTeam === 0 ? 1 : 0) as 0 | 1;
+  const activeTeamLabel = activeTeam === 0 ? 'Đội A' : 'Đội B';
+  const oppTeamLabel = oppTeam === 0 ? 'Đội A' : 'Đội B';
+
   if (eightJumpedOff) {
     const eightBall = balls.find((b) => b.id === 8)!;
-    if (isPractice || state.isBreakShot || state.players.length > 2) {
+    if (isPractice || state.isBreakShot || (state.players.length > 2 && !isTeam2v2)) {
       respotBall(eightBall, spec.footSpotX, 0, balls, spec);
       active.fouls++;
       state.isBreakShot = false;
@@ -516,14 +587,14 @@ export function evaluateShotRules(
     state.gameOver = true;
     state.winnerIndex = opponentIndex;
     state.winReason = `${active.name} đánh bi số 8 văng khỏi bàn!`;
-    state.statusBanner = `${opponent.name} thắng! (${state.winReason})`;
+    state.statusBanner = `${isTeam2v2 ? oppTeamLabel : opponent.name} thắng! (${state.winReason})`;
     state.phase = 'gameOver';
     state.isBreakShot = false;
     return;
   }
 
-  // Open multiplayer table: no groups. An early or fouled 8 is respotted.
-  if (state.players.length > 2 && eightPotted && (foul || legalTargetsBefore[0] !== 8)) {
+  // Open multiplayer FFA (3-4 solo players): no groups. An early or fouled 8 is respotted.
+  if (state.players.length > 2 && !isTeam2v2 && eightPotted && (foul || legalTargetsBefore[0] !== 8)) {
     respotBall(balls.find(b => b.id === 8)!, spec.footSpotX, 0, balls, spec);
     active.fouls++;
     state.isBreakShot = false;
@@ -552,7 +623,7 @@ export function evaluateShotRules(
         state.winReason = !wasShootingForEight
           ? `${active.name} đánh bi 8 vào lỗ khi chưa hết nhóm bi!`
           : `${active.name} phạm lỗi khi đánh bi 8!`;
-        state.statusBanner = `${opponent.name} thắng! (${state.winReason})`;
+        state.statusBanner = `${isTeam2v2 ? oppTeamLabel : opponent.name} thắng! (${state.winReason})`;
         state.phase = 'gameOver';
       }
       state.isBreakShot = false;
@@ -563,7 +634,7 @@ export function evaluateShotRules(
       state.gameOver = true;
       state.winnerIndex = active.index;
       state.winReason = 'Đưa bi số 8 vào lỗ hợp lệ!';
-      state.statusBanner = `${active.name} chiến thắng ván 8-Ball!`;
+      state.statusBanner = `${isTeam2v2 ? activeTeamLabel : active.name} chiến thắng ván 8-Ball!`;
       state.phase = 'gameOver';
       state.isBreakShot = false;
       return;
@@ -594,14 +665,20 @@ export function evaluateShotRules(
 
   // Group assignment (Open table -> Solids / Stripes after first legal post-break pot)
   const nonEightPotted = outcome.pottedBallIds.filter((id) => id !== 8);
-  if (state.players.length === 2 && !wasBreak && active.poolGroup === 'none' && nonEightPotted.length > 0) {
+  if ((state.players.length === 2 || isTeam2v2) && !wasBreak && active.poolGroup === 'none' && nonEightPotted.length > 0) {
     const firstPot = nonEightPotted[0];
-    if (firstPot >= 1 && firstPot <= 7) {
-      active.poolGroup = 'solid';
-      opponent.poolGroup = 'stripe';
-    } else if (firstPot >= 9 && firstPot <= 15) {
-      active.poolGroup = 'stripe';
-      opponent.poolGroup = 'solid';
+    const myGroup = firstPot >= 1 && firstPot <= 7 ? 'solid' : firstPot >= 9 && firstPot <= 15 ? 'stripe' : 'none';
+    if (myGroup !== 'none') {
+      const oppGroup = myGroup === 'solid' ? 'stripe' : 'solid';
+      if (isTeam2v2) {
+        for (const pl of state.players) {
+          const t = pl.teamIndex ?? (pl.index % 2);
+          pl.poolGroup = t === activeTeam ? myGroup : oppGroup;
+        }
+      } else {
+        active.poolGroup = myGroup;
+        opponent.poolGroup = oppGroup;
+      }
     }
   }
 

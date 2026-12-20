@@ -8,6 +8,12 @@ import type {
   RoomCreateOptions,
   RoomListing,
 } from '../types/game';
+import type {
+  PartyVoiceSignalIn,
+  PartyVoiceSignalOut,
+  RoomVoiceSignalIn,
+  RoomVoiceSignalOut,
+} from './VoiceManager';
 
 export type NetRole = 'offline' | 'host' | 'guest' | 'spectator';
 
@@ -33,15 +39,55 @@ export interface WorldInvitePayload {
   players: number;
   maxPlayers: number;
   hasPassword: boolean;
+  isDuo?: boolean;
 }
 
 export interface WorldChatMessage {
+  seq?: number;
   id: string;
-  kind: 'chat' | 'invite';
+  kind: 'chat' | 'invite' | 'megaphone';
   sender: string;
   text: string;
   ts: number;
+  isAdmin?: boolean;
+  rankPoints?: number;
   invite?: WorldInvitePayload;
+}
+
+export interface RankQueueStatePayload {
+  queued: boolean;
+  mode: '1v1' | '2v2' | null;
+  queueCount: number;
+  needed?: number;
+}
+
+export interface RankPartyMemberPayload {
+  uid: string;
+  displayName: string;
+  champion: ChampionId;
+  rankPoints: number;
+  isLeader: boolean;
+  isAdmin?: boolean;
+}
+
+export interface RankPartyStatePayload {
+  code: string;
+  members: RankPartyMemberPayload[];
+}
+
+export interface RankMatchFoundPayload {
+  code: string;
+  mode: '1v1' | '2v2';
+  teamSize: 1 | 2;
+  seat: number;
+  role: 'host' | 'guest';
+  players: Array<{
+    name: string;
+    champion: ChampionId;
+    rankPoints: number;
+    teamIndex?: 0 | 1;
+    isAdmin?: boolean;
+  }>;
 }
 
 export interface MultiplayerEvents {
@@ -53,15 +99,26 @@ export interface MultiplayerEvents {
   onLobbyUpdated?: () => void;
   onLobbyRoomsPush?: (rooms: RoomListing[], backendOnline: boolean) => void;
   onPresencePush?: (stats: PresenceStats) => void;
-  onWorldChatHistory?: (messages: WorldChatMessage[]) => void;
+  onWorldChatHistory?: (messages: WorldChatMessage[], hasMore: boolean) => void;
   onWorldChatMessage?: (message: WorldChatMessage, isSelf: boolean) => void;
+  onWorldMegaphone?: (message: WorldChatMessage, isSelf: boolean) => void;
   onWorldNotice?: (error: string) => void;
+  onAccountRevoked?: (reason: string) => void;
+  onRankQueueState?: (state: RankQueueStatePayload) => void;
+  onRankMatchFound?: (payload: RankMatchFoundPayload) => void;
+  onRankPartyState?: (party: RankPartyStatePayload | null) => void;
+  onRankPartyEmote?: (slot: number, emote: string) => void;
+  onRankPartyVoice?: (signal: PartyVoiceSignalIn) => void;
+  onRoomVoice?: (signal: RoomVoiceSignalIn) => void;
+  onRankNotice?: (error: string) => void;
 }
 
 const LOCAL_ROOMS_KEY = 'bida3d_local_rooms_v1';
 const LOCAL_TTL_MS = 18_000;
 const CLIENT_ID_KEY = 'bida3d_tab_client_id_v1';
 const ACTIVE_SESSION_KEY = 'bida3d_active_session_v1';
+const MEGAPHONE_AT_KEY_PREFIX = 'bida3d_megaphone_at_v1_';
+const WORLD_MEGAPHONE_COOLDOWN_MS = 5 * 60_000;
 const PEER_RECONNECT_GRACE_MS = 26_000;
 
 export interface SavedRoomSession {
@@ -189,19 +246,33 @@ export class MultiplayerManager {
   // Real-time /ws/lobby watcher + persistent low-overhead presence state
   private lobbyWs: WebSocket | null = null;
   private lobbyWatchDesired = false;
-  private presenceStreamDesired = true;
+  private presenceStreamDesired = false;
   private presenceUid = '';
   private presenceInMatch = false;
   private latestPresence: PresenceStats | null = null;
   private lobbySnapshotReady = false;
+  private lobbySnapshotWaiters: Array<() => void> = [];
   private lobbyRoomsMap = new Map<string, RoomListing>();
   private lobbyPingTimer: number | null = null;
   private lobbyReconnectTimer: number | null = null;
   private lobbyRetryCount = 0;
   private worldChatCache: WorldChatMessage[] = [];
+  private worldChatHasMore = false;
   private pendingLobbyFrames: string[] = [];
   private lastWorldChatSentAt = 0;
   private lastWorldInviteSentAt = 0;
+  private lastWorldMegaphoneSentAt = 0;
+
+  // Optional native WebRTC DataChannel accelerator for 1v1 high-frequency streams
+  // (avatar_state & live_balls -> 0 Cloudflare DO requests; automatic instant WS fallback)
+  private rtcPc: RTCPeerConnection | null = null;
+  private rtcDc: RTCDataChannel | null = null;
+  private rtcGen = 0;
+  private rtcOfferTimer: number | null = null;
+  private rtcDisconnectTimer: number | null = null;
+  private rtcPendingIce: RTCIceCandidateInit[] = [];
+  private roomSeatCount = 1;
+  private roomSpectatorCount = 0;
 
   // NTP-style server clock offset & RTT estimator
   private serverClockOffsetMs = 0;
@@ -237,6 +308,28 @@ export class MultiplayerManager {
   private manualDisconnect = false;
   private pendingReliablePackets: NetPacket[] = [];
   private events: MultiplayerEvents;
+  private wsTicketProvider: (() => Promise<string>) | null = null;
+  private authHeaderProvider: (() => Record<string, string>) | null = null;
+  private lobbyConnectingPromise: Promise<void> | null = null;
+  private lobbyConnectGen = 0;
+  private wsConnectGen = 0;
+
+  setWsTicketProvider(fn: (() => Promise<string>) | null) {
+    this.wsTicketProvider = fn;
+  }
+
+  setAuthHeaderProvider(fn: (() => Record<string, string>) | null) {
+    this.authHeaderProvider = fn;
+  }
+
+  private async safeGetWsTicket(): Promise<string> {
+    if (!this.wsTicketProvider) return '';
+    try {
+      return (await this.wsTicketProvider()) || '';
+    } catch {
+      return '';
+    }
+  }
 
   constructor(events: MultiplayerEvents) {
     this.events = events;
@@ -249,14 +342,51 @@ export class MultiplayerManager {
           this.events.onWorldChatMessage?.(data.message, false);
           return;
         }
+        if (data?.type === 'world_megaphone_local' && data.message) {
+          this.appendWorldChatCache(data.message);
+          this.events.onWorldChatMessage?.(data.message, false);
+          if (!this.presenceInMatch) {
+            this.events.onWorldMegaphone?.(data.message, false);
+          }
+          return;
+        }
         this.events.onLobbyUpdated?.();
       };
     }
     window.addEventListener('online', this.onBrowserOnline);
     window.addEventListener('offline', this.onBrowserOffline);
+    window.addEventListener('pagehide', this.onPageHide);
     document.addEventListener('visibilitychange', this.onDocVisible);
     this.startEdgePingSampler();
   }
+
+  private onPageHide = () => {
+    // Only auto-close immediately when host is sitting ALONE in a waiting room (1/2).
+    // Active matches ('playing') and rooms with guests keep the 25-35s accidental F5 recovery window intact.
+    if (
+      this.manualDisconnect ||
+      this.role !== 'host' ||
+      !this.roomCode ||
+      this.currentRoom?.status !== 'waiting' ||
+      this.roomSeatCount > 1 ||
+      this.roomSpectatorCount > 0 ||
+      (this.currentRoom?.players ?? 1) > 1
+    ) {
+      return;
+    }
+    const closingCode = this.roomCode;
+    this.clearSavedSession();
+    try {
+      fetch(buildApiUrl(`/api/rooms/${encodeURIComponent(closingCode)}/close`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Client-Id': this.clientId },
+        body: JSON.stringify({ clientId: this.clientId }),
+        keepalive: true,
+      }).catch(() => {});
+    } catch {
+      // ignore
+    }
+  };
 
   private setHealth(next: NetHealthSnapshot) {
     if (
@@ -364,7 +494,7 @@ export class MultiplayerManager {
       this.scheduleWsReconnect(80);
     } else {
       try {
-        if (Date.now() - this.lastTimePingAt >= 12_000) {
+        if (Date.now() - this.lastTimePingAt >= 60_000) {
           this.sendTimePing();
         } else {
           this.ws.send('{"__sys":"ping"}');
@@ -540,12 +670,53 @@ export class MultiplayerManager {
     return this.worldChatCache;
   }
 
+  hasMoreWorldChatHistory(): boolean {
+    return this.worldChatHasMore;
+  }
+
   private appendWorldChatCache(msg: WorldChatMessage) {
     if (!msg || !msg.id) return;
     if (this.worldChatCache.some((m) => m.id === msg.id)) return;
     this.worldChatCache.push(msg);
-    if (this.worldChatCache.length > 28) {
-      this.worldChatCache.splice(0, this.worldChatCache.length - 28);
+    if (this.worldChatCache.length > 400) {
+      this.worldChatCache.splice(0, this.worldChatCache.length - 400);
+    }
+  }
+
+  async fetchOlderWorldChat(): Promise<{ ok: boolean; messages: WorldChatMessage[]; hasMore: boolean }> {
+    let minSeq: number | null = null;
+    for (const m of this.worldChatCache) {
+      if (typeof m.seq === 'number' && Number.isFinite(m.seq) && (minSeq === null || m.seq < minSeq)) {
+        minSeq = m.seq;
+      }
+    }
+    const qs = new URLSearchParams({ limit: '40' });
+    if (minSeq !== null && minSeq > 0) qs.set('before', String(minSeq));
+    try {
+      const res = await fetch(buildApiUrl(`/api/world-chat?${qs.toString()}`), {
+        credentials: 'same-origin',
+      });
+      if (!res.ok) {
+        return { ok: false, messages: this.worldChatCache, hasMore: this.worldChatHasMore };
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        messages?: WorldChatMessage[];
+        hasMore?: boolean;
+      };
+      const older = Array.isArray(data?.messages) ? data.messages : [];
+      if (older.length > 0) {
+        const existingIds = new Set(this.worldChatCache.map((m) => m.id));
+        const freshOlder = older.filter((m) => m?.id && !existingIds.has(m.id));
+        this.worldChatCache = [...freshOlder, ...this.worldChatCache];
+        if (this.worldChatCache.length > 400) {
+          this.worldChatCache = this.worldChatCache.slice(0, 400);
+        }
+      }
+      this.worldChatHasMore = Boolean(data?.hasMore);
+      return { ok: true, messages: this.worldChatCache, hasMore: this.worldChatHasMore };
+    } catch {
+      return { ok: false, messages: this.worldChatCache, hasMore: this.worldChatHasMore };
     }
   }
 
@@ -593,6 +764,105 @@ export class MultiplayerManager {
     return { ok: true };
   }
 
+  private megaphoneStorageKey(): string {
+    return `${MEGAPHONE_AT_KEY_PREFIX}${this.presenceUid || 'guest'}`;
+  }
+
+  private getLastMegaphoneSentAt(): number {
+    let at = this.lastWorldMegaphoneSentAt;
+    try {
+      const saved = Number(localStorage.getItem(this.megaphoneStorageKey()) || '0');
+      if (Number.isFinite(saved) && saved > at) {
+        at = saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return at;
+  }
+
+  private setLastMegaphoneSentAt(ts: number) {
+    this.lastWorldMegaphoneSentAt = ts;
+    try {
+      localStorage.setItem(this.megaphoneStorageKey(), String(ts));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  getMegaphoneCooldownMs(): number {
+    const lastAt = this.getLastMegaphoneSentAt();
+    if (!lastAt) return 0;
+    return Math.max(0, WORLD_MEGAPHONE_COOLDOWN_MS - (Date.now() - lastAt));
+  }
+
+  private formatMegaphoneWait(remainMs: number): string {
+    const totalSec = Math.max(1, Math.ceil(remainMs / 1000));
+    const min = Math.floor(totalSec / 60);
+    const sec = totalSec % 60;
+    return min > 0 ? `${min} phút ${String(sec).padStart(2, '0')} giây` : `${sec} giây`;
+  }
+
+  sendWorldMegaphone(
+    senderRaw: string,
+    textRaw: string,
+    fallbackRankPoints = 0
+  ): { ok: boolean; waitMs?: number; error?: string } {
+    if (this.presenceInMatch) {
+      return { ok: false, error: 'Đang trong bàn đấu.' };
+    }
+    const text = textRaw.replace(/[\r\n\t<>]/g, '').trim().slice(0, 110);
+    if (!text) {
+      return { ok: false, error: 'Vui lòng nhập nội dung Loa lớn.' };
+    }
+    const now = Date.now();
+    const remainMs = this.getMegaphoneCooldownMs();
+    if (remainMs > 0) {
+      return {
+        ok: false,
+        waitMs: remainMs,
+        error: `Loa lớn đang hồi: chờ ${this.formatMegaphoneWait(remainMs)} (mỗi 5 phút dùng 1 lần).`,
+      };
+    }
+    this.setLastMegaphoneSentAt(now);
+    const sender = senderRaw.replace(/[\r\n\t<>]/g, '').trim().slice(0, 22) || 'Cơ thủ';
+    const rankPoints = Math.max(0, Math.min(20_000, Math.trunc(Number(fallbackRankPoints) || 0)));
+    const frame = JSON.stringify({
+      __sys: 'world_megaphone_send',
+      sender,
+      text,
+      rankPoints,
+    });
+
+    if (this.lobbyWs && this.lobbyWs.readyState === WebSocket.OPEN) {
+      try {
+        this.lobbyWs.send(frame);
+        return { ok: true };
+      } catch {
+        // fall through
+      }
+    }
+    if (this.lobbyWs && this.lobbyWs.readyState === WebSocket.CONNECTING) {
+      if (this.pendingLobbyFrames.length < 4) this.pendingLobbyFrames.push(frame);
+      return { ok: true };
+    }
+
+    const localEntry: WorldChatMessage = {
+      id: `local_wm_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      kind: 'megaphone',
+      sender,
+      text,
+      ts: now,
+      rankPoints,
+    };
+    this.appendWorldChatCache(localEntry);
+    this.events.onWorldChatMessage?.(localEntry, true);
+    this.events.onWorldMegaphone?.(localEntry, true);
+    this.lobbyBus?.postMessage({ type: 'world_megaphone_local', message: localEntry });
+    this.connectLobbyStream();
+    return { ok: true };
+  }
+
   sendWorldInvite(opts: {
     code: string;
     roomName: string;
@@ -601,12 +871,13 @@ export class MultiplayerManager {
     players: number;
     maxPlayers: number;
     hasPassword: boolean;
+    isDuo?: boolean;
   }): { ok: boolean; waitSec?: number; error?: string } {
     if (this.presenceInMatch) {
       return { ok: false, error: 'Đang trong bàn đấu.' };
     }
     const code = opts.code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
-    if (!code) return { ok: false, error: 'Mã bàn không hợp lệ.' };
+    if (!code) return { ok: false, error: 'Mã không hợp lệ.' };
     const now = Date.now();
     const remainMs = 12_000 - (now - this.lastWorldInviteSentAt);
     if (remainMs > 0) {
@@ -623,6 +894,7 @@ export class MultiplayerManager {
       players: opts.players,
       maxPlayers: opts.maxPlayers,
       hasPassword: opts.hasPassword,
+      ...(opts.isDuo ? { isDuo: true } : {}),
     });
 
     if (this.lobbyWs && this.lobbyWs.readyState === WebSocket.OPEN) {
@@ -645,7 +917,7 @@ export class MultiplayerManager {
       id: `local_wi_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       kind: 'invite',
       sender: opts.hostName.slice(0, 22) || 'Chủ bàn',
-      text: `mời vào bàn ${opts.roomName.slice(0, 42)}`,
+      text: opts.isDuo ? 'mời tổ đội Rank 2v2' : `mời vào bàn ${opts.roomName.slice(0, 42)}`,
       ts: now,
       invite: {
         code,
@@ -654,6 +926,7 @@ export class MultiplayerManager {
         players: opts.players,
         maxPlayers: opts.maxPlayers,
         hasPassword: opts.hasPassword,
+        ...(opts.isDuo ? { isDuo: true } : {}),
       },
     };
     this.appendWorldChatCache(localEntry);
@@ -662,14 +935,32 @@ export class MultiplayerManager {
     return { ok: true };
   }
 
-  setPresenceIdentity(patch: { userId?: string; inMatch?: boolean }) {
+  setPresenceIdentity(patch: { userId?: string; inMatch?: boolean; enabled?: boolean }) {
     const nextUid = patch.userId !== undefined ? patch.userId.trim().slice(0, 48) : this.presenceUid;
     const nextInMatch =
       typeof patch.inMatch === 'boolean' ? patch.inMatch : this.presenceInMatch;
-    const changed = nextUid !== this.presenceUid || nextInMatch !== this.presenceInMatch;
+    const uidChanged = nextUid !== this.presenceUid;
+    const changed = uidChanged || nextInMatch !== this.presenceInMatch;
     this.presenceUid = nextUid;
     this.presenceInMatch = nextInMatch;
-    this.presenceStreamDesired = true;
+
+    if (typeof patch.enabled === 'boolean') {
+      this.presenceStreamDesired = patch.enabled;
+    }
+
+    if (!this.presenceStreamDesired && !this.lobbyWatchDesired) {
+      this.closeLobbyStream();
+      return;
+    }
+
+    if (uidChanged) {
+      // Re-handshake /ws/lobby whenever authenticated user identity changes so server validates wsTicket/cookie
+      const keepWatch = this.lobbyWatchDesired;
+      this.closeLobbyStream();
+      this.lobbyWatchDesired = keepWatch;
+      this.connectLobbyStream();
+      return;
+    }
 
     if (!this.lobbyWs || this.lobbyWs.readyState > WebSocket.OPEN) {
       this.connectLobbyStream();
@@ -694,8 +985,133 @@ export class MultiplayerManager {
    * Enables or disables live public room-list UI notifications while keeping the lightweight
    * `/ws/lobby` hibernatable presence socket alive (0 HTTP polling / 0 reconnect churn).
    */
+  joinRankQueue(mode: '1v1' | '2v2', uid: string) {
+    this.presenceStreamDesired = true;
+    this.presenceUid = uid;
+    const frame = JSON.stringify({
+      __sys: 'rank_queue_join',
+      mode,
+      uid,
+      cid: this.clientId,
+    });
+    if (this.lobbyWs && this.lobbyWs.readyState === WebSocket.OPEN) {
+      try {
+        this.lobbyWs.send(frame);
+        return;
+      } catch {
+        // fall through to queue + reconnect
+      }
+    }
+    this.pendingLobbyFrames = this.pendingLobbyFrames.filter((f) => !f.includes('"rank_queue_'));
+    this.pendingLobbyFrames.push(frame);
+    this.connectLobbyStream();
+  }
+
+  leaveRankQueue() {
+    this.pendingLobbyFrames = this.pendingLobbyFrames.filter((f) => !f.includes('"rank_queue_'));
+    if (this.lobbyWs && this.lobbyWs.readyState === WebSocket.OPEN) {
+      try {
+        this.lobbyWs.send('{"__sys":"rank_queue_leave"}');
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private sendLobbyControlFrame(frame: string, replacePrefix?: string) {
+    this.presenceStreamDesired = true;
+    if (this.lobbyWs && this.lobbyWs.readyState === WebSocket.OPEN) {
+      try {
+        this.lobbyWs.send(frame);
+        return;
+      } catch {
+        // fall through
+      }
+    }
+    if (replacePrefix) {
+      this.pendingLobbyFrames = this.pendingLobbyFrames.filter((f) => !f.includes(replacePrefix));
+    }
+    if (this.pendingLobbyFrames.length < 6) this.pendingLobbyFrames.push(frame);
+    this.connectLobbyStream();
+  }
+
+  createRankParty(uid: string) {
+    this.presenceUid = uid;
+    this.sendLobbyControlFrame(
+      JSON.stringify({ __sys: 'rank_party_create', uid, cid: this.clientId }),
+      '"rank_party_'
+    );
+  }
+
+  joinRankParty(code: string, uid: string) {
+    this.presenceUid = uid;
+    const clean = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
+    if (!clean) return;
+    this.sendLobbyControlFrame(
+      JSON.stringify({ __sys: 'rank_party_join', code: clean, uid, cid: this.clientId }),
+      '"rank_party_'
+    );
+  }
+
+  leaveRankParty() {
+    this.pendingLobbyFrames = this.pendingLobbyFrames.filter((f) => !f.includes('"rank_party_'));
+    if (this.lobbyWs && this.lobbyWs.readyState === WebSocket.OPEN) {
+      try {
+        this.lobbyWs.send('{"__sys":"rank_party_leave"}');
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  kickRankPartyMember(targetUid: string) {
+    if (!targetUid) return;
+    if (this.lobbyWs && this.lobbyWs.readyState === WebSocket.OPEN) {
+      try {
+        this.lobbyWs.send(JSON.stringify({ __sys: 'rank_party_kick', targetUid }));
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  sendRankPartyEmote(emote: string) {
+    if (!emote) return;
+    if (this.lobbyWs && this.lobbyWs.readyState === WebSocket.OPEN) {
+      try {
+        this.lobbyWs.send(JSON.stringify({ __sys: 'rank_party_emote', emote }));
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  sendRankPartyVoice(packet: PartyVoiceSignalOut) {
+    if (this.lobbyWs && this.lobbyWs.readyState === WebSocket.OPEN) {
+      try {
+        this.lobbyWs.send(JSON.stringify({ __sys: 'rank_party_voice', ...packet }));
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  sendRoomVoice(packet: RoomVoiceSignalOut) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify(packet));
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   setLobbyWatchActive(active: boolean) {
     this.lobbyWatchDesired = active;
+    if (!active && !this.presenceStreamDesired) {
+      this.closeLobbyStream();
+      return;
+    }
     if (!this.lobbyWs || this.lobbyWs.readyState > WebSocket.OPEN) {
       this.connectLobbyStream();
       return;
@@ -705,7 +1121,35 @@ export class MultiplayerManager {
     }
   }
 
+  private resolveLobbySnapshotWaiters() {
+    if (this.lobbySnapshotWaiters.length === 0) return;
+    const waiters = this.lobbySnapshotWaiters.splice(0, this.lobbySnapshotWaiters.length);
+    for (const fn of waiters) {
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private waitForLobbySnapshot(timeoutMs: number): Promise<void> {
+    if (this.isLobbyStreamLive()) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        window.clearTimeout(timer);
+        resolve();
+      };
+      const timer = window.setTimeout(finish, timeoutMs);
+      this.lobbySnapshotWaiters.push(finish);
+    });
+  }
+
   private closeLobbyStream() {
+    this.lobbyConnectGen += 1;
     if (this.lobbyPingTimer !== null) {
       window.clearInterval(this.lobbyPingTimer);
       this.lobbyPingTimer = null;
@@ -715,6 +1159,7 @@ export class MultiplayerManager {
       this.lobbyReconnectTimer = null;
     }
     this.lobbySnapshotReady = false;
+    this.resolveLobbySnapshotWaiters();
     if (this.lobbyWs) {
       try {
         this.lobbyWs.onclose = null;
@@ -737,16 +1182,47 @@ export class MultiplayerManager {
     ) {
       return;
     }
+    if (this.lobbyConnectingPromise) return;
+    const p = this.openLobbyStream().finally(() => {
+      if (this.lobbyConnectingPromise === p) {
+        this.lobbyConnectingPromise = null;
+      }
+    });
+    this.lobbyConnectingPromise = p;
+  }
+
+  private async openLobbyStream(): Promise<void> {
+    if ((!this.presenceStreamDesired && !this.lobbyWatchDesired) || typeof WebSocket === 'undefined') {
+      return;
+    }
+    if (
+      this.lobbyWs &&
+      (this.lobbyWs.readyState === WebSocket.CONNECTING || this.lobbyWs.readyState === WebSocket.OPEN)
+    ) {
+      return;
+    }
     const keepWatch = this.lobbyWatchDesired;
     this.closeLobbyStream();
     this.lobbyWatchDesired = keepWatch;
+    const gen = this.lobbyConnectGen;
+
+    let wsTicket = '';
+    if (this.presenceUid) {
+      wsTicket = await this.safeGetWsTicket();
+      if (gen !== this.lobbyConnectGen || (!this.presenceStreamDesired && !this.lobbyWatchDesired)) {
+        return;
+      }
+    }
 
     try {
+      const initUid = this.presenceUid;
+      const initInMatch = this.presenceInMatch;
       const qs = new URLSearchParams({
         cid: this.clientId,
-        inMatch: this.presenceInMatch ? '1' : '0',
+        inMatch: initInMatch ? '1' : '0',
       });
-      if (this.presenceUid) qs.set('uid', this.presenceUid);
+      if (initUid) qs.set('uid', initUid);
+      if (wsTicket) qs.set('wsTicket', wsTicket);
       const ws = new WebSocket(buildWsUrl(`/ws/lobby?${qs.toString()}`));
       this.lobbyWs = ws;
 
@@ -765,17 +1241,19 @@ export class MultiplayerManager {
           }
         };
         sendLobbyPing();
-        // 45s keepalive answered at Cloudflare C++ Edge via setWebSocketAutoResponse (0 DO requests!)
-        this.lobbyPingTimer = window.setInterval(sendLobbyPing, 45_000);
-        // Sync latest state in case user logged in or entered a match while socket was connecting
+        // 55s keepalive answered at Cloudflare C++ Edge via setWebSocketAutoResponse (0 DO requests!)
+        this.lobbyPingTimer = window.setInterval(sendLobbyPing, 55_000);
+        // Only send presence_state if identity changed while connecting (avoids waking DO unnecessarily)
         try {
-          ws.send(
-            JSON.stringify({
-              __sys: 'presence_state',
-              uid: this.presenceUid,
-              inMatch: this.presenceInMatch,
-            })
-          );
+          if (this.presenceUid !== initUid || this.presenceInMatch !== initInMatch) {
+            ws.send(
+              JSON.stringify({
+                __sys: 'presence_state',
+                uid: this.presenceUid,
+                inMatch: this.presenceInMatch,
+              })
+            );
+          }
           if (this.pendingLobbyFrames.length > 0) {
             const queued = this.pendingLobbyFrames.splice(0, this.pendingLobbyFrames.length);
             for (const f of queued) ws.send(f);
@@ -796,12 +1274,27 @@ export class MultiplayerManager {
             online?: number;
             inMatch?: number;
             worldChat?: WorldChatMessage[];
+            hasMoreWorldChat?: boolean;
             messages?: WorldChatMessage[];
             message?: WorldChatMessage;
             self?: boolean;
             error?: string;
+            megaphone?: boolean;
+            megaphoneRetryAt?: number;
+            reason?: string;
             serverTime?: number;
           };
+          if (msg.__sys === 'account_revoked') {
+            this.presenceStreamDesired = false;
+            this.lobbyWatchDesired = false;
+            this.closeLobbyStream();
+            this.events.onAccountRevoked?.(
+              typeof msg.reason === 'string' && msg.reason
+                ? msg.reason
+                : 'Phiên tài khoản đã bị quản trị viên thu hồi.'
+            );
+            return;
+          }
           if (msg.__sys === 'pong') {
             if (this.pendingLobbyPingSentAt > 0) {
               this.recordRttSample(performance.now() - this.pendingLobbyPingSentAt);
@@ -822,28 +1315,78 @@ export class MultiplayerManager {
             this.appendWorldChatCache(msg.message);
             if (!this.presenceInMatch) {
               this.events.onWorldChatMessage?.(msg.message, Boolean(msg.self));
+              if (msg.megaphone || msg.message.kind === 'megaphone') {
+                this.events.onWorldMegaphone?.(msg.message, Boolean(msg.self));
+              }
             }
             return;
           }
           if (msg.__sys === 'world_chat_history' && Array.isArray(msg.messages)) {
-            this.worldChatCache = msg.messages.slice(-28);
+            this.worldChatCache = msg.messages.slice(-60);
+            this.worldChatHasMore = Boolean(msg.hasMoreWorldChat);
             if (!this.presenceInMatch) {
-              this.events.onWorldChatHistory?.(this.worldChatCache);
+              this.events.onWorldChatHistory?.(this.worldChatCache, this.worldChatHasMore);
             }
             return;
           }
           if (msg.__sys === 'world_notice' && typeof msg.error === 'string') {
+            if (typeof msg.megaphoneRetryAt === 'number' && Number.isFinite(msg.megaphoneRetryAt)) {
+              this.setLastMegaphoneSentAt(msg.megaphoneRetryAt - WORLD_MEGAPHONE_COOLDOWN_MS);
+            }
             if (!this.presenceInMatch) {
               this.events.onWorldNotice?.(msg.error);
+            }
+            return;
+          }
+          if (msg.__sys === 'rank_queue_state') {
+            const m = msg as unknown as {
+              queued?: boolean;
+              mode?: '1v1' | '2v2' | null;
+              queueCount?: number;
+              needed?: number;
+            };
+            this.events.onRankQueueState?.({
+              queued: Boolean(m.queued),
+              mode: m.mode === '2v2' ? '2v2' : m.mode === '1v1' ? '1v1' : null,
+              queueCount: Number(m.queueCount) || 0,
+              needed: typeof m.needed === 'number' ? m.needed : undefined,
+            });
+            return;
+          }
+          if (msg.__sys === 'rank_notice' && typeof msg.error === 'string') {
+            this.events.onRankNotice?.(msg.error);
+            return;
+          }
+          if (msg.__sys === 'rank_match_found') {
+            this.events.onRankMatchFound?.(msg as unknown as RankMatchFoundPayload);
+            return;
+          }
+          if (msg.__sys === 'rank_party_state') {
+            const m = msg as unknown as { party?: RankPartyStatePayload | null };
+            this.events.onRankPartyState?.(m.party ?? null);
+            return;
+          }
+          if (msg.__sys === 'rank_party_emote') {
+            const m = msg as unknown as { slot?: number; emote?: string };
+            if (typeof m.slot === 'number' && typeof m.emote === 'string') {
+              this.events.onRankPartyEmote?.(m.slot, m.emote);
+            }
+            return;
+          }
+          if (msg.__sys === 'rank_party_voice') {
+            const m = msg as unknown as PartyVoiceSignalIn;
+            if (typeof m.fromSlot === 'number' && typeof m.kind === 'string') {
+              this.events.onRankPartyVoice?.(m);
             }
             return;
           }
 
           if (msg.__sys === 'lobby_snapshot' && Array.isArray(msg.rooms)) {
             if (Array.isArray(msg.worldChat)) {
-              this.worldChatCache = msg.worldChat.slice(-28);
+              this.worldChatCache = msg.worldChat.slice(-60);
+              this.worldChatHasMore = Boolean(msg.hasMoreWorldChat);
               if (!this.presenceInMatch) {
-                this.events.onWorldChatHistory?.(this.worldChatCache);
+                this.events.onWorldChatHistory?.(this.worldChatCache, this.worldChatHasMore);
               }
             }
             this.lobbyRoomsMap.clear();
@@ -851,6 +1394,7 @@ export class MultiplayerManager {
               if (r && r.code) this.lobbyRoomsMap.set(r.code, r);
             }
             this.lobbySnapshotReady = true;
+            this.resolveLobbySnapshotWaiters();
             pruneLocalRoomsExcept(this.role === 'host' && this.roomCode ? this.roomCode : null);
             if (this.lobbyWatchDesired) {
               this.events.onLobbyRoomsPush?.(sortRoomList([...this.lobbyRoomsMap.values()]), true);
@@ -886,6 +1430,7 @@ export class MultiplayerManager {
         if (this.lobbyWs !== ws) return;
         this.lobbyWs = null;
         this.lobbySnapshotReady = false;
+        this.resolveLobbySnapshotWaiters();
         if (this.lobbyPingTimer !== null) {
           window.clearInterval(this.lobbyPingTimer);
           this.lobbyPingTimer = null;
@@ -940,19 +1485,24 @@ export class MultiplayerManager {
     for (const id of this.timeSyncTimers) window.clearTimeout(id);
     this.timeSyncTimers = [];
     this.sendTimePing();
-    for (const delay of [260, 650, 1400]) {
-      this.timeSyncTimers.push(
-        window.setTimeout(() => {
-          this.sendTimePing();
-        }, delay)
-      );
-    }
+    this.timeSyncTimers.push(
+      window.setTimeout(() => {
+        this.sendTimePing();
+      }, 500)
+    );
   }
 
   /**
    * Lists live public tables from `/ws/lobby` cache when connected, or `/api/rooms` HTTP API.
    */
   async listPublicRooms(modeFilter = 'all'): Promise<{ rooms: RoomListing[]; backendOnline: boolean }> {
+    if (
+      !this.isLobbyStreamLive() &&
+      this.lobbyWs &&
+      (this.lobbyWs.readyState === WebSocket.CONNECTING || this.lobbyWs.readyState === WebSocket.OPEN)
+    ) {
+      await this.waitForLobbySnapshot(1200);
+    }
     if (this.isLobbyStreamLive()) {
       const all = [...this.lobbyRoomsMap.values()].filter(
         (r) => !modeFilter || modeFilter === 'all' || r.gameMode === modeFilter
@@ -1001,6 +1551,13 @@ export class MultiplayerManager {
     return { rooms: sortRoomList([...merged.values()]), backendOnline: false };
   }
 
+  private pruneDeadLobbyRoom(code: string) {
+    if (!code) return;
+    if (this.lobbyRoomsMap.delete(code) && this.lobbyWatchDesired) {
+      this.events.onLobbyRoomsPush?.(sortRoomList([...this.lobbyRoomsMap.values()]), true);
+    }
+  }
+
   async fetchRoomInfo(codeRaw: string): Promise<RoomListing | null> {
     const code = codeRaw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (!code) return null;
@@ -1010,6 +1567,10 @@ export class MultiplayerManager {
       });
       const ct = res.headers.get('content-type') || '';
       if (ct.includes('application/json')) {
+        if (res.status === 404) {
+          this.pruneDeadLobbyRoom(code);
+          return null;
+        }
         if (!res.ok) return null;
         const data = (await res.json()) as { room?: RoomListing };
         return data.room ?? null;
@@ -1038,6 +1599,9 @@ export class MultiplayerManager {
         body: JSON.stringify({ password, clientId: this.clientId, spectate }),
       });
       if ((res.headers.get('content-type') || '').includes('application/json')) {
+        if (res.status === 404) {
+          this.pruneDeadLobbyRoom(code);
+        }
         return (await res.json()) as {
           ok: boolean;
           error?: string;
@@ -1076,6 +1640,7 @@ export class MultiplayerManager {
       hostName: opts.hostName.trim() || 'Chủ bàn',
       hostChampion: opts.hostChampion,
       gameMode: opts.gameMode,
+      mapId: opts.mapId || 'club',
       assistLevel: opts.assistLevel,
       targetScore: opts.targetScore,
       isPublic: opts.isPublic,
@@ -1095,15 +1660,22 @@ export class MultiplayerManager {
     try {
       const res = await fetch(buildApiUrl('/api/rooms'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Client-Id': this.clientId },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': this.clientId,
+          ...(this.authHeaderProvider?.() ?? {}),
+        },
+        credentials: 'include',
         body: JSON.stringify({
           code: this.roomCode,
           name: listing.name,
           maxPlayers: listing.maxPlayers,
           hostName: listing.hostName,
           hostChampion: listing.hostChampion,
+          hostRankPoints: opts.hostRankPoints,
           clientId: this.clientId,
           gameMode: listing.gameMode,
+          mapId: listing.mapId || 'club',
           assistLevel: listing.assistLevel,
           targetScore: listing.targetScore,
           isPublic: listing.isPublic,
@@ -1233,7 +1805,12 @@ export class MultiplayerManager {
       if (res.status === 404 && !this.manualDisconnect && this.role === 'host') {
         await fetch(buildApiUrl('/api/rooms'), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Client-Id': this.clientId },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Client-Id': this.clientId,
+            ...(this.authHeaderProvider?.() ?? {}),
+          },
+          credentials: 'include',
           body: JSON.stringify({
             code: this.roomCode,
             name: this.currentRoom.name,
@@ -1314,6 +1891,50 @@ export class MultiplayerManager {
     return { ok: true, room: this.currentRoom || undefined, spectate: false };
   }
 
+  async connectMatchedRankRoom(
+    payload: RankMatchFoundPayload
+  ): Promise<{ ok: boolean; error?: string; room?: RoomListing }> {
+    const code = payload.code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!code) return { ok: false, error: 'Mã trận Rank không hợp lệ.' };
+
+    this.disconnect();
+    this.setLobbyWatchActive(false);
+    this.manualDisconnect = false;
+    this.reconnectAttempts = 0;
+    this.role = payload.role;
+    this.roomCode = code;
+
+    const now = Date.now();
+    this.currentRoom = {
+      code,
+      name: payload.teamSize === 2 ? `Rank 2v2 #${code}` : `Rank 1v1 #${code}`,
+      hostName: payload.players[0]?.name || 'Cơ thủ',
+      hostChampion: payload.players[0]?.champion || 'braum',
+      gameMode: 'pool8',
+      assistLevel: 'short',
+      targetScore: 12,
+      isPublic: false,
+      hasPassword: false,
+      status: 'waiting',
+      players: payload.players.length,
+      maxPlayers: payload.teamSize === 2 ? 4 : 2,
+      isRanked: true,
+      teamSize: payload.teamSize,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.events.onStatusChange(`Đang vào trận Rank ${code}...`, false);
+    this.setupBroadcastChannel(code);
+    const wsRes = await this.connectWebSocket(code, payload.role);
+    if (wsRes.rejectedReason || !wsRes.ok) {
+      this.disconnect();
+      return { ok: false, error: wsRes.rejectedReason || 'Không kết nối được bàn Rank.' };
+    }
+    this.saveActiveSession(code, payload.role, '');
+    return { ok: true, room: this.currentRoom };
+  }
+
   private clearWsTimers() {
     for (const id of this.timeSyncTimers) {
       window.clearTimeout(id);
@@ -1377,8 +1998,12 @@ export class MultiplayerManager {
       this.keepaliveTickCount += 1;
       try {
         // Zero-cost edge auto-response ping every 2.5s for instant RTT & lag detection;
-        // wake DO for NTP clock drift refresh only once every 60s (24 * 2.5s) once calibrated.
-        const clockSyncMod = this.clockSamples.length >= 3 ? 24 : 4;
+        // Host in a waiting room proves foreground liveness every 75s (30 * 2.5s = 0.05 DO req);
+        // during gameplay / non-host, wake DO for NTP drift refresh only every 5 minutes (120 * 2.5s).
+        const isWaitingHost =
+          this.role === 'host' && (!this.currentRoom || this.currentRoom.status === 'waiting');
+        const clockSyncMod =
+          this.clockSamples.length < 2 ? 4 : isWaitingHost ? 30 : 120;
         if (!document.hidden && this.keepaliveTickCount % clockSyncMod === 0) {
           this.sendTimePing();
         } else {
@@ -1428,18 +2053,31 @@ export class MultiplayerManager {
     }, wait);
   }
 
-  private connectWebSocket(
+  private async connectWebSocket(
     code: string,
     role: 'host' | 'guest' | 'spectator'
   ): Promise<{ ok: boolean; rejectedReason?: string }> {
+    if (typeof WebSocket === 'undefined') {
+      return { ok: false };
+    }
+    const gen = ++this.wsConnectGen;
+    const wsTicket = await this.safeGetWsTicket();
+    if (
+      gen !== this.wsConnectGen ||
+      this.manualDisconnect ||
+      this.role === 'offline' ||
+      this.roomCode !== code
+    ) {
+      return { ok: false };
+    }
     return new Promise((resolve) => {
-      if (typeof WebSocket === 'undefined') {
-        resolve({ ok: false });
-        return;
-      }
-      const wsUrl = buildWsUrl(
-        `/ws?room=${encodeURIComponent(code)}&role=${role}&cid=${encodeURIComponent(this.clientId)}`
-      );
+      const qs = new URLSearchParams({
+        room: code,
+        role,
+        cid: this.clientId,
+      });
+      if (wsTicket) qs.set('wsTicket', wsTicket);
+      const wsUrl = buildWsUrl(`/ws?${qs.toString()}`);
       let settled = false;
       const done = (val: { ok: boolean; rejectedReason?: string }) => {
         if (!settled) {
@@ -1534,12 +2172,23 @@ export class MultiplayerManager {
               }
               return;
             }
+            if (msg?.__sys === 'rtc_signal') {
+              void this.handleRtcSignal(msg);
+              return;
+            }
             if (msg?.type === 'table_state') {
               this.currentRoom = msg.room;
+              this.roomSeatCount = Array.isArray(msg.seats) ? msg.seats.length : 1;
+              this.roomSpectatorCount = Array.isArray(msg.spectators) ? msg.spectators.length : 0;
               this.wsConnectedToPeer =
-                msg.seats.length > 1 ||
+                this.roomSeatCount > 1 ||
                 Boolean(msg.spectator) ||
-                (Array.isArray(msg.spectators) && msg.spectators.length > 0);
+                this.roomSpectatorCount > 0;
+              if (this.roomSeatCount > 2) {
+                this.closeRtcFastPath();
+              } else {
+                this.maybeScheduleRtcFastPath();
+              }
             }
             if (msg?.__sys === 'room_rejected') {
               const reason = String(msg.reason || 'Bàn này đã đủ người chơi.');
@@ -1571,6 +2220,7 @@ export class MultiplayerManager {
                 detail: '',
               });
               this.events.onStatusChange(`Đã kết nối bàn ${code}`, true);
+              this.maybeScheduleRtcFastPath();
               return;
             }
             if (msg?.__sys === 'seat_left') {
@@ -1595,6 +2245,7 @@ export class MultiplayerManager {
             }
             if (msg?.__sys === 'peer_reconnecting') {
               this.wsConnectedToPeer = false;
+              this.closeRtcFastPath();
               const graceMs =
                 typeof msg.graceMs === 'number' && msg.graceMs > 1000
                   ? msg.graceMs
@@ -1654,6 +2305,7 @@ export class MultiplayerManager {
                 this.manualDisconnect = true;
                 this.clearSavedSession();
                 this.clearWsTimers();
+                this.closeRtcFastPath();
                 if (this.fallbackHeartbeatTimer !== null) {
                   window.clearInterval(this.fallbackHeartbeatTimer);
                   this.fallbackHeartbeatTimer = null;
@@ -1685,6 +2337,18 @@ export class MultiplayerManager {
               this.events.onPeerClosed(whoClosed, reason, roomClosed);
               return;
             }
+            if (
+              msg &&
+              typeof msg.type === 'string' &&
+              (msg.type === 'voice_hello' ||
+                msg.type === 'voice_bye' ||
+                msg.type === 'voice_offer' ||
+                msg.type === 'voice_answer' ||
+                msg.type === 'voice_ice')
+            ) {
+              this.events.onRoomVoice?.(msg as unknown as RoomVoiceSignalIn);
+              return;
+            }
             if (msg && typeof msg.type === 'string') {
               this.events.onPacket(msg as NetPacket);
             }
@@ -1704,6 +2368,7 @@ export class MultiplayerManager {
             this.ws = null;
             this.wsConnectedToPeer = false;
             this.pendingPingSentAt = 0;
+            this.closeRtcFastPath();
             if (!settled) done({ ok: false });
             if (!this.manualDisconnect && this.role !== 'offline' && this.roomCode) {
               this.events.onStatusChange('Đang tự động kết nối lại...', false);
@@ -1856,7 +2521,304 @@ export class MultiplayerManager {
     }
   }
 
+  private canUseRtcFastPath(): boolean {
+    return (
+      !this.manualDisconnect &&
+      (this.role === 'host' || this.role === 'guest') &&
+      this.ws !== null &&
+      this.ws.readyState === WebSocket.OPEN &&
+      this.wsConnectedToPeer &&
+      this.roomSeatCount === 2 &&
+      this.roomSpectatorCount === 0
+    );
+  }
+
+  /**
+   * True when an authenticated 1v1 WebRTC DataChannel is open with 0 spectators,
+   * offloading high-frequency avatar_state & live_balls off Cloudflare DOs (0 reqs).
+   */
+  isP2pFastPathActive(): boolean {
+    return (
+      this.canUseRtcFastPath() &&
+      this.rtcDc !== null &&
+      this.rtcDc.readyState === 'open'
+    );
+  }
+
+  private closeRtcFastPath() {
+    if (this.rtcOfferTimer !== null) {
+      window.clearTimeout(this.rtcOfferTimer);
+      this.rtcOfferTimer = null;
+    }
+    if (this.rtcDisconnectTimer !== null) {
+      window.clearTimeout(this.rtcDisconnectTimer);
+      this.rtcDisconnectTimer = null;
+    }
+    this.rtcPendingIce = [];
+    if (this.rtcDc) {
+      try {
+        this.rtcDc.onopen = null;
+        this.rtcDc.onclose = null;
+        this.rtcDc.onerror = null;
+        this.rtcDc.onmessage = null;
+        this.rtcDc.close();
+      } catch {
+        // ignore
+      }
+      this.rtcDc = null;
+    }
+    if (this.rtcPc) {
+      try {
+        this.rtcPc.onicecandidate = null;
+        this.rtcPc.ondatachannel = null;
+        this.rtcPc.oniceconnectionstatechange = null;
+        this.rtcPc.onconnectionstatechange = null;
+        this.rtcPc.close();
+      } catch {
+        // ignore
+      }
+      this.rtcPc = null;
+    }
+  }
+
+  private sendRtcSignal(payload: {
+    sigType: 'offer' | 'answer' | 'ice' | 'reset';
+    gen: number;
+    sdp?: string;
+    candidate?: RTCIceCandidateInit;
+  }) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(JSON.stringify({ __sys: 'rtc_signal', ...payload }));
+    } catch {
+      // ignore; GameRoom WS continues serving realtime packets seamlessly
+    }
+  }
+
+  private maybeScheduleRtcFastPath() {
+    if (this.role !== 'host') return;
+    if (typeof RTCPeerConnection === 'undefined') return;
+    if (!this.canUseRtcFastPath()) return;
+    if (this.rtcPc || this.rtcOfferTimer !== null) return;
+    this.rtcOfferTimer = window.setTimeout(() => {
+      this.rtcOfferTimer = null;
+      if (this.role !== 'host' || !this.canUseRtcFastPath() || this.rtcPc) return;
+      void this.startRtcOffer();
+    }, 350);
+  }
+
+  private createRtcPeerConnection(gen: number): RTCPeerConnection {
+    const pc = new RTCPeerConnection({
+      iceServers: [
+        {
+          urls: [
+            'stun:stun.l.google.com:19302',
+            'stun:stun1.l.google.com:19302',
+            'stun:stun.cloudflare.com:3478',
+          ],
+        },
+      ],
+    });
+    pc.onicecandidate = (ev) => {
+      if (this.rtcPc !== pc || this.rtcGen !== gen) return;
+      if (ev.candidate) {
+        this.sendRtcSignal({
+          sigType: 'ice',
+          gen,
+          candidate: ev.candidate.toJSON(),
+        });
+      }
+    };
+    const handleState = () => {
+      if (this.rtcPc !== pc || this.rtcGen !== gen) return;
+      const ice = pc.iceConnectionState;
+      const conn = pc.connectionState;
+      if (ice === 'failed' || ice === 'closed' || conn === 'failed' || conn === 'closed') {
+        this.closeRtcFastPath();
+        return;
+      }
+      if (ice === 'disconnected' || conn === 'disconnected') {
+        if (this.rtcDisconnectTimer === null) {
+          this.rtcDisconnectTimer = window.setTimeout(() => {
+            this.rtcDisconnectTimer = null;
+            if (
+              this.rtcPc === pc &&
+              (pc.iceConnectionState === 'disconnected' || pc.connectionState === 'disconnected')
+            ) {
+              this.closeRtcFastPath();
+            }
+          }, 4000);
+        }
+      } else if (this.rtcDisconnectTimer !== null) {
+        window.clearTimeout(this.rtcDisconnectTimer);
+        this.rtcDisconnectTimer = null;
+      }
+    };
+    pc.oniceconnectionstatechange = handleState;
+    pc.onconnectionstatechange = handleState;
+    return pc;
+  }
+
+  private bindRtcChannel(dc: RTCDataChannel, gen: number) {
+    if (this.rtcGen !== gen) {
+      try {
+        dc.close();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    this.rtcDc = dc;
+    dc.onmessage = (ev) => {
+      if (this.rtcDc !== dc || typeof ev.data !== 'string' || ev.data.length > 65_536) return;
+      try {
+        const pkt = JSON.parse(ev.data) as NetPacket;
+        // Strict allowlist: ONLY ephemeral high-frequency telemetry may arrive over P2P.
+        // Authoritative turn/rule packets always stay verified through GameRoom WS.
+        if (pkt?.type === 'avatar_state' && pkt.state) {
+          pkt.senderSeat = this.role === 'host' ? 1 : 0;
+          this.events.onPacket(pkt);
+        } else if (pkt?.type === 'live_balls' && this.role === 'guest') {
+          this.events.onPacket(pkt);
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    };
+    dc.onclose = () => {
+      if (this.rtcDc === dc) {
+        this.rtcDc = null;
+      }
+    };
+    dc.onerror = () => {
+      if (this.rtcDc === dc) {
+        this.closeRtcFastPath();
+      }
+    };
+  }
+
+  private async startRtcOffer() {
+    if (this.role !== 'host' || !this.canUseRtcFastPath() || typeof RTCPeerConnection === 'undefined') {
+      return;
+    }
+    this.closeRtcFastPath();
+    const gen = ++this.rtcGen;
+    try {
+      const pc = this.createRtcPeerConnection(gen);
+      this.rtcPc = pc;
+      const dc = pc.createDataChannel('bida-rt', { ordered: true });
+      this.bindRtcChannel(dc, gen);
+      const offer = await pc.createOffer();
+      if (this.rtcPc !== pc || this.rtcGen !== gen) return;
+      await pc.setLocalDescription(offer);
+      if (pc.localDescription?.sdp) {
+        this.sendRtcSignal({
+          sigType: 'offer',
+          gen,
+          sdp: pc.localDescription.sdp,
+        });
+      }
+    } catch {
+      this.closeRtcFastPath();
+    }
+  }
+
+  private async handleRtcSignal(msg: {
+    sigType?: string;
+    gen?: number;
+    sdp?: string;
+    candidate?: RTCIceCandidateInit;
+  }) {
+    if (typeof RTCPeerConnection === 'undefined') return;
+    if (this.role !== 'host' && this.role !== 'guest') return;
+    const sigType = msg.sigType;
+    const gen = typeof msg.gen === 'number' ? msg.gen : 0;
+
+    if (sigType === 'reset') {
+      this.closeRtcFastPath();
+      return;
+    }
+
+    if (sigType === 'offer' && this.role === 'guest' && typeof msg.sdp === 'string') {
+      if (this.roomSeatCount > 2) return;
+      this.closeRtcFastPath();
+      this.rtcGen = gen;
+      try {
+        const pc = this.createRtcPeerConnection(gen);
+        this.rtcPc = pc;
+        pc.ondatachannel = (ev) => {
+          this.bindRtcChannel(ev.channel, gen);
+        };
+        await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
+        if (this.rtcPc !== pc || this.rtcGen !== gen) return;
+        const queued = this.rtcPendingIce.splice(0, this.rtcPendingIce.length);
+        for (const c of queued) {
+          await pc.addIceCandidate(c).catch(() => {});
+        }
+        const answer = await pc.createAnswer();
+        if (this.rtcPc !== pc || this.rtcGen !== gen) return;
+        await pc.setLocalDescription(answer);
+        if (pc.localDescription?.sdp) {
+          this.sendRtcSignal({
+            sigType: 'answer',
+            gen,
+            sdp: pc.localDescription.sdp,
+          });
+        }
+      } catch {
+        this.closeRtcFastPath();
+      }
+      return;
+    }
+
+    if (sigType === 'answer' && this.role === 'host' && typeof msg.sdp === 'string') {
+      const pc = this.rtcPc;
+      if (!pc || this.rtcGen !== gen || pc.signalingState !== 'have-local-offer') return;
+      try {
+        await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+        if (this.rtcPc !== pc || this.rtcGen !== gen) return;
+        const queued = this.rtcPendingIce.splice(0, this.rtcPendingIce.length);
+        for (const c of queued) {
+          await pc.addIceCandidate(c).catch(() => {});
+        }
+      } catch {
+        this.closeRtcFastPath();
+      }
+      return;
+    }
+
+    if (sigType === 'ice' && msg.candidate && typeof msg.candidate === 'object') {
+      if (gen !== this.rtcGen) return;
+      const pc = this.rtcPc;
+      if (pc && pc.remoteDescription) {
+        await pc.addIceCandidate(msg.candidate).catch(() => {});
+      } else if (this.rtcPendingIce.length < 32) {
+        this.rtcPendingIce.push(msg.candidate);
+      }
+    }
+  }
+
   send(packet: NetPacket) {
+    // Fast-path: offload 1v1 high-frequency telemetry (avatar_state / live_balls) over direct WebRTC P2P
+    // -> 0 Cloudflare Durable Object requests while keeping GameRoom WS as instant automatic fallback!
+    if (
+      (packet.type === 'avatar_state' || packet.type === 'live_balls') &&
+      this.isP2pFastPathActive() &&
+      this.rtcDc &&
+      this.rtcDc.bufferedAmount < 65_536
+    ) {
+      try {
+        const outbound =
+          packet.type === 'avatar_state'
+            ? { ...packet, senderSeat: this.role === 'host' ? 0 : 1 }
+            : packet;
+        this.rtcDc.send(JSON.stringify(outbound));
+        return;
+      } catch {
+        this.closeRtcFastPath();
+      }
+    }
+
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.flushPendingReliablePackets();
       try {
@@ -1913,6 +2875,9 @@ export class MultiplayerManager {
     this.pendingReliablePackets = [];
     this.pendingPingSentAt = 0;
     this.clearWsTimers();
+    this.closeRtcFastPath();
+    this.roomSeatCount = 1;
+    this.roomSpectatorCount = 0;
     this.setHealth({
       kind: 'healthy',
       attempt: 0,

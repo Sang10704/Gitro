@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -235,6 +236,17 @@ function openWs(url) {
 
 async function verifyDurableObjectsSecurityAndResync(initialBalls) {
   console.log('--- [3/3] Verifying Sharded DOs, Security Locks, Brute-Force Guard & Live Match Resync ---');
+  const fs = await import('node:fs');
+  const stateDirName = `.wrangler/test-state-${Date.now()}-${process.pid}`;
+  try {
+    for (const entry of fs.readdirSync(path.join(ROOT_DIR, '.wrangler'))) {
+      if (entry.startsWith('test-state')) {
+        try {
+          fs.rmSync(path.join(ROOT_DIR, '.wrangler', entry), { recursive: true, force: true });
+        } catch {}
+      }
+    }
+  } catch {}
   const PORT = 8793;
   const BASE_HTTP = `http://127.0.0.1:${PORT}`;
   const BASE_WS = `ws://127.0.0.1:${PORT}`;
@@ -251,7 +263,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
       '--inspector-port',
       '9339',
       '--persist-to',
-      '.wrangler/test-state',
+      stateDirName,
     ],
     {
       cwd: ROOT_DIR,
@@ -269,7 +281,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
 
   try {
     let healthy = false;
-    for (let i = 0; i < 45; i++) {
+    for (let i = 0; i < 80; i++) {
       try {
         const res = await fetch(`${BASE_HTTP}/api/health`);
         if (res.ok) {
@@ -568,6 +580,43 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     hostConn.ws.removeEventListener('message', leakListener);
     assert.equal(illegalPacketLeaked, false, 'Spectator must never be allowed to shoot, place ball, or reset table');
 
+    // Verify 1v1 WebRTC signaling relay (host <-> guest only, never leaked to or spoofable by spectators)
+    let rtcLeakedToSpec = false;
+    let rtcSpoofedBySpec = false;
+    const specRtcListener = (ev) => {
+      const d = JSON.parse(String(ev.data));
+      if (d.__sys === 'rtc_signal') rtcLeakedToSpec = true;
+    };
+    const hostRtcSpoofListener = (ev) => {
+      const d = JSON.parse(String(ev.data));
+      if (d.__sys === 'rtc_signal' && d.gen === 999) rtcSpoofedBySpec = true;
+    };
+    specConn.ws.addEventListener('message', specRtcListener);
+    hostConn.ws.addEventListener('message', hostRtcSpoofListener);
+
+    const offerOnGuest = waitForWsMessage(
+      guestReloaded.ws,
+      (m) => m.__sys === 'rtc_signal' && m.sigType === 'offer' && m.gen === 1 && m.sdp === 'v=0-mock-offer',
+      3000
+    );
+    hostConn.ws.send(JSON.stringify({ __sys: 'rtc_signal', sigType: 'offer', gen: 1, sdp: 'v=0-mock-offer' }));
+    await offerOnGuest;
+
+    const answerOnHost = waitForWsMessage(
+      hostConn.ws,
+      (m) => m.__sys === 'rtc_signal' && m.sigType === 'answer' && m.gen === 1 && m.sdp === 'v=0-mock-answer',
+      3000
+    );
+    specConn.ws.send(JSON.stringify({ __sys: 'rtc_signal', sigType: 'offer', gen: 999, sdp: 'spoof' }));
+    guestReloaded.ws.send(JSON.stringify({ __sys: 'rtc_signal', sigType: 'answer', gen: 1, sdp: 'v=0-mock-answer' }));
+    await answerOnHost;
+    await new Promise((r) => setTimeout(r, 80));
+    specConn.ws.removeEventListener('message', specRtcListener);
+    hostConn.ws.removeEventListener('message', hostRtcSpoofListener);
+    assert.equal(rtcLeakedToSpec, false, 'WebRTC rtc_signal must never be leaked to spectators');
+    assert.equal(rtcSpoofedBySpec, false, 'Spectators must never be able to inject rtc_signal');
+    console.log('[PASS] WebRTC P2P Signaling Relay: host<->guest 1v1 relay verified & isolated from spectators');
+
     // Disconnecting spectator must NOT trigger peer_reconnecting or disturb the match
     let falseReconnectTriggered = false;
     const reconListener = (ev) => {
@@ -601,16 +650,90 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     await removePromise;
     console.log('[PASS] Authorized Host DELETE closed room & pushed instant lobby_remove');
 
-    // 8. Real-time Online Presence Tracking: unique uid deduplication + coalesced inMatch state push
-    const pTabA1 = await openWs(`${BASE_WS}/ws/lobby?cid=tabA1&uid=user_alpha&inMatch=0`);
-    const pTabA2 = await openWs(`${BASE_WS}/ws/lobby?cid=tabA2&uid=user_alpha&inMatch=0`);
-    const pTabB = await openWs(`${BASE_WS}/ws/lobby?cid=tabB1&uid=user_beta&inMatch=1`);
+    // 8. Real-time Online Presence Tracking: authenticated wsTicket + unique uid deduplication + spoofed ?uid rejection
+    async function solveRegChallengeHttp() {
+      const res = await fetch(`${BASE_HTTP}/api/auth/challenge`);
+      assert.equal(res.status, 200, `Expected 200 from /api/auth/challenge, got ${res.status}`);
+      const ch = await res.json();
+      assert.equal(ch.ok, true);
+      const diff = Math.max(8, Math.min(20, Math.trunc(Number(ch.difficulty) || 12)));
+      const fullBytes = Math.floor(diff / 8);
+      const remBits = diff % 8;
+      const mask = remBits > 0 ? ((0xff << (8 - remBits)) & 0xff) : 0;
+      for (let n = 0; n < 250_000; n++) {
+        const nonceStr = n.toString(36);
+        const digest = crypto.createHash('sha256').update(`${ch.prefix}:${nonceStr}`).digest();
+        let ok = true;
+        for (let i = 0; i < fullBytes; i++) {
+          if (digest[i] !== 0) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok && remBits > 0 && (digest[fullBytes] & mask) !== 0) ok = false;
+        if (ok) return { challengeToken: ch.challengeToken, challengeNonce: nonceStr };
+      }
+      throw new Error('Failed to solve reg challenge PoW');
+    }
+    async function registerWithPow(payload) {
+      const pow = await solveRegChallengeHttp();
+      return fetch(`${BASE_HTTP}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, ...pow }),
+      });
+    }
+    async function ensureTestUser(username, displayName, champion = 'braum') {
+      const reg = await registerWithPow({ username, displayName, password: 'password123', selectedChampion: champion });
+      const rj = await reg.json().catch(() => ({}));
+      if (reg.status === 200 && rj.sessionToken) return rj;
+      const login = await fetch(`${BASE_HTTP}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ loginId: username, password: 'password123' }),
+      });
+      assert.equal(login.status, 200, `Failed register/login for ${username}: reg=${reg.status} (${rj.error || ''}) login=${login.status}`);
+      return await login.json();
+    }
+    async function getWsTicket(token) {
+      const res = await fetch(`${BASE_HTTP}/api/auth/ws-ticket`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(res.status, 200);
+      const j = await res.json();
+      assert.equal(j.authenticated, true);
+      assert.ok(j.wsTicket);
+      return j.wsTicket;
+    }
+
+    const alphaAuth = await ensureTestUser('sec_alpha', 'Alpha Player', 'braum');
+    const betaAuth = await ensureTestUser('sec_beta', 'Beta Player', 'ekko');
+    const [alphaTicket, betaTicket] = await Promise.all([
+      getWsTicket(alphaAuth.sessionToken),
+      getWsTicket(betaAuth.sessionToken),
+    ]);
+
+    // Unauthenticated socket passing spoofed ?uid= must NOT be bound to victim user
+    const spoofUidTab = await openWs(`${BASE_WS}/ws/lobby?cid=spoofTab&uid=${encodeURIComponent(alphaAuth.user.id)}&inMatch=1`);
+    await new Promise((r) => setTimeout(r, 90));
+    const spoofClosed = new Promise((resolve) => spoofUidTab.ws.addEventListener('close', resolve, { once: true }));
+    spoofUidTab.ws.close();
+    await spoofClosed;
+    for (let w = 0; w < 20; w++) {
+      const hPre = await (await fetch(`${BASE_HTTP}/api/health`)).json();
+      if (hPre.online === 1) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    const pTabA1 = await openWs(`${BASE_WS}/ws/lobby?cid=tabA1&wsTicket=${encodeURIComponent(alphaTicket)}&inMatch=0`);
+    const pTabA2 = await openWs(`${BASE_WS}/ws/lobby?cid=tabA2&wsTicket=${encodeURIComponent(alphaTicket)}&inMatch=0`);
+    const pTabB = await openWs(`${BASE_WS}/ws/lobby?cid=tabB1&wsTicket=${encodeURIComponent(betaTicket)}&inMatch=1`);
     await new Promise((r) => setTimeout(r, 120));
 
     const healthRes = await fetch(`${BASE_HTTP}/api/health`);
     const healthJson = await healthRes.json();
-    // lobby.ws (1 anon) + user_alpha (deduped across 2 tabs = 1) + user_beta (1, inMatch=1) => online=3, inMatch=1
-    assert.equal(healthJson.online, 3, `Expected 3 unique online users (2 tabs of user_alpha deduped), got ${healthJson.online}`);
+    // lobby.ws (1 anon) + sec_alpha (deduped across 2 tabs = 1) + sec_beta (1, inMatch=1) => online=3, inMatch=1
+    assert.equal(healthJson.online, 3, `Expected 3 unique online users (2 tabs of sec_alpha deduped), got ${healthJson.online}`);
     assert.equal(healthJson.inMatch, 1, `Expected 1 user in match, got ${healthJson.inMatch}`);
 
     const presencePushPromise = waitForWsMessage(
@@ -618,14 +741,14 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
       (m) => m.__sys === 'presence' && m.online === 3 && m.inMatch === 2,
       5000
     );
-    pTabA1.ws.send(JSON.stringify({ __sys: 'presence_state', uid: 'user_alpha', inMatch: true }));
+    pTabA1.ws.send(JSON.stringify({ __sys: 'presence_state', uid: betaAuth.user.id, inMatch: true }));
     const pushedPresence = await presencePushPromise;
     assert.equal(pushedPresence.online, 3);
     assert.equal(pushedPresence.inMatch, 2);
     pTabA1.ws.close();
     pTabA2.ws.close();
     pTabB.ws.close();
-    console.log('[PASS] Live Lobby Presence: multi-tab uid deduplication (4 sockets -> 3 unique) & coalesced inMatch push verified');
+    console.log('[PASS] Live Lobby Presence: wsTicket auth, multi-tab uid deduplication (4 sockets -> 3 unique) & spoofed uid isolation verified');
 
     // 9. World Chat & World Room Invites: real-time menu delivery, strict inMatch isolation & anti-spam cooldowns
     const wcMenuSender = await openWs(`${BASE_WS}/ws/lobby?cid=wcSender&uid=user_wc_a&inMatch=0`);
@@ -706,6 +829,53 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(inMatchLeakedWorldMsg, false, 'Active in-match players must NEVER receive world_chat or world_invite packets');
 
+    // Megaphone broadcast (Loa lớn): delivered to non-match watcher with rankPoints & megaphone flag,
+    // blocked from in-match player, and enforced with 5-minute cooldown!
+    const megaRecvOnWatcher = waitForWsMessage(
+      wcMenuWatcher.ws,
+      (m) =>
+        m.__sys === 'world_chat' &&
+        m.megaphone === true &&
+        m.message?.kind === 'megaphone' &&
+        m.message?.text === 'Loa lớn tìm đối 3 băng!',
+      3000
+    );
+    const megaSelfEcho = waitForWsMessage(
+      wcMenuSender.ws,
+      (m) => m.__sys === 'world_chat' && m.self === true && m.megaphone === true && m.message?.kind === 'megaphone',
+      3000
+    );
+    wcMenuSender.ws.send(
+      JSON.stringify({ __sys: 'world_megaphone_send', sender: 'Sang', text: 'Loa lớn tìm đối 3 băng!', rankPoints: 9999 })
+    );
+    const [watcherMegaPkt] = await Promise.all([megaRecvOnWatcher, megaSelfEcho]);
+    assert.equal(watcherMegaPkt.message.rankPoints, 0, 'Unauthenticated/unverified megaphone sender must default to 0 RP');
+    assert.equal(typeof watcherChatPkt.message.seq, 'number', 'Persisted world chat message must carry SQLite seq cursor');
+
+    const megaCooldownNotice = waitForWsMessage(
+      wcMenuSender.ws,
+      (m) => m.__sys === 'world_notice' && typeof m.megaphoneRetryAt === 'number' && m.megaphoneRetryAt > Date.now() + 240_000,
+      2500
+    );
+    wcMenuSender.ws.send(
+      JSON.stringify({ __sys: 'world_megaphone_send', sender: 'Sang', text: 'Loa spam' })
+    );
+    await megaCooldownNotice;
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(inMatchLeakedWorldMsg, false, 'Active in-match players must NEVER receive megaphone broadcasts');
+
+    // Verify SQLite permanent archival stores ONLY world chat/megaphone (never invites) and supports cursor pagination
+    const wcPage1Res = await fetch(`${BASE_HTTP}/api/world-chat?limit=2`);
+    assert.equal(wcPage1Res.status, 200);
+    const wcPage1 = await wcPage1Res.json();
+    assert.equal(wcPage1.ok, true);
+    assert(wcPage1.messages.some((m) => m.id === watcherMegaPkt.message.id), 'Megaphone must be archived in SQLite');
+    assert(!wcPage1.messages.some((m) => m.kind === 'invite'), 'Ephemeral room invites must NEVER be persisted in SQLite');
+    const wcOlderRes = await fetch(`${BASE_HTTP}/api/world-chat?before=${watcherMegaPkt.message.seq}&limit=5`);
+    const wcOlder = await wcOlderRes.json();
+    assert.equal(wcOlder.ok, true);
+    assert(wcOlder.messages.some((m) => m.id === watcherChatPkt.message.id), 'Cursor pagination before=<seq> must fetch prior world chat messages');
+
     // Returning from match to main menu (`inMatch: true -> false`) receives world_chat_history in 1 push (0 HTTP requests)
     const historyOnReturn = waitForWsMessage(
       wcInMatchPlayer.ws,
@@ -716,38 +886,503 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     const histPkt = await historyOnReturn;
     assert.ok(histPkt.messages.some((m) => m.kind === 'invite' && m.invite?.code === 'INV999'));
 
+    // Fresh /ws/lobby connect automatically receives persisted world chat messages cleanly
+    const wcFreshReconnect = await openWs(`${BASE_WS}/ws/lobby?uid=user_wc_fresh`);
+    let freshSnap = wcFreshReconnect.messages.find((m) => m.__sys === 'lobby_snapshot');
+    if (!freshSnap) freshSnap = await waitForWsMessage(wcFreshReconnect.ws, (m) => m.__sys === 'lobby_snapshot');
+    assert.ok(freshSnap.worldChat.some((m) => m.id === watcherChatPkt.message.id), 'Fresh lobby connect must receive persisted world chat history');
+    wcFreshReconnect.ws.close();
+
     wcMenuSender.ws.close();
     wcMenuWatcher.ws.close();
     wcInMatchPlayer.ws.close();
     console.log('[PASS] World Chat & Room Invites: instant menu relay, 0-packet in-match isolation, anti-spam & history sync verified');
 
-    // 10. Admin "Cần Thơ" Ownership Protection: once registered, no second account can spoof "Cần Thơ"
+    // 10. Sole Admin ("Cần Thơ" / @sang_107) Ownership, Online Visibility & Account Management
     const suffix = Date.now().toString(36).slice(-4);
-    const adminReg = await fetch(`${BASE_HTTP}/api/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        username: `adm_${suffix}`,
-        displayName: 'Cần Thơ',
-        password: 'password123',
-        selectedChampion: 'spiderman',
-      }),
+    const imposterReg = await registerWithPow({
+      username: `imp_${suffix}`,
+      displayName: 'Cần Thơ',
+      password: 'password123',
+      selectedChampion: 'braum',
     });
-    // Either 200 (newly claimed in local test DB) or 409 (already claimed in persisted local test DB)
-    assert.ok(adminReg.status === 200 || adminReg.status === 409);
+    assert.equal(imposterReg.status, 409, 'Non-sang_107 account attempting to claim Cần Thơ must be rejected with 409');
 
-    const imposterReg = await fetch(`${BASE_HTTP}/api/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+    // Create a normal player account
+    const playerUsername = `ply_${suffix}`;
+    const playerRegRes = await registerWithPow({
+      username: playerUsername,
+      displayName: `Player ${suffix}`,
+      password: 'password123',
+      selectedChampion: 'ekko',
+    });
+    assert.equal(playerRegRes.status, 200);
+    const playerRegJson = await playerRegRes.json();
+    assert.equal(playerRegJson.user.isAdmin, false, 'Regular player must not be admin');
+
+    // Non-admin must receive 403 on /api/admin/overview and 409 trying to rename to Cần Thơ
+    const nonAdminOverview = await fetch(`${BASE_HTTP}/api/admin/overview`, {
+      headers: { Authorization: `Bearer ${playerRegJson.sessionToken}` },
+    });
+    assert.equal(nonAdminOverview.status, 403, 'Non-admin must receive 403 on /api/admin/overview');
+
+    const spoofRename = await fetch(`${BASE_HTTP}/api/profile`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${playerRegJson.sessionToken}`,
+      },
+      body: JSON.stringify({ displayName: 'Cần Thơ' }),
+    });
+    assert.equal(spoofRename.status, 409, 'Non-sang_107 account must be blocked from renaming to Cần Thơ');
+
+    // Register or login sole admin sang_107 (Cần Thơ)
+    let adminToken = '';
+    let adminId = '';
+    const soleReg = await registerWithPow({
+      username: 'sang_107',
+      displayName: 'Cần Thơ',
+      password: 'adminPassword107',
+      selectedChampion: 'spiderman',
+    });
+    if (soleReg.status === 200) {
+      const j = await soleReg.json();
+      adminToken = j.sessionToken;
+      adminId = j.user.id;
+      assert.equal(j.user.isAdmin, true, 'sang_107 must have isAdmin=true');
+    } else {
+      const soleLogin = await fetch(`${BASE_HTTP}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ loginId: 'sang_107', password: 'adminPassword107' }),
+      });
+      assert.equal(soleLogin.status, 200, 'Sole admin sang_107 login must succeed in test DB');
+      const j = await soleLogin.json();
+      adminToken = j.sessionToken;
+      adminId = j.user.id;
+      assert.equal(j.user.isAdmin, true, 'sang_107 must have isAdmin=true');
+    }
+
+    // Player connects to /ws/lobby via verified wsTicket -> Admin overview shows online & inMatch + auditLogs
+    const playerTicket = await getWsTicket(playerRegJson.sessionToken);
+    const playerLobby = await openWs(`${BASE_WS}/ws/lobby?cid=plyTab1&wsTicket=${encodeURIComponent(playerTicket)}&inMatch=1`);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const overviewRes = await fetch(`${BASE_HTTP}/api/admin/overview`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(overviewRes.status, 200);
+    const overviewJson = await overviewRes.json();
+    assert.ok(Array.isArray(overviewJson.auditLogs), 'Admin overview must expose auditLogs array');
+    const foundPlayer = overviewJson.users.find((u) => u.id === playerRegJson.user.id);
+    assert.ok(foundPlayer, 'Admin overview must list registered player');
+    assert.equal(foundPlayer.online, true, 'Admin overview must show player as online');
+    assert.equal(foundPlayer.inMatch, true, 'Admin overview must show player as inMatch');
+    assert.equal(foundPlayer.tabs, 1);
+
+    // Admin bans player -> live WS receives account_revoked & login returns 403
+    const revokedPromise = waitForWsMessage(
+      playerLobby.ws,
+      (m) => m.__sys === 'account_revoked',
+      3000
+    );
+    const banRes = await fetch(`${BASE_HTTP}/api/admin/users/${encodeURIComponent(playerRegJson.user.id)}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
       body: JSON.stringify({
-        username: `imp_${suffix}`,
-        displayName: 'Cần Thơ',
-        password: 'password123',
-        selectedChampion: 'braum',
+        displayName: `Renamed ${suffix}`,
+        matchesPlayed: 10,
+        wins: 7,
+        highRun: 12,
+        isBanned: true,
+        banReason: 'Vi phạm thử nghiệm',
       }),
     });
-    assert.equal(imposterReg.status, 409, 'Second account attempting to claim Cần Thơ must be rejected with 409');
-    console.log('[PASS] Admin Cần Thơ Anti-Spoof Protection: second account prevented from impersonating Cần Thơ');
+    assert.equal(banRes.status, 200);
+    await revokedPromise;
+
+    const bannedLogin = await fetch(`${BASE_HTTP}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loginId: playerUsername, password: 'password123' }),
+    });
+    assert.equal(bannedLogin.status, 403, 'Banned user must be rejected with 403 on login');
+
+    // Admin unbans & resets password -> player logs in with new password
+    const unbanRes = await fetch(`${BASE_HTTP}/api/admin/users/${encodeURIComponent(playerRegJson.user.id)}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ isBanned: false, newPassword: 'newPass456' }),
+    });
+    assert.equal(unbanRes.status, 200);
+    const newPassLogin = await fetch(`${BASE_HTTP}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ loginId: playerUsername, password: 'newPass456' }),
+    });
+    assert.equal(newPassLogin.status, 200, 'Unbanned user must log in with admin-reset password');
+
+    // Admin cannot ban or delete sole admin self (sang_107)
+    const selfDel = await fetch(`${BASE_HTTP}/api/admin/users/${encodeURIComponent(adminId)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(selfDel.status, 400, 'Sole admin must not be deletable');
+
+    // Clean up temporary test player via Admin DELETE
+    const delPlayer = await fetch(`${BASE_HTTP}/api/admin/users/${encodeURIComponent(playerRegJson.user.id)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(delPlayer.status, 200);
+    playerLobby.ws.close();
+    console.log('[PASS] Sole Admin (Cần Thơ / @sang_107): strict auth, live online visibility, edit/ban/revoke/reset/delete verified');
+
+    // 11. Anti-Zombie Room Safety: instant solo-waiting hide on abrupt disconnect, Admin force-close & active sweep
+    const z1Upsert = waitForWsMessage(
+      lobby.ws,
+      (m) => m.__sys === 'lobby_upsert' && m.room?.name === 'Solo Waiting Drop Test',
+      3000
+    );
+    const z1Res = await fetch(`${BASE_HTTP}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Client-Id': 'cidZombie1' },
+      body: JSON.stringify({
+        name: 'Solo Waiting Drop Test',
+        hostName: 'SoloHost',
+        hostChampion: 'ekko',
+        clientId: 'cidZombie1',
+        gameMode: 'pool8',
+        assistLevel: 'short',
+        targetScore: 12,
+        maxPlayers: 2,
+        isPublic: true,
+      }),
+    });
+    assert.equal(z1Res.status, 200);
+    const { room: z1Room } = await z1Res.json();
+    await z1Upsert;
+
+    const z1HostWs = await openWs(`${BASE_WS}/ws?room=${z1Room.code}&role=host&cid=cidZombie1`);
+    await new Promise((r) => setTimeout(r, 80));
+    const z1Removed = waitForWsMessage(
+      lobby.ws,
+      (m) => m.__sys === 'lobby_remove' && m.code === z1Room.code,
+      2500
+    );
+    // Abrupt host socket close (no DELETE / no leave frame) -> solo 1/2 room must vanish from lobby immediately!
+    z1HostWs.ws.close();
+    await z1Removed;
+
+    // Create a second active public room to test Admin force-close & active sweep
+    const z2Upsert = waitForWsMessage(
+      lobby.ws,
+      (m) => m.__sys === 'lobby_upsert' && m.room?.name === 'Admin Kill Switch Test',
+      3000
+    );
+    const z2Res = await fetch(`${BASE_HTTP}/api/rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Client-Id': 'cidZombie2' },
+      body: JSON.stringify({
+        name: 'Admin Kill Switch Test',
+        hostName: 'KillHost',
+        hostChampion: 'nasus',
+        clientId: 'cidZombie2',
+        gameMode: 'pool8',
+        assistLevel: 'short',
+        targetScore: 12,
+        maxPlayers: 2,
+        isPublic: true,
+      }),
+    });
+    assert.equal(z2Res.status, 200);
+    const { room: z2Room } = await z2Res.json();
+    await z2Upsert;
+    const z2HostWs = await openWs(`${BASE_WS}/ws?room=${z2Room.code}&role=host&cid=cidZombie2`);
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Unauthenticated force-close must be rejected with 401
+    const unauthKill = await fetch(`${BASE_HTTP}/api/admin/rooms/${z2Room.code}`, {
+      method: 'DELETE',
+    });
+    assert.equal(unauthKill.status, 401, 'Unauthenticated admin room delete must return 401');
+
+    // Admin active sweep preserves healthy room with connected host
+    const sweepRes = await fetch(`${BASE_HTTP}/api/admin/rooms/sweep`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(sweepRes.status, 200);
+    const sweepJson = await sweepRes.json();
+    assert.equal(sweepJson.ok, true);
+    assert(sweepJson.checked >= 1 && sweepJson.remaining >= 1, 'Sweep must preserve healthy connected room');
+
+    // Admin force-close immediately closes DO, notifies host with peer_closed, removes from lobby & returns 404
+    const z2ClosedOnHost = waitForWsMessage(
+      z2HostWs.ws,
+      (m) => m.__sys === 'peer_closed' && m.roomClosed === true,
+      3000
+    );
+    const z2RemovedFromLobby = waitForWsMessage(
+      lobby.ws,
+      (m) => m.__sys === 'lobby_remove' && m.code === z2Room.code,
+      3000
+    );
+    const adminKill = await fetch(`${BASE_HTTP}/api/admin/rooms/${z2Room.code}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(adminKill.status, 200);
+    await Promise.all([z2ClosedOnHost, z2RemovedFromLobby]);
+
+    const deadCheck = await fetch(`${BASE_HTTP}/api/rooms/${z2Room.code}`);
+    assert.equal(deadCheck.status, 404, 'Force-closed room must return 404 immediately');
+    z2HostWs.ws.close();
+    console.log('[PASS] Anti-Zombie Room Safety: instant solo-host hide, Admin sweep & force-close kill switch verified');
+
+    // 12. Security Hardening, Anti-Buff Rank Policy, Two-Tab Leaderboard & Table Anti-Cheat
+    // 12a. Strict CORS rejection & security headers + /internal/* block
+    const evilCors = await fetch(`${BASE_HTTP}/api/auth/session`, {
+      headers: { Origin: 'https://evil-buff.example' },
+    });
+    assert.notEqual(evilCors.headers.get('access-control-allow-origin'), 'https://evil-buff.example', 'Untrusted Origin must not receive ACAO');
+    assert.equal(evilCors.headers.get('x-frame-options'), 'DENY', 'X-Frame-Options must be DENY');
+    const internalBlock = await fetch(`${BASE_HTTP}/internal/ranked-upsert`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(internalBlock.status, 403, 'External callers must be blocked from /internal/*');
+
+    // 12b. Block unverified online/ranked claims on /api/profile/match-result & prevent AI RP buffing
+    const onlineSpoof = await fetch(`${BASE_HTTP}/api/profile/match-result`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alphaAuth.sessionToken}`,
+      },
+      body: JSON.stringify({
+        matchKey: `spoof_${Date.now()}`,
+        matchMode: 'online',
+        gameMode: 'pool8',
+        won: true,
+        isRanked: true,
+        highRun: 99,
+      }),
+    });
+    assert.equal(onlineSpoof.status, 403, '/api/profile/match-result must reject online/ranked submissions with 403');
+
+    const aiWin = await fetch(`${BASE_HTTP}/api/profile/match-result`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alphaAuth.sessionToken}`,
+      },
+      body: JSON.stringify({
+        matchKey: `ai_win_${Date.now()}`,
+        matchMode: 'ai',
+        gameMode: 'pool8',
+        won: true,
+        highRun: 99,
+      }),
+    });
+    assert.equal(aiWin.status, 200);
+    const aiWinJson = await aiWin.json();
+    assert.equal(aiWinJson.user.rankPoints, 0, 'Winning AI must NEVER award rankPoints');
+    assert.equal(aiWinJson.user.rankWins, 0, 'Winning AI must NEVER increment rankWins');
+    assert.ok(aiWinJson.user.highRun <= 25, 'AI highRun must be capped at AI_MAX_HIGHRUN_CLAIM');
+
+    // 12c. Admin Rank/Coin moderation + non-admin 403 + Audit log + Two-Tab Leaderboard without PII
+    const nonAdminEdit = await fetch(`${BASE_HTTP}/api/admin/users/${encodeURIComponent(alphaAuth.user.id)}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${betaAuth.sessionToken}`,
+      },
+      body: JSON.stringify({ rankPoints: 900 }),
+    });
+    assert.equal(nonAdminEdit.status, 403, 'Non-admin must receive 403 on admin edit');
+
+    const adminGrantRes = await fetch(`${BASE_HTTP}/api/admin/users/${encodeURIComponent(alphaAuth.user.id)}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ coins: 650, rankPoints: 340, rankWins: 4, rankLosses: 1 }),
+    });
+    assert.equal(adminGrantRes.status, 200);
+    const adminGrantJson = await adminGrantRes.json();
+    assert.equal(adminGrantJson.user.rankPoints, 340);
+    assert.equal(adminGrantJson.user.coins, 650);
+
+    const lbRes = await fetch(`${BASE_HTTP}/api/leaderboard`, {
+      headers: { Authorization: `Bearer ${alphaAuth.sessionToken}` },
+    });
+    assert.equal(lbRes.status, 200);
+    const lbJson = await lbRes.json();
+    assert.equal(lbJson.ok, true);
+    assert.ok(Array.isArray(lbJson.rankEntries), 'Leaderboard must return rankEntries');
+    assert.ok(Array.isArray(lbJson.winsEntries), 'Leaderboard must return winsEntries');
+    assert.equal(lbJson.rankMe?.rankPoints, 340);
+    for (const row of [...lbJson.rankEntries, ...lbJson.winsEntries]) {
+      assert.equal(row.username, undefined, 'Leaderboard entries must never leak username PII');
+    }
+
+    const adminResetRes = await fetch(`${BASE_HTTP}/api/admin/users/${encodeURIComponent(alphaAuth.user.id)}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ resetRank: true }),
+    });
+    assert.equal(adminResetRes.status, 200);
+    const adminResetJson = await adminResetRes.json();
+    assert.equal(adminResetJson.user.rankPoints, 0);
+    assert.equal(adminResetJson.user.rankWins, 0);
+    assert.equal(adminResetJson.user.rankLosses, 0);
+
+    const overviewAfter = await fetch(`${BASE_HTTP}/api/admin/overview`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    const overviewAfterJson = await overviewAfter.json();
+    assert.ok(
+      Array.isArray(overviewAfterJson.auditLogs) && overviewAfterJson.auditLogs.length > 0,
+      'Admin actions must be logged in auditLogs'
+    );
+
+    // 12d. Room & Table anti-cheat: strip isRanked/preSeats/Cần Thơ + block invalid place_cue_ball & tampered ballsBefore
+    const spoofRoomRes = await fetch(`${BASE_HTTP}/api/rooms`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Client-Id': 'cidSecHost',
+        Authorization: `Bearer ${betaAuth.sessionToken}`,
+      },
+      body: JSON.stringify({
+        name: 'Spoofed Ranked Room',
+        hostName: 'Cần Thơ',
+        hostChampion: 'braum',
+        hostRankPoints: 9999,
+        isRanked: true,
+        preSeats: [{ name: 'A', champion: 'braum' }],
+        clientId: 'cidSecHost',
+        gameMode: 'pool8',
+        assistLevel: 'short',
+        targetScore: 12,
+        maxPlayers: 2,
+        isPublic: false,
+      }),
+    });
+    assert.equal(spoofRoomRes.status, 200);
+    const { room: secRoom } = await spoofRoomRes.json();
+    assert.notEqual(secRoom.isRanked, true, 'Client POST /api/rooms must NEVER create isRanked room');
+    assert.notEqual(secRoom.hostName, 'Cần Thơ', 'Non-admin room host cannot claim Cần Thơ');
+
+    const secHost = await openWs(`${BASE_WS}/ws?room=${secRoom.code}&role=host&cid=cidSecHost`);
+    const secGuest = await openWs(`${BASE_WS}/ws?room=${secRoom.code}&role=guest&cid=cidSecGuest`);
+    const pickedTable = waitForWsMessage(
+      secHost.ws,
+      (m) => m.type === 'table_state' && m.seats?.[1]?.ready === true,
+      3000
+    );
+    secGuest.ws.send(JSON.stringify({
+      type: 'guest_pick',
+      name: 'Cần Thơ',
+      champion: 'ekko',
+      ready: true,
+      rankPoints: 9999,
+    }));
+    const tblAfterPick = await pickedTable;
+    assert.notEqual(tblAfterPick.seats[1].name, 'Cần Thơ', 'Guest cannot spoof Cần Thơ');
+    assert.notEqual(tblAfterPick.seats[1].rankPoints, 9999, 'Guest cannot spoof rankPoints');
+    assert.notEqual(tblAfterPick.seats[1].isAdmin, true, 'Guest cannot acquire isAdmin');
+
+    const startedOnGuest = waitForWsMessage(secGuest.ws, (m) => m.type === 'start_match', 3000);
+    secHost.ws.send(JSON.stringify({
+      type: 'start_match',
+      config: { gameMode: 'pool8', matchMode: 'online', p1Champion: 'braum', p2Champion: 'ekko', p1Name: 'Beta', p2Name: 'Guest', assistLevel: 'short', targetScore: 12, aiDifficulty: 'medium', strokeStyle: 'pullRelease', autoChalk: false },
+      balls: initialBalls,
+    }));
+    await startedOnGuest;
+
+    let rogueRelayed = false;
+    secGuest.ws.addEventListener('message', (ev) => {
+      const m = JSON.parse(String(ev.data));
+      if (m.type === 'place_cue_ball' || m.type === 'take_shot') rogueRelayed = true;
+    });
+    // Cheat 1: place_cue_ball when ballInHand is false (after break placement / invalid state? wait: break shot allows breakPlacementOpen on shotCount=0; verify tampered ballsBefore & post-shot!)
+    const tamperedBalls = structuredClone(initialBalls);
+    tamperedBalls[1].pos.x += 0.35; // teleport ball #1 illegally!
+    secHost.ws.send(JSON.stringify({
+      type: 'take_shot',
+      shotId: 1,
+      strikeAtMs: Date.now() + 200,
+      shooterIndex: 0,
+      params: { aimAngle: 0, power: 0.4, tipX: 0, tipY: 0, elevationDeg: 5 },
+      ballsBefore: tamperedBalls,
+    }));
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(rogueRelayed, false, 'Tampered ballsBefore in take_shot must be rejected');
+
+    // Sync after shot 1 so breakPlacementOpen is false & ballInHand is false -> guest must be blocked from place_cue_ball
+    const afterShotBalls = structuredClone(initialBalls);
+    const syncWait = waitForWsMessage(secGuest.ws, (m) => m.type === 'sync_after_shot', 3000);
+    secHost.ws.send(JSON.stringify({
+      type: 'sync_after_shot',
+      shotId: 1,
+      totalTicks: 100,
+      balls: afterShotBalls,
+      match: {
+        gameMode: 'pool8',
+        matchMode: 'online',
+        activePlayerIndex: 1,
+        turnNumber: 2,
+        shotCount: 1,
+        ballInHand: false,
+        phase: 'aiming',
+        players: [
+          { index: 0, name: 'Beta', champion: 'braum', score: 0, fouls: 0 },
+          { index: 1, name: 'Guest', champion: 'ekko', score: 0, fouls: 0 },
+        ],
+      },
+    }));
+    await syncWait;
+
+    let invalidPlaceRelayed = false;
+    secHost.ws.addEventListener('message', (ev) => {
+      const m = JSON.parse(String(ev.data));
+      if (m.type === 'place_cue_ball') invalidPlaceRelayed = true;
+    });
+    secGuest.ws.send(JSON.stringify({ type: 'place_cue_ball', x: 0.1, z: 0.1 }));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(invalidPlaceRelayed, false, 'place_cue_ball when ballInHand=false must be blocked');
+
+    // Shot clock extend can only succeed once per seat per rack
+    let extendCount = 0;
+    secHost.ws.addEventListener('message', (ev) => {
+      const m = JSON.parse(String(ev.data));
+      if (m.type === 'shot_clock_extend') extendCount += 1;
+    });
+    secGuest.ws.send(JSON.stringify({ type: 'shot_clock_extend' }));
+    secGuest.ws.send(JSON.stringify({ type: 'shot_clock_extend' }));
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(extendCount, 1, 'shot_clock_extend must only apply once per seat per rack');
+
+    secHost.ws.close();
+    secGuest.ws.close();
+    await fetch(`${BASE_HTTP}/api/rooms/${secRoom.code}`, {
+      method: 'DELETE',
+      headers: { 'X-Client-Id': 'cidSecHost' },
+    });
+    console.log('[PASS] Security, Anti-Buff Rank, Two-Tab Leaderboard & Table Anti-Cheat suites verified');
 
     hostConn.ws.close();
     guestReloaded.ws.close();

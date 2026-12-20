@@ -1,6 +1,19 @@
 import * as table from '../server/table.mjs';
+import {
+  MAX_CONCURRENT_ACCOUNTS_PER_IP,
+  MAX_CONCURRENT_SOCKETS_PER_IP,
+  RANK_MIN_MATCH_DURATION_MS,
+  RANK_MIN_VALID_SHOTS,
+  isAllowedHttpOrigin,
+  isReservedAdminDisplayName,
+} from '../server/rankRules.mjs';
 import { DurableObject } from 'cloudflare:workers';
-import { ProfileAuthStore } from './profileAuth';
+import {
+  ProfileAuthStore,
+  type OnlinePresenceSnapshot,
+  type OnlineUserPresence,
+  type UserProfileDTO,
+} from './profileAuth';
 
 export interface Env {
   ASSETS: Fetcher;
@@ -8,6 +21,10 @@ export interface Env {
   GAME_ROOM: DurableObjectNamespace<GameRoom>;
   GOOGLE_CLIENT_ID?: string;
   AUTH_SECRET?: string;
+  ALLOWED_ORIGINS?: string;
+  TURNSTILE_SITE_KEY?: string;
+  TURNSTILE_SECRET_KEY?: string;
+  ALLOW_SAME_IP_RANK?: string;
 }
 
 export interface PublicRoomListing {
@@ -18,6 +35,7 @@ export interface PublicRoomListing {
   guestName?: string;
   guestChampion?: string;
   gameMode: string;
+  mapId?: string;
   assistLevel: string;
   targetScore: number;
   isPublic: boolean;
@@ -26,8 +44,23 @@ export interface PublicRoomListing {
   players: number;
   maxPlayers: number;
   spectators?: number;
+  isRanked?: boolean;
+  teamSize?: 1 | 2;
   createdAt: number;
   updatedAt: number;
+}
+
+interface RoomSeatRecord {
+  id: string;
+  userId?: string;
+  ipHash?: string;
+  isAdmin?: boolean;
+  name: string;
+  champion: string;
+  ready: boolean;
+  left?: boolean;
+  rankPoints?: number;
+  teamIndex?: 0 | 1;
 }
 
 interface RoomStateRecord {
@@ -35,14 +68,30 @@ interface RoomStateRecord {
   admissions?: Record<string,number>;
   verifyFailures?: Record<string, { count: number; resetAt: number }>;
   seatDisconnects?: Record<string, number>;
-  liveMatch?: unknown;
-  seats?: Array<{id:string;name:string;champion:string;ready:boolean;left?:boolean}>;
-  spectators?: Array<{id:string;publicId:string;name:string;champion:string}>;
+  liveMatch?: {
+    config?: unknown;
+    balls?: unknown;
+    match?: { highRun?: number; shotCount?: number; players?: Array<{ highRun?: number }> } | null;
+    shotCount?: number;
+    shotsBySeat?: Record<string, number>;
+    matchStartedAt?: number;
+    shotClockSec?: number;
+  } | null;
+  seats?: RoomSeatRecord[];
+  spectators?: Array<{id:string;publicId:string;name:string;champion:string;isAdmin?:boolean;userId?:string}>;
   nextSpecSeq?: number;
+  isRanked?: boolean;
+  teamSize?: 1 | 2;
+  rankSettled?: boolean;
+  casualSettled?: boolean;
+  matchNum?: number;
   code: string;
   name: string;
   hostName: string;
   hostChampion: string;
+  hostUserId?: string;
+  hostIsAdmin?: boolean;
+  hostRankPoints?: number;
   guestName: string;
   guestChampion: string;
   hostClientId: string;
@@ -50,6 +99,7 @@ interface RoomStateRecord {
   hostDisconnectedAt: number | null;
   guestDisconnectedAt: number | null;
   gameMode: string;
+  mapId?: string;
   assistLevel: string;
   targetScore: number;
   isPublic: boolean;
@@ -58,6 +108,8 @@ interface RoomStateRecord {
   players: number;
   createdAt: number;
   updatedAt: number;
+  lastActivityAt?: number;
+  lastHostAliveAt?: number;
 }
 
 interface WsMeta {
@@ -70,15 +122,23 @@ interface LobbyWsMeta {
   key: string;
   cid: string;
   uid: string;
+  ipHash?: string;
+  subnetTag?: string;
+  authenticated: boolean;
+  isAdmin: boolean;
   inMatch: boolean;
+  connectedAt?: number;
 }
 
 interface WorldChatEntry {
+  seq?: number;
   id: string;
-  kind: 'chat' | 'invite';
+  kind: 'chat' | 'invite' | 'megaphone';
   sender: string;
   text: string;
   ts: number;
+  isAdmin?: boolean;
+  rankPoints?: number;
   invite?: {
     code: string;
     roomName: string;
@@ -86,22 +146,130 @@ interface WorldChatEntry {
     players: number;
     maxPlayers: number;
     hasPassword: boolean;
+    isDuo?: boolean;
   };
 }
 
+interface RankQueueMember {
+  ws: WebSocket;
+  uid: string;
+  cid: string;
+  ipHash?: string;
+  displayName: string;
+  champion: string;
+  rankPoints: number;
+  joinedAt: number;
+}
+
+interface RankQueueUnit {
+  partyCode?: string;
+  members: RankQueueMember[];
+  joinedAt: number;
+}
+
+interface RankParty {
+  code: string;
+  members: RankQueueMember[];
+  createdAt: number;
+}
+
+interface RankTeamMemberLike {
+  uid?: string;
+  ipHash?: string;
+}
+
+function canOpposeInRank<M extends RankTeamMemberLike>(
+  teamA: M[],
+  teamB: M[],
+  allowSameIp = false
+): boolean {
+  const uidsA = new Set(teamA.map((m) => m.uid).filter(Boolean));
+  for (const m of teamB) {
+    if (m.uid && uidsA.has(m.uid)) return false;
+  }
+  if (allowSameIp) return true;
+  const netsA = new Set(
+    teamA.map((m) => String(m.ipHash || '')).filter((t) => Boolean(t && t !== 'loopback'))
+  );
+  if (netsA.size === 0) return true;
+  for (const m of teamB) {
+    const t = String(m.ipHash || '');
+    if (t && t !== 'loopback' && netsA.has(t)) return false;
+  }
+  return true;
+}
+
+function pickTeamsFor2v2<M extends RankTeamMemberLike>(
+  units: Array<{ members: M[] }>,
+  allowSameIp = false
+): { used: number[]; teamA: M[]; teamB: M[] } | null {
+  const duos: number[] = [];
+  const solos: number[] = [];
+  for (let i = 0; i < units.length; i++) {
+    if (units[i].members.length === 2) duos.push(i);
+    else if (units[i].members.length === 1) solos.push(i);
+  }
+  for (let a = 0; a < duos.length; a++) {
+    for (let b = a + 1; b < duos.length; b++) {
+      const tA = [...units[duos[a]].members];
+      const tB = [...units[duos[b]].members];
+      if (canOpposeInRank(tA, tB, allowSameIp)) {
+        return { used: [duos[a], duos[b]], teamA: tA, teamB: tB };
+      }
+    }
+  }
+  for (const d of duos) {
+    const tA = [...units[d].members];
+    for (let s1 = 0; s1 < solos.length; s1++) {
+      for (let s2 = s1 + 1; s2 < solos.length; s2++) {
+        const tB = [units[solos[s1]].members[0], units[solos[s2]].members[0]];
+        if (tB[0].uid !== tB[1].uid && canOpposeInRank(tA, tB, allowSameIp)) {
+          return { used: [d, solos[s1], solos[s2]], teamA: tA, teamB: tB };
+        }
+      }
+    }
+  }
+  if (solos.length >= 4) {
+    for (let i = 0; i < solos.length; i++) {
+      for (let j = i + 1; j < solos.length; j++) {
+        const tA = [units[solos[i]].members[0], units[solos[j]].members[0]];
+        if (tA[0].uid === tA[1].uid) continue;
+        const rem = solos.filter((_, idx) => idx !== i && idx !== j);
+        for (let k = 0; k < rem.length; k++) {
+          for (let l = k + 1; l < rem.length; l++) {
+            const tB = [units[rem[k]].members[0], units[rem[l]].members[0]];
+            if (tB[0].uid !== tB[1].uid && canOpposeInRank(tA, tB, allowSameIp)) {
+              return { used: [solos[i], solos[j], rem[k], rem[l]], teamA: tA, teamB: tB };
+            }
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
 const PRESENCE_COALESCE_MS = 3_000;
-const WORLD_CHAT_HISTORY_LIMIT = 28;
+const WORLD_CHAT_HISTORY_LIMIT = 60;
 const WORLD_CHAT_COOLDOWN_MS = 1_500;
 const WORLD_INVITE_COOLDOWN_MS = 12_000;
+const WORLD_MEGAPHONE_COOLDOWN_MS = 5 * 60_000;
 
 const ROOM_IDLE_TTL_MS = 60_000;
+const HOST_SOLO_WAITING_GRACE_MS = 15_000;
 const HOST_WAITING_GRACE_MS = 35_000;
 const HOST_PLAYING_GRACE_MS = 25_000;
 const GUEST_WAITING_GRACE_MS = 15_000;
 const GUEST_PLAYING_GRACE_MS = 25_000;
 const LOBBY_HIDE_DISCONNECTED_HOST_MS = 12_000;
-const LOBBY_ZOMBIE_TTL_MS = 15 * 60_000;
-const SQL_FLUSH_INTERVAL_MS = 60_000;
+const HOST_WAITING_LIVENESS_TTL_MS = 3 * 60_000;
+const WAITING_ROOM_MAX_IDLE_MS = 8 * 60_000;
+const HOST_PLAYING_LIVENESS_TTL_MS = 7 * 60_000;
+const PLAYING_ROOM_MAX_IDLE_MS = 15 * 60_000;
+const LOBBY_WAITING_ZOMBIE_TTL_MS = 5 * 60_000;
+const LOBBY_PLAYING_ZOMBIE_TTL_MS = 12 * 60_000;
+const LOBBY_ZOMBIE_TTL_MS = LOBBY_PLAYING_ZOMBIE_TTL_MS;
+const SQL_FLUSH_INTERVAL_MS = 300_000;
 const MAX_WS_PAYLOAD_BYTES = 65_536;
 const WS_RATE_LIMIT_PER_SEC = 90;
 const VERIFY_MAX_FAILURES = 5;
@@ -111,7 +279,82 @@ const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, X-Client-Id, Authorization',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
 };
+
+interface EdgeVerifiedResult {
+  user: UserProfileDTO | null;
+  net: {
+    netTag: string;
+    subnetTag: string;
+    banned: boolean;
+    banReason: string;
+  };
+}
+
+async function verifyCallerSessionAtEdge(
+  env: Env,
+  request: Request,
+  wsTicket = ''
+): Promise<EdgeVerifiedResult> {
+  const cookie = request.headers.get('Cookie') || '';
+  const auth = request.headers.get('Authorization') || '';
+  const cfIp = request.headers.get('CF-Connecting-IP') || '';
+  try {
+    const lobbyStub = env.LOBBY_HUB.get(env.LOBBY_HUB.idFromName('global-lobby'));
+    const verifyUrl = wsTicket
+      ? `https://lobby.internal/internal/verify-session?wsTicket=${encodeURIComponent(wsTicket)}`
+      : 'https://lobby.internal/internal/verify-session';
+    const headers = new Headers();
+    if (cookie) headers.set('Cookie', cookie);
+    if (auth) headers.set('Authorization', auth);
+    if (cfIp) headers.set('CF-Connecting-IP', cfIp);
+    const res = await lobbyStub.fetch(new Request(verifyUrl, { method: 'GET', headers }));
+    if (!res.ok) {
+      return { user: null, net: { netTag: '', subnetTag: '', banned: false, banReason: '' } };
+    }
+    const data = (await res.json()) as {
+      user?: UserProfileDTO | null;
+      net?: { netTag?: string; subnetTag?: string; banned?: boolean; banReason?: string };
+    };
+    return {
+      user: data.user || null,
+      net: {
+        netTag: String(data.net?.netTag || ''),
+        subnetTag: String(data.net?.subnetTag || ''),
+        banned: Boolean(data.net?.banned),
+        banReason: String(data.net?.banReason || ''),
+      },
+    };
+  } catch {
+    return { user: null, net: { netTag: '', subnetTag: '', banned: false, banReason: '' } };
+  }
+}
+
+function buildSanitizedForwardRequest(
+  request: Request,
+  verified: UserProfileDTO | null,
+  verifiedNet = ''
+): Request {
+  const headers = new Headers();
+  for (const [k, v] of request.headers.entries()) {
+    const lower = k.toLowerCase();
+    if (lower.startsWith('x-verified-') || lower.startsWith('x-internal-')) continue;
+    headers.set(k, v);
+  }
+  if (verifiedNet) {
+    headers.set('X-Verified-Net', verifiedNet);
+  }
+  if (verified) {
+    headers.set('X-Verified-Uid', verified.id);
+    headers.set('X-Verified-Name', encodeURIComponent(verified.displayName));
+    headers.set('X-Verified-Champ', verified.selectedChampion);
+    headers.set('X-Verified-Rp', String(verified.rankPoints));
+    headers.set('X-Verified-Admin', verified.isAdmin ? '1' : '0');
+  }
+  return new Request(request, { headers });
+}
 
 function resolveDoLocationHint(request: Request): DurableObjectLocationHint {
   const continent = (request as Request & { cf?: { continent?: string } }).cf?.continent || '';
@@ -179,67 +422,130 @@ export default {
     const url = new URL(request.url);
     const { pathname } = url;
 
+    // Never expose internal DO endpoints to public internet traffic
+    if (pathname.startsWith('/internal/')) {
+      return new Response('Forbidden', { status: 403 });
+    }
+
     if (
       request.method === 'OPTIONS' &&
       pathname.startsWith('/api/') &&
       !pathname.startsWith('/api/auth/') &&
-      !pathname.startsWith('/api/profile')
+      !pathname.startsWith('/api/profile') &&
+      !pathname.startsWith('/api/leaderboard') &&
+      !pathname.startsWith('/api/shop/') &&
+      !pathname.startsWith('/api/admin/')
     ) {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
     try {
-      // 1. Live Lobby WebSocket stream, Auth/Profile SQLite Store & Public Room Directory -> single global LobbyHub
+      // 1. Live Lobby WebSocket stream, Auth/Profile/Admin SQLite Store & Public Room Directory -> single global LobbyHub
       if (
         pathname === '/ws/lobby' ||
         pathname === '/api/health' ||
         pathname.startsWith('/api/auth/') ||
         pathname === '/api/profile' ||
         pathname.startsWith('/api/profile/') ||
+        pathname === '/api/leaderboard' ||
+        pathname === '/api/shop/unlock' ||
+        pathname.startsWith('/api/admin/') ||
+        pathname === '/api/world-chat' ||
         (pathname === '/api/rooms' && request.method === 'GET')
       ) {
         const lobbyStub = env.LOBBY_HUB.get(env.LOBBY_HUB.idFromName('global-lobby'));
         return await lobbyStub.fetch(request);
       }
 
-      // 2. Room creation -> allocate code at edge and route straight to dedicated GameRoom DO (geo-pinned to creator's region)
+      // 2. Casual Room creation -> allocate code at edge and route straight to dedicated GameRoom DO (NEVER trust client isRanked/preSeats/hostRankPoints)
       if (pathname === '/api/rooms' && request.method === 'POST') {
+        const originHdr = request.headers.get('Origin') || '';
+        if (originHdr && !isAllowedHttpOrigin(originHdr, url.origin, env.ALLOWED_ORIGINS || '')) {
+          return jsonResponse({ error: 'Origin không được phép.' }, 403);
+        }
         const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
         const code = sanitizeCode(body.code) || randomRoomCode();
         const locationHint = resolveDoLocationHint(request);
         const roomStub = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(code), { locationHint });
         const reqClientId = sanitizeStr(request.headers.get('X-Client-Id') || body.clientId, 48, '');
+        const caller = await verifyCallerSessionAtEdge(env, request);
+        if (caller.net.banned && !caller.user?.isAdmin) {
+          return jsonResponse(
+            {
+              error: caller.net.banReason
+                ? `Mạng IP của bạn đã bị chặn: ${caller.net.banReason}`
+                : 'Mạng IP của bạn đã bị quản trị viên chặn.',
+            },
+            403
+          );
+        }
+        const verified = caller.user;
+        const rawHostName = verified
+          ? verified.displayName
+          : sanitizeStr(body.hostName, 22, 'Chủ bàn');
+        const safeHostName =
+          !verified?.isAdmin && isReservedAdminDisplayName(rawHostName) ? 'Chủ bàn' : rawHostName;
+        const safePayload = {
+          ...body,
+          code,
+          isRanked: false,
+          teamSize: 1,
+          preSeats: undefined,
+          hostName: safeHostName,
+          hostUserId: verified ? verified.id : '',
+          hostIsAdmin: Boolean(verified?.isAdmin),
+          hostRankPoints: verified ? verified.rankPoints : undefined,
+        };
         return await roomStub.fetch(
-          new Request(`https://room.internal/api/rooms/${code}/upsert`, {
+          new Request(`https://room.internal/api/rooms/${code}/public-upsert`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               ...(reqClientId ? { 'X-Client-Id': reqClientId } : {}),
             },
-            body: JSON.stringify({ ...body, code }),
+            body: JSON.stringify(safePayload),
           })
         );
       }
 
-      // 3. Per-room REST actions -> route straight to dedicated GameRoom DO
+      // 3. Per-room REST actions -> route straight to dedicated GameRoom DO (strip forged internal headers)
       const roomMatch = pathname.match(/^\/api\/rooms\/([A-Za-z0-9]+)(?:\/(heartbeat|verify|close|leave))?$/);
       if (roomMatch) {
+        const originHdr = request.headers.get('Origin') || '';
+        if (
+          originHdr &&
+          request.method !== 'GET' &&
+          !isAllowedHttpOrigin(originHdr, url.origin, env.ALLOWED_ORIGINS || '')
+        ) {
+          return jsonResponse({ error: 'Origin không được phép.' }, 403);
+        }
         const code = sanitizeCode(roomMatch[1]);
         if (!code) return jsonResponse({ error: 'Invalid room code' }, 400);
         const roomStub = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(code), {
           locationHint: resolveDoLocationHint(request),
         });
-        return await roomStub.fetch(request);
+        return await roomStub.fetch(buildSanitizedForwardRequest(request, null));
       }
 
-      // 4. Per-room high-frequency WebSocket relay -> route straight to dedicated GameRoom DO
+      // 4. Per-room high-frequency WebSocket relay -> verify caller session before forwarding upgrade to GameRoom DO
       if (pathname === '/ws') {
+        const originHdr = request.headers.get('Origin') || '';
+        if (originHdr && !isAllowedHttpOrigin(originHdr, url.origin, env.ALLOWED_ORIGINS || '')) {
+          return new Response('Forbidden', { status: 403 });
+        }
         const code = sanitizeCode(url.searchParams.get('room'));
         if (!code) return new Response('Missing room', { status: 400 });
+        const wsTicket = sanitizeStr(url.searchParams.get('wsTicket'), 512, '');
+        const caller = await verifyCallerSessionAtEdge(env, request, wsTicket);
+        if (caller.net.banned && !caller.user?.isAdmin) {
+          return new Response('IP blocked', { status: 403 });
+        }
         const roomStub = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(code), {
           locationHint: resolveDoLocationHint(request),
         });
-        return await roomStub.fetch(request);
+        return await roomStub.fetch(
+          buildSanitizedForwardRequest(request, caller.user, caller.net.netTag)
+        );
       }
     } catch (err) {
       const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
@@ -261,9 +567,17 @@ export class LobbyHub extends DurableObject<Env> {
   private lastPresencePushAt = 0;
   private presenceTimerPending = false;
   private worldChatHistory: WorldChatEntry[] = [];
+  private oldestWorldSeq: number | null = null;
   private chatRateByKey = new Map<string, number>();
   private inviteRateByKey = new Map<string, number>();
+  private megaphoneRateByKey = new Map<string, number>();
   private worldMsgSeq = 0;
+  private rankQueues: {
+    '1v1': RankQueueUnit[];
+    '2v2': RankQueueUnit[];
+  } = { '1v1': [], '2v2': [] };
+  private rankParties = new Map<string, RankParty>();
+  private lobbyRateWindows = new WeakMap<WebSocket, { count: number; windowStart: number }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -295,10 +609,174 @@ export class LobbyHub extends DurableObject<Env> {
           this.ctx.storage.sql.exec('DELETE FROM lobby_listings WHERE code = ?', r.code);
         }
       }
+
+      // Permanent SQLite archive for World Chat ONLY (excludes ephemeral room invites & table chat)
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS world_chat_messages (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          kind TEXT NOT NULL DEFAULT 'chat',
+          sender TEXT NOT NULL,
+          text TEXT NOT NULL,
+          rank_points INTEGER NOT NULL DEFAULT 0,
+          is_admin INTEGER NOT NULL DEFAULT 0,
+          ts INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_world_chat_ts ON world_chat_messages(ts);
+      `);
+      const worldRows = this.ctx.storage.sql
+        .exec<{
+          seq: number;
+          id: string;
+          kind: string;
+          sender: string;
+          text: string;
+          rank_points: number;
+          is_admin: number;
+          ts: number;
+        }>(
+          `SELECT seq, id, kind, sender, text, rank_points, is_admin, ts
+           FROM world_chat_messages
+           ORDER BY seq DESC
+           LIMIT ?`,
+          WORLD_CHAT_HISTORY_LIMIT
+        )
+        .toArray();
+      worldRows.reverse();
+      this.worldChatHistory = worldRows.map((row) => ({
+        seq: row.seq,
+        id: row.id,
+        kind: row.kind === 'megaphone' ? 'megaphone' : 'chat',
+        sender: row.sender,
+        text: row.text,
+        ts: row.ts,
+        ...(row.kind === 'megaphone' ? { rankPoints: row.rank_points } : {}),
+        ...(row.is_admin ? { isAdmin: true } : {}),
+      }));
+      const minSeqRow = this.ctx.storage.sql
+        .exec<{ seq: number }>('SELECT seq FROM world_chat_messages ORDER BY seq ASC LIMIT 1')
+        .toArray()[0];
+      this.oldestWorldSeq = minSeqRow && Number.isFinite(minSeqRow.seq) ? minSeqRow.seq : null;
     });
   }
 
+  private persistWorldChatEntry(entry: WorldChatEntry) {
+    if (entry.kind !== 'chat' && entry.kind !== 'megaphone') return;
+    this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO world_chat_messages (id, kind, sender, text, rank_points, is_admin, ts)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      entry.id,
+      entry.kind,
+      entry.sender,
+      entry.text,
+      entry.rankPoints ?? 0,
+      entry.isAdmin ? 1 : 0,
+      entry.ts
+    );
+    const seqRow = this.ctx.storage.sql
+      .exec<{ seq: number }>('SELECT seq FROM world_chat_messages WHERE id = ?', entry.id)
+      .toArray()[0];
+    if (seqRow && Number.isFinite(seqRow.seq)) {
+      entry.seq = seqRow.seq;
+      if (this.oldestWorldSeq === null || seqRow.seq < this.oldestWorldSeq) {
+        this.oldestWorldSeq = seqRow.seq;
+      }
+    }
+  }
+
+  private hasOlderWorldChat(): boolean {
+    if (this.oldestWorldSeq === null) return false;
+    for (const item of this.worldChatHistory) {
+      if (typeof item.seq === 'number') {
+        return item.seq > this.oldestWorldSeq;
+      }
+    }
+    return false;
+  }
+
+  private queryWorldChatPage(beforeSeq: number | null, limit = 40): { messages: WorldChatEntry[]; hasMore: boolean } {
+    const safeLimit = Math.max(1, Math.min(60, Math.trunc(limit) || 40));
+    const rows =
+      beforeSeq !== null && Number.isFinite(beforeSeq) && beforeSeq > 0
+        ? this.ctx.storage.sql
+            .exec<{
+              seq: number;
+              id: string;
+              kind: string;
+              sender: string;
+              text: string;
+              rank_points: number;
+              is_admin: number;
+              ts: number;
+            }>(
+              `SELECT seq, id, kind, sender, text, rank_points, is_admin, ts
+               FROM world_chat_messages
+               WHERE seq < ?
+               ORDER BY seq DESC
+               LIMIT ?`,
+              beforeSeq,
+              safeLimit + 1
+            )
+            .toArray()
+        : this.ctx.storage.sql
+            .exec<{
+              seq: number;
+              id: string;
+              kind: string;
+              sender: string;
+              text: string;
+              rank_points: number;
+              is_admin: number;
+              ts: number;
+            }>(
+              `SELECT seq, id, kind, sender, text, rank_points, is_admin, ts
+               FROM world_chat_messages
+               ORDER BY seq DESC
+               LIMIT ?`,
+              safeLimit + 1
+            )
+            .toArray();
+    const hasMore = rows.length > safeLimit;
+    const sliced = hasMore ? rows.slice(0, safeLimit) : rows;
+    sliced.reverse();
+    return {
+      messages: sliced.map((row) => ({
+        seq: row.seq,
+        id: row.id,
+        kind: row.kind === 'megaphone' ? 'megaphone' : 'chat',
+        sender: row.sender,
+        text: row.text,
+        ts: row.ts,
+        ...(row.kind === 'megaphone' ? { rankPoints: row.rank_points } : {}),
+        ...(row.is_admin ? { isAdmin: true } : {}),
+      })),
+      hasMore,
+    };
+  }
+
+  private getRoomZombieTtlMs(r: PublicRoomListing): number {
+    return r.status === 'playing' ? LOBBY_PLAYING_ZOMBIE_TTL_MS : LOBBY_WAITING_ZOMBIE_TTL_MS;
+  }
+
+  private pruneExpiredRooms(broadcast = true): number {
+    const now = Date.now();
+    let removed = 0;
+    for (const [code, room] of this.roomsCache.entries()) {
+      const ttl = this.getRoomZombieTtlMs(room);
+      if (!room.isPublic || now - (room.updatedAt || room.createdAt || 0) > ttl) {
+        this.roomsCache.delete(code);
+        this.ctx.storage.sql.exec('DELETE FROM lobby_listings WHERE code = ?', code);
+        if (broadcast) {
+          this.broadcastLobbyEvent({ __sys: 'lobby_remove', code, serverTime: now });
+        }
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   private getSortedPublicRooms(modeFilter = ''): PublicRoomListing[] {
+    this.pruneExpiredRooms(true);
     const list: PublicRoomListing[] = [];
     for (const r of this.roomsCache.values()) {
       if (!r.isPublic) continue;
@@ -324,13 +802,26 @@ export class LobbyHub extends DurableObject<Env> {
     }
   }
 
-  private pushWorldEntryToMenuClients(entry: WorldChatEntry, senderWs: WebSocket) {
+  private pushWorldEntryToMenuClients(entry: WorldChatEntry, senderWs: WebSocket, opts?: { megaphone?: boolean }) {
+    if (entry.kind === 'chat' || entry.kind === 'megaphone') {
+      this.persistWorldChatEntry(entry);
+    }
     this.worldChatHistory.push(entry);
     if (this.worldChatHistory.length > WORLD_CHAT_HISTORY_LIMIT) {
       this.worldChatHistory.splice(0, this.worldChatHistory.length - WORLD_CHAT_HISTORY_LIMIT);
     }
-    const otherFrame = JSON.stringify({ __sys: 'world_chat', message: entry });
-    const selfFrame = JSON.stringify({ __sys: 'world_chat', message: entry, self: true });
+    const isMega = Boolean(opts?.megaphone);
+    const otherFrame = JSON.stringify({
+      __sys: 'world_chat',
+      message: entry,
+      ...(isMega ? { megaphone: true } : {}),
+    });
+    const selfFrame = JSON.stringify({
+      __sys: 'world_chat',
+      message: entry,
+      self: true,
+      ...(isMega ? { megaphone: true } : {}),
+    });
     for (const peer of this.ctx.getWebSockets('lobby')) {
       if (peer === senderWs) {
         try {
@@ -360,6 +851,11 @@ export class LobbyHub extends DurableObject<Env> {
     if (this.inviteRateByKey.size > 256) {
       for (const [k, ts] of this.inviteRateByKey) {
         if (now - ts > 60_000) this.inviteRateByKey.delete(k);
+      }
+    }
+    if (this.megaphoneRateByKey.size > 256) {
+      for (const [k, ts] of this.megaphoneRateByKey) {
+        if (now - ts > WORLD_MEGAPHONE_COOLDOWN_MS) this.megaphoneRateByKey.delete(k);
       }
     }
   }
@@ -432,20 +928,148 @@ export class LobbyHub extends DurableObject<Env> {
     if (this.roomsCache.size === 0) return;
     const existing = await this.ctx.storage.getAlarm();
     if (!existing || existing < Date.now() + 1_000) {
-      await this.ctx.storage.setAlarm(Date.now() + 60_000);
+      await this.ctx.storage.setAlarm(Date.now() + 180_000);
     }
   }
 
   async alarm() {
-    const now = Date.now();
-    for (const [code, room] of this.roomsCache.entries()) {
-      if (now - room.updatedAt > LOBBY_ZOMBIE_TTL_MS) {
-        this.roomsCache.delete(code);
-        this.ctx.storage.sql.exec('DELETE FROM lobby_listings WHERE code = ?', code);
-        this.broadcastLobbyEvent({ __sys: 'lobby_remove', code, serverTime: now });
+    this.pruneExpiredRooms(true);
+    await this.ensureZombieSweepAlarm();
+  }
+
+  private removeRoomFromCache(code: string) {
+    const clean = sanitizeCode(code);
+    if (!clean) return false;
+    const existed = this.roomsCache.delete(clean);
+    this.ctx.storage.sql.exec('DELETE FROM lobby_listings WHERE code = ?', clean);
+    if (existed) {
+      this.broadcastLobbyEvent({ __sys: 'lobby_remove', code: clean, serverTime: Date.now() });
+    }
+    return existed;
+  }
+
+  private async forceCloseRoom(codeRaw: string, reason = 'Quản trị viên đã đóng bàn này.') {
+    const code = sanitizeCode(codeRaw);
+    if (!code) return { ok: false, code: '' };
+    try {
+      const stub = this.env.GAME_ROOM.get(this.env.GAME_ROOM.idFromName(code));
+      await stub.fetch(`https://room.internal/internal/admin-close?code=${encodeURIComponent(code)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code, reason }),
+      });
+    } catch {
+      // ensure cache is still cleaned even if DO failed
+    }
+    this.removeRoomFromCache(code);
+    return { ok: true, code };
+  }
+
+  private async sweepStaleRooms(): Promise<{ checked: number; removed: number; remaining: number }> {
+    let removed = this.pruneExpiredRooms(true);
+    const codes = [...this.roomsCache.keys()];
+    const results = await Promise.allSettled(
+      codes.map(async (code) => {
+        const stub = this.env.GAME_ROOM.get(this.env.GAME_ROOM.idFromName(code));
+        const res = await stub.fetch(
+          `https://room.internal/internal/health-check?code=${encodeURIComponent(code)}`,
+          { method: 'POST' }
+        );
+        if (!res.ok) return { code, alive: false };
+        const data = (await res.json().catch(() => ({ alive: false }))) as { alive?: boolean };
+        return { code, alive: Boolean(data.alive) };
+      })
+    );
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
+      const code = codes[i];
+      const alive = r.status === 'fulfilled' && r.value.alive;
+      if (!alive && this.removeRoomFromCache(code)) {
+        removed += 1;
       }
     }
-    await this.ensureZombieSweepAlarm();
+    return {
+      checked: codes.length,
+      removed,
+      remaining: this.roomsCache.size,
+    };
+  }
+
+  private buildOnlinePresenceSnapshot(): OnlinePresenceSnapshot {
+    const byUid = new Map<string, OnlineUserPresence>();
+    const anonKeys = new Set<string>();
+    const allKeys = new Set<string>();
+    const matchKeys = new Set<string>();
+    let anonIdx = 0;
+
+    for (const ws of this.ctx.getWebSockets('lobby')) {
+      const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
+      const uid = meta?.uid || '';
+      const key = uid || meta?.cid || meta?.key || `anon_${++anonIdx}`;
+      allKeys.add(key);
+      if (meta?.inMatch) matchKeys.add(key);
+
+      if (uid) {
+        const cur = byUid.get(uid);
+        const connAt = typeof meta?.connectedAt === 'number' ? meta.connectedAt : null;
+        if (cur) {
+          cur.tabs += 1;
+          if (meta?.inMatch) cur.inMatch = true;
+          if (connAt !== null && (cur.connectedAt === null || connAt < cur.connectedAt)) {
+            cur.connectedAt = connAt;
+          }
+        } else {
+          byUid.set(uid, {
+            inMatch: Boolean(meta?.inMatch),
+            tabs: 1,
+            connectedAt: connAt,
+          });
+        }
+      } else {
+        anonKeys.add(key);
+      }
+    }
+
+    return {
+      byUid,
+      anonymousOnline: anonKeys.size,
+      totalOnline: allKeys.size,
+      totalInMatch: matchKeys.size,
+    };
+  }
+
+  private disconnectMatchingSockets(predicate: (meta: LobbyWsMeta) => boolean, reason: string) {
+    let closedAny = false;
+    const notice = JSON.stringify({ __sys: 'account_revoked', reason });
+    for (const ws of this.ctx.getWebSockets('lobby')) {
+      const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
+      if (!meta || !predicate(meta)) continue;
+      closedAny = true;
+      this.leaveRankParty(ws, meta.uid || undefined);
+      this.removeFromRankQueues(ws, meta.uid || undefined, false);
+      try {
+        ws.send(notice);
+        ws.close(4003, 'account_revoked');
+      } catch {
+        // ignore
+      }
+    }
+    if (closedAny) {
+      this.schedulePresenceBroadcast();
+    }
+  }
+
+  private disconnectUserSockets(userId: string, reason: string) {
+    if (!userId) return;
+    this.disconnectMatchingSockets((meta) => meta.uid === userId, reason);
+  }
+
+  private disconnectNetworkSockets(netTag: string, reason: string) {
+    if (!netTag || netTag === 'loopback') return;
+    this.disconnectMatchingSockets(
+      (meta) => meta.ipHash === netTag || meta.subnetTag === netTag,
+      reason
+    );
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -455,7 +1079,26 @@ export class LobbyHub extends DurableObject<Env> {
       return await this.profileStore.handleRequest(request, {
         authSecret: this.env.AUTH_SECRET,
         googleClientId: this.env.GOOGLE_CLIENT_ID,
+        allowedOrigins: this.env.ALLOWED_ORIGINS,
+        turnstileSiteKey: this.env.TURNSTILE_SITE_KEY,
+        turnstileSecretKey: this.env.TURNSTILE_SECRET_KEY,
+        getOnlineSnapshot: () => this.buildOnlinePresenceSnapshot(),
+        getActiveRooms: () => this.getSortedPublicRooms(),
+        disconnectUserSockets: (userId, reason) => this.disconnectUserSockets(userId, reason),
+        disconnectNetworkSockets: (netTag, reason) => this.disconnectNetworkSockets(netTag, reason),
+        forceCloseRoom: (code, reason) => this.forceCloseRoom(code, reason),
+        sweepStaleRooms: () => this.sweepStaleRooms(),
       });
+    }
+
+    if (url.pathname === '/internal/verify-session') {
+      const user = await this.profileStore.resolveWsAuthUser(request, this.env.AUTH_SECRET);
+      const clientIp = request.headers.get('CF-Connecting-IP') || '';
+      const net = await this.profileStore.inspectNetwork(clientIp, this.env.AUTH_SECRET);
+      if (user?.id && clientIp) {
+        await this.profileStore.touchUserNetwork(user.id, clientIp, this.env.AUTH_SECRET);
+      }
+      return jsonResponse({ ok: true, user, net });
     }
 
     if (url.pathname === '/internal/upsert' && request.method === 'POST') {
@@ -492,18 +1135,129 @@ export class LobbyHub extends DurableObject<Env> {
       return jsonResponse({ ok: true });
     }
 
+    if (url.pathname === '/internal/rank-settle' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as {
+        matchKey?: string;
+        earlyAborted?: boolean;
+        outcomes?: Array<{ userId: string; seat: number; won: boolean; forfeit?: boolean; highRun?: number; ipHash?: string }>;
+      };
+      const settled = this.profileStore.settleRankedMatch({
+        matchKey: String(body.matchKey || ''),
+        earlyAborted: Boolean(body.earlyAborted),
+        outcomes: Array.isArray(body.outcomes) ? body.outcomes : [],
+      });
+      return jsonResponse(settled);
+    }
+
+    if (url.pathname === '/internal/casual-settle' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as {
+        matchKey?: string;
+        durationMs?: number;
+        outcomes?: Array<{ userId: string; seat: number; won: boolean; highRun?: number }>;
+      };
+      const settled = this.profileStore.settleCasualMatch({
+        matchKey: String(body.matchKey || ''),
+        durationMs: typeof body.durationMs === 'number' ? body.durationMs : undefined,
+        outcomes: Array.isArray(body.outcomes) ? body.outcomes : [],
+      });
+      return jsonResponse(settled);
+    }
+
     if (url.pathname === '/ws/lobby') {
       if (request.headers.get('Upgrade') !== 'websocket') {
         return new Response('Expected WebSocket', { status: 426 });
       }
+      const originHdr = request.headers.get('Origin') || '';
+      if (originHdr && !isAllowedHttpOrigin(originHdr, url.origin, this.env.ALLOWED_ORIGINS || '')) {
+        return new Response('Forbidden', { status: 403 });
+      }
       const cid = sanitizeStr(url.searchParams.get('cid'), 48, '');
-      const uid = sanitizeStr(url.searchParams.get('uid'), 48, '');
+      const authUser = await this.profileStore.resolveWsAuthUser(request, this.env.AUTH_SECRET);
+      const uid = authUser ? authUser.id : '';
+      const clientIp = request.headers.get('CF-Connecting-IP') || '';
+      const net = await this.profileStore.inspectNetwork(clientIp, this.env.AUTH_SECRET);
       const inMatch = url.searchParams.get('inMatch') === '1';
       const key = uid || cid || `s_${randomRoomCode()}_${Date.now().toString(36)}`;
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
+
+      if ((net.banned && !authUser?.isAdmin) || (uid && this.profileStore.isUserBanned(uid))) {
+        this.ctx.acceptWebSocket(server);
+        try {
+          server.send(
+            JSON.stringify({
+              __sys: 'account_revoked',
+              reason: net.banned
+                ? net.banReason
+                  ? `Mạng IP của bạn đã bị chặn: ${net.banReason}`
+                  : 'Mạng IP của bạn đã bị quản trị viên chặn.'
+                : 'Tài khoản của bạn đã bị quản trị viên khóa.',
+            })
+          );
+          server.close(4003, 'account_banned');
+        } catch {
+          // ignore
+        }
+        return new Response(null, { status: 101, webSocket: client });
+      }
+
+      if (!net.isLoopback) {
+        let sameNetSockets = 0;
+        const sameNetUids = new Set<string>();
+        for (const w of this.ctx.getWebSockets('lobby')) {
+          const m = (w.deserializeAttachment() as LobbyWsMeta | null) || null;
+          if (!m || m.ipHash !== net.netTag) continue;
+          sameNetSockets += 1;
+          if (m.uid) sameNetUids.add(m.uid);
+        }
+        if (sameNetSockets >= MAX_CONCURRENT_SOCKETS_PER_IP) {
+          this.ctx.acceptWebSocket(server);
+          try {
+            server.send(
+              JSON.stringify({
+                __sys: 'account_revoked',
+                reason: 'Quá nhiều kết nối đồng thời từ mạng IP này.',
+              })
+            );
+            server.close(4003, 'too_many_connections');
+          } catch {
+            // ignore
+          }
+          return new Response(null, { status: 101, webSocket: client });
+        }
+        if (uid && !authUser?.isAdmin && !sameNetUids.has(uid) && sameNetUids.size >= MAX_CONCURRENT_ACCOUNTS_PER_IP) {
+          this.ctx.acceptWebSocket(server);
+          try {
+            server.send(
+              JSON.stringify({
+                __sys: 'account_revoked',
+                reason: `Mỗi mạng IP chỉ được trực tuyến tối đa ${MAX_CONCURRENT_ACCOUNTS_PER_IP} tài khoản cùng lúc.`,
+              })
+            );
+            server.close(4003, 'too_many_accounts');
+          } catch {
+            // ignore
+          }
+          return new Response(null, { status: 101, webSocket: client });
+        }
+      }
+
+      if (uid && clientIp) {
+        await this.profileStore.touchUserNetwork(uid, clientIp, this.env.AUTH_SECRET);
+      }
+
       this.ctx.acceptWebSocket(server, ['lobby']);
-      server.serializeAttachment({ key, cid, uid, inMatch } satisfies LobbyWsMeta);
+      server.serializeAttachment({
+        key,
+        cid,
+        uid,
+        ipHash: net.netTag,
+        subnetTag: net.subnetTag,
+        authenticated: Boolean(authUser),
+        isAdmin: Boolean(authUser?.isAdmin),
+        inMatch,
+        connectedAt: Date.now(),
+      } satisfies LobbyWsMeta);
       const stats = this.computePresenceStats();
       try {
         server.send(
@@ -511,6 +1265,7 @@ export class LobbyHub extends DurableObject<Env> {
             __sys: 'lobby_snapshot',
             rooms: this.getSortedPublicRooms(),
             worldChat: inMatch ? [] : this.worldChatHistory,
+            hasMoreWorldChat: inMatch ? false : this.hasOlderWorldChat(),
             online: stats.online,
             inMatch: stats.inMatch,
             serverTime: Date.now(),
@@ -535,6 +1290,18 @@ export class LobbyHub extends DurableObject<Env> {
       });
     }
 
+    if (url.pathname === '/api/world-chat' && request.method === 'GET') {
+      const beforeRaw = url.searchParams.get('before');
+      const beforeSeq = beforeRaw !== null && /^\d+$/.test(beforeRaw) ? Number(beforeRaw) : null;
+      const limit = Number(url.searchParams.get('limit') || 40);
+      const page = this.queryWorldChatPage(beforeSeq, limit);
+      return jsonResponse({
+        ok: true,
+        messages: page.messages,
+        hasMore: page.hasMore,
+      });
+    }
+
     if (url.pathname === '/api/rooms' && request.method === 'GET') {
       const modeFilter = url.searchParams.get('mode') || '';
       const stats = this.computePresenceStats();
@@ -552,6 +1319,16 @@ export class LobbyHub extends DurableObject<Env> {
   webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
     const byteLen = typeof message === 'string' ? message.length : message.byteLength;
     if (byteLen > 1024) return;
+    const now = Date.now();
+    let wsRate = this.lobbyRateWindows.get(ws);
+    if (!wsRate || now - wsRate.windowStart >= 1000) {
+      wsRate = { count: 1, windowStart: now };
+      this.lobbyRateWindows.set(ws, wsRate);
+    } else {
+      wsRate.count += 1;
+      if (wsRate.count > 28) return;
+    }
+
     const text = typeof message === 'string' ? message : new TextDecoder().decode(message);
     if (text === '{"__sys":"ping"}') {
       try {
@@ -569,20 +1346,46 @@ export class LobbyHub extends DurableObject<Env> {
           key: `s_${randomRoomCode()}`,
           cid: '',
           uid: '',
+          authenticated: false,
+          isAdmin: false,
           inMatch: false,
         };
-        const nextUid =
-          parsed.uid !== undefined ? sanitizeStr(parsed.uid, 48, '') : prev.uid;
+        const nextUid = prev.authenticated ? prev.uid : '';
         const nextInMatch =
           typeof parsed.inMatch === 'boolean' ? parsed.inMatch : prev.inMatch;
         const nextKey = nextUid || prev.cid || prev.key;
         const leavingMatch = prev.inMatch && !nextInMatch;
-        if (nextKey !== prev.key || nextUid !== prev.uid || nextInMatch !== prev.inMatch) {
+        if (
+          (nextUid && this.profileStore.isUserBanned(nextUid)) ||
+          (!prev.isAdmin &&
+            prev.ipHash &&
+            prev.ipHash !== 'loopback' &&
+            this.profileStore.isNetworkBannedTags(prev.ipHash, prev.subnetTag || '').banned)
+        ) {
+          try {
+            ws.send(
+              JSON.stringify({
+                __sys: 'account_revoked',
+                reason: 'Tài khoản hoặc mạng IP của bạn đã bị quản trị viên khóa.',
+              })
+            );
+            ws.close(4003, 'account_banned');
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        if (nextKey !== prev.key || nextInMatch !== prev.inMatch) {
           ws.serializeAttachment({
             key: nextKey,
             cid: prev.cid,
             uid: nextUid,
+            ipHash: prev.ipHash,
+            subnetTag: prev.subnetTag,
+            authenticated: prev.authenticated,
+            isAdmin: prev.isAdmin,
             inMatch: nextInMatch,
+            connectedAt: prev.connectedAt || Date.now(),
           } satisfies LobbyWsMeta);
           this.schedulePresenceBroadcast();
         }
@@ -592,6 +1395,7 @@ export class LobbyHub extends DurableObject<Env> {
               JSON.stringify({
                 __sys: 'world_chat_history',
                 messages: this.worldChatHistory,
+                hasMoreWorldChat: this.hasOlderWorldChat(),
               })
             );
           } catch {
@@ -618,7 +1422,10 @@ export class LobbyHub extends DurableObject<Env> {
         }
         const textClean = sanitizeStr(parsed.text, 140, '');
         if (!textClean) return;
-        const sender = sanitizeStr(parsed.sender, 22, 'Cơ thủ');
+        const summary = meta?.authenticated && meta.uid ? this.profileStore.getUserSummaryForQueue(meta.uid) : null;
+        const rawSender = summary?.displayName || sanitizeStr(parsed.sender, 22, 'Cơ thủ');
+        const isAdmin = Boolean(meta?.isAdmin && summary?.isAdmin);
+        const sender = !isAdmin && isReservedAdminDisplayName(rawSender) ? 'Cơ thủ' : rawSender;
         this.chatRateByKey.set(rateKey, now);
         const entry: WorldChatEntry = {
           id: `wc_${now.toString(36)}_${(++this.worldMsgSeq).toString(36)}`,
@@ -626,8 +1433,342 @@ export class LobbyHub extends DurableObject<Env> {
           sender,
           text: textClean,
           ts: now,
+          ...(isAdmin ? { isAdmin: true } : {}),
         };
         this.pushWorldEntryToMenuClients(entry, ws);
+        return;
+      }
+
+      if (parsed.__sys === 'world_megaphone_send') {
+        const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
+        if (meta?.inMatch) return;
+        const rateKey = meta?.uid || meta?.cid || meta?.key || 'anon';
+        const now = Date.now();
+        this.pruneRateMaps(now);
+        const lastAt = this.megaphoneRateByKey.get(rateKey) || 0;
+        const remainMs = WORLD_MEGAPHONE_COOLDOWN_MS - (now - lastAt);
+        if (remainMs > 0) {
+          const totalSec = Math.max(1, Math.ceil(remainMs / 1000));
+          const m = Math.floor(totalSec / 60);
+          const s = totalSec % 60;
+          const waitLabel = m > 0 ? `${m} phút ${String(s).padStart(2, '0')} giây` : `${s} giây`;
+          this.sendJsonSafe(ws, {
+            __sys: 'world_notice',
+            error: `Loa lớn đang hồi: chờ ${waitLabel} (mỗi 5 phút dùng 1 lần).`,
+            megaphoneRetryAt: lastAt + WORLD_MEGAPHONE_COOLDOWN_MS,
+          });
+          return;
+        }
+        const textClean = sanitizeStr(parsed.text, 110, '');
+        if (!textClean) return;
+        const summary = meta?.authenticated && meta.uid ? this.profileStore.getUserSummaryForQueue(meta.uid) : null;
+        const rawSender = summary?.displayName || sanitizeStr(parsed.sender, 22, 'Cơ thủ');
+        const isAdmin = Boolean(meta?.isAdmin && summary?.isAdmin);
+        const sender = !isAdmin && isReservedAdminDisplayName(rawSender) ? 'Cơ thủ' : rawSender;
+        const rankPoints = summary ? summary.rankPoints : 0;
+        this.megaphoneRateByKey.set(rateKey, now);
+        const entry: WorldChatEntry = {
+          id: `wm_${now.toString(36)}_${(++this.worldMsgSeq).toString(36)}`,
+          kind: 'megaphone',
+          sender,
+          text: textClean,
+          ts: now,
+          rankPoints,
+          ...(isAdmin ? { isAdmin: true } : {}),
+        };
+        this.pushWorldEntryToMenuClients(entry, ws, { megaphone: true });
+        return;
+      }
+
+      if (parsed.__sys === 'rank_party_create') {
+        const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
+        const uid = meta?.authenticated ? meta.uid : '';
+        const cid = sanitizeStr(meta?.cid || parsed.cid, 48, '');
+        if (!uid || !cid) {
+          this.sendJsonSafe(ws, { __sys: 'rank_notice', error: 'Vui lòng đăng nhập để tạo tổ đội.' });
+          return;
+        }
+        const summary = this.profileStore.getUserSummaryForQueue(uid);
+        if (!summary) {
+          this.sendJsonSafe(ws, { __sys: 'rank_notice', error: 'Tài khoản không đủ điều kiện đấu Rank.' });
+          return;
+        }
+        const existing = this.findRankPartyBySocketOrUid(ws, uid);
+        if (existing) {
+          const self = existing.members.find((m) => m.uid === uid);
+          if (self) {
+            self.ws = ws;
+            self.cid = cid;
+            self.displayName = summary.displayName;
+            self.champion = summary.selectedChampion;
+            self.rankPoints = summary.rankPoints;
+          }
+          this.broadcastRankPartyState(existing);
+          return;
+        }
+        this.removeFromRankQueues(ws, uid);
+        let code = `D${randomRoomCode().slice(0, 5)}`;
+        while (this.rankParties.has(code)) {
+          code = `D${randomRoomCode().slice(0, 5)}`;
+        }
+        const party: RankParty = {
+          code,
+          members: [
+            {
+              ws,
+              uid: summary.id,
+              cid,
+              ipHash: meta?.ipHash || '',
+              displayName: summary.displayName,
+              champion: summary.selectedChampion,
+              rankPoints: summary.rankPoints,
+              joinedAt: Date.now(),
+            },
+          ],
+          createdAt: Date.now(),
+        };
+        this.rankParties.set(code, party);
+        this.broadcastRankPartyState(party);
+        return;
+      }
+
+      if (parsed.__sys === 'rank_party_join') {
+        const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
+        const uid = meta?.authenticated ? meta.uid : '';
+        const cid = sanitizeStr(meta?.cid || parsed.cid, 48, '');
+        const code = sanitizeCode(parsed.code);
+        if (!uid || !cid) {
+          this.sendJsonSafe(ws, { __sys: 'rank_notice', error: 'Vui lòng đăng nhập để vào tổ đội.' });
+          return;
+        }
+        if (!code) {
+          this.sendJsonSafe(ws, { __sys: 'rank_notice', error: 'Mã tổ đội không hợp lệ.' });
+          return;
+        }
+        const summary = this.profileStore.getUserSummaryForQueue(uid);
+        if (!summary) {
+          this.sendJsonSafe(ws, { __sys: 'rank_notice', error: 'Tài khoản không đủ điều kiện đấu Rank.' });
+          return;
+        }
+        const party = this.rankParties.get(code);
+        if (!party) {
+          this.sendJsonSafe(ws, { __sys: 'rank_notice', error: 'Không tìm thấy tổ đội hoặc mã đã hết hạn.' });
+          return;
+        }
+        party.members = party.members.filter((m) => m.ws.readyState === 1);
+        if (party.members.length === 0) {
+          this.rankParties.delete(code);
+          this.sendJsonSafe(ws, { __sys: 'rank_notice', error: 'Tổ đội đã giải tán.' });
+          return;
+        }
+        const alreadyIn = party.members.find((m) => m.uid === uid);
+        if (alreadyIn) {
+          alreadyIn.ws = ws;
+          alreadyIn.cid = cid;
+          alreadyIn.displayName = summary.displayName;
+          alreadyIn.champion = summary.selectedChampion;
+          alreadyIn.rankPoints = summary.rankPoints;
+          this.broadcastRankPartyState(party);
+          return;
+        }
+        if (party.members.length >= 2) {
+          this.sendJsonSafe(ws, { __sys: 'rank_notice', error: 'Tổ đội đã đủ 2 người.' });
+          return;
+        }
+        this.removePartyFromRankQueues(party.code);
+        this.leaveRankParty(ws, uid);
+        this.removeFromRankQueues(ws, uid);
+        party.members.push({
+          ws,
+          uid: summary.id,
+          cid,
+          ipHash: meta?.ipHash || '',
+          displayName: summary.displayName,
+          champion: summary.selectedChampion,
+          rankPoints: summary.rankPoints,
+          joinedAt: Date.now(),
+        });
+        this.broadcastRankPartyState(party);
+        return;
+      }
+
+      if (parsed.__sys === 'rank_party_leave') {
+        const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
+        this.leaveRankParty(ws, meta?.uid);
+        this.sendJsonSafe(ws, { __sys: 'rank_party_state', party: null });
+        return;
+      }
+
+      if (parsed.__sys === 'rank_party_kick') {
+        const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
+        const uid = meta?.authenticated ? meta.uid : '';
+        const targetUid = sanitizeStr(parsed.targetUid, 48, '');
+        if (!uid) return;
+        const party = this.findRankPartyBySocketOrUid(ws, uid);
+        if (!party || party.members[0]?.uid !== uid || !targetUid || targetUid === uid) return;
+        const idx = party.members.findIndex((m) => m.uid === targetUid);
+        if (idx <= 0) return;
+        this.removePartyFromRankQueues(party.code);
+        const [kicked] = party.members.splice(idx, 1);
+        this.sendJsonSafe(kicked.ws, { __sys: 'rank_party_state', party: null });
+        this.sendJsonSafe(kicked.ws, { __sys: 'rank_notice', error: 'Trưởng nhóm đã mời bạn rời tổ đội.' });
+        this.broadcastRankPartyState(party);
+        return;
+      }
+
+      if (parsed.__sys === 'rank_party_emote') {
+        const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
+        const party = this.findRankPartyBySocketOrUid(ws, meta?.uid);
+        if (!party) return;
+        const slot = party.members.findIndex((m) => m.ws === ws || (meta?.uid && m.uid === meta.uid));
+        const emote = sanitizeStr(parsed.emote, 24, '');
+        if (slot < 0 || !emote) return;
+        for (const m of party.members) {
+          this.sendJsonSafe(m.ws, { __sys: 'rank_party_emote', slot, emote });
+        }
+        return;
+      }
+
+      if (parsed.__sys === 'rank_party_voice') {
+        const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
+        const party = this.findRankPartyBySocketOrUid(ws, meta?.uid);
+        if (!party) return;
+        const fromSlot = party.members.findIndex((m) => m.ws === ws || (meta?.uid && m.uid === meta.uid));
+        if (fromSlot < 0) return;
+        const kind = sanitizeStr(parsed.kind, 12, '');
+        if (!['hello', 'bye', 'offer', 'answer', 'ice'].includes(kind)) return;
+        const out: Record<string, unknown> = { __sys: 'rank_party_voice', fromSlot, kind };
+        if (kind === 'hello') {
+          out.active = Boolean(parsed.active);
+        } else if (kind === 'offer' || kind === 'answer') {
+          const sdp = parsed.sdp as { type?: unknown; sdp?: unknown } | undefined;
+          if (!sdp || sdp.type !== kind || typeof sdp.sdp !== 'string' || sdp.sdp.length === 0 || sdp.sdp.length > 24_000) return;
+          out.sdp = { type: kind, sdp: sdp.sdp };
+        } else if (kind === 'ice') {
+          const cand = parsed.candidate as { candidate?: unknown; sdpMid?: unknown; sdpMLineIndex?: unknown } | undefined;
+          if (!cand || typeof cand.candidate !== 'string' || cand.candidate.length > 2048) return;
+          out.candidate = {
+            candidate: cand.candidate,
+            sdpMid: typeof cand.sdpMid === 'string' ? cand.sdpMid.slice(0, 32) : null,
+            sdpMLineIndex: typeof cand.sdpMLineIndex === 'number' ? cand.sdpMLineIndex : null,
+          };
+        }
+        for (let idx = 0; idx < party.members.length; idx++) {
+          if (idx === fromSlot) continue;
+          this.sendJsonSafe(party.members[idx].ws, out);
+        }
+        return;
+      }
+
+      if (parsed.__sys === 'rank_queue_leave') {
+        const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
+        this.removeFromRankQueues(ws, meta?.uid, true);
+        this.sendJsonSafe(ws, { __sys: 'rank_queue_state', queued: false, mode: null, queueCount: 0 });
+        return;
+      }
+
+      if (parsed.__sys === 'rank_queue_join') {
+        const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
+        const mode: '1v1' | '2v2' = parsed.mode === '2v2' ? '2v2' : '1v1';
+        const uid = meta?.authenticated ? meta.uid : '';
+        const cid = sanitizeStr(meta?.cid || parsed.cid, 48, '');
+        if (!uid || !cid) {
+          this.sendJsonSafe(ws, { __sys: 'rank_notice', error: 'Vui lòng đăng nhập để tham gia Đấu Rank.' });
+          return;
+        }
+        const summary = this.profileStore.getUserSummaryForQueue(uid);
+        if (!summary) {
+          this.sendJsonSafe(ws, { __sys: 'rank_notice', error: 'Tài khoản không đủ điều kiện đấu Rank.' });
+          return;
+        }
+
+        if (mode === '1v1') {
+          this.leaveRankParty(ws, uid);
+          this.removeFromRankQueues(ws, uid, true);
+          this.rankQueues['1v1'].push({
+            members: [
+              {
+                ws,
+                uid: summary.id,
+                cid,
+                ipHash: meta?.ipHash || '',
+                displayName: summary.displayName,
+                champion: summary.selectedChampion,
+                rankPoints: summary.rankPoints,
+                joinedAt: Date.now(),
+              },
+            ],
+            joinedAt: Date.now(),
+          });
+          this.pruneDisconnectedRankQueue('1v1');
+          if (this.countQueuedPlayers('1v1') >= 2) {
+            void this.tryFormRankMatch('1v1');
+          } else {
+            this.broadcastRankQueueCount('1v1');
+          }
+          return;
+        }
+
+        // Mode 2v2: supports both solo (1 player) and duo party (2 players on same team)
+        const party = this.findRankPartyBySocketOrUid(ws, uid);
+        if (party) {
+          party.members = party.members.filter((m) => m.ws.readyState === 1);
+          if (party.members.length === 0) {
+            this.rankParties.delete(party.code);
+          }
+        }
+
+        if (party && party.members.length === 2) {
+          if (party.members[0].uid !== uid) {
+            this.sendJsonSafe(ws, { __sys: 'rank_notice', error: 'Chờ trưởng nhóm bấm Tìm trận.' });
+            return;
+          }
+          const refreshedMembers: RankQueueMember[] = [];
+          for (const m of party.members) {
+            const fresh = this.profileStore.getUserSummaryForQueue(m.uid);
+            if (!fresh) {
+              this.sendJsonSafe(ws, { __sys: 'rank_notice', error: 'Có thành viên không đủ điều kiện đấu Rank.' });
+              return;
+            }
+            m.displayName = fresh.displayName;
+            m.champion = fresh.selectedChampion;
+            m.rankPoints = fresh.rankPoints;
+            refreshedMembers.push({ ...m, joinedAt: Date.now() });
+          }
+          this.removePartyFromRankQueues(party.code);
+          for (const m of refreshedMembers) {
+            this.removeFromRankQueues(m.ws, m.uid, false);
+          }
+          this.rankQueues['2v2'].push({
+            partyCode: party.code,
+            members: refreshedMembers,
+            joinedAt: Date.now(),
+          });
+        } else {
+          this.removeFromRankQueues(ws, uid, true);
+          this.rankQueues['2v2'].push({
+            partyCode: party?.code,
+            members: [
+              {
+                ws,
+                uid: summary.id,
+                cid,
+                ipHash: meta?.ipHash || '',
+                displayName: summary.displayName,
+                champion: summary.selectedChampion,
+                rankPoints: summary.rankPoints,
+                joinedAt: Date.now(),
+              },
+            ],
+            joinedAt: Date.now(),
+          });
+        }
+        this.pruneDisconnectedRankQueue('2v2');
+        if (this.countQueuedPlayers('2v2') >= 4) {
+          void this.tryFormRankMatch('2v2');
+        } else {
+          this.broadcastRankQueueCount('2v2');
+        }
         return;
       }
 
@@ -636,6 +1777,7 @@ export class LobbyHub extends DurableObject<Env> {
         if (meta?.inMatch) return;
         const code = sanitizeCode(parsed.code);
         if (!code) return;
+        const isDuo = Boolean(parsed.isDuo);
         const rateKey = meta?.uid || meta?.cid || meta?.key || code;
         const now = Date.now();
         this.pruneRateMaps(now);
@@ -658,18 +1800,25 @@ export class LobbyHub extends DurableObject<Env> {
         }
         this.inviteRateByKey.set(rateKey, now);
         this.inviteRateByKey.set(`room:${code}`, now);
-        const hostName = sanitizeStr(parsed.hostName, 22, 'Chủ bàn');
-        const roomName = sanitizeStr(parsed.roomName, 42, `Bàn #${code}`);
+        const summary =
+          meta?.authenticated && meta.uid
+            ? this.profileStore.getUserSummaryForQueue(meta.uid)
+            : null;
+        const rawHostName = summary?.displayName || sanitizeStr(parsed.hostName, 22, 'Chủ bàn');
+        const isAdmin = Boolean(meta?.isAdmin && summary?.isAdmin);
+        const hostName = !isAdmin && isReservedAdminDisplayName(rawHostName) ? 'Chủ bàn' : rawHostName;
+        const roomName = sanitizeStr(parsed.roomName, 42, isDuo ? 'Tổ đội Rank 2v2' : `Bàn #${code}`);
         const gameMode = validMode(parsed.gameMode, 'pool8');
-        const maxPlayers = Math.max(2, Math.min(4, Math.trunc(Number(parsed.maxPlayers) || 2)));
+        const maxPlayers = isDuo ? 2 : Math.max(2, Math.min(4, Math.trunc(Number(parsed.maxPlayers) || 2)));
         const players = Math.max(1, Math.min(maxPlayers, Math.trunc(Number(parsed.players) || 1)));
-        const hasPassword = Boolean(parsed.hasPassword);
+        const hasPassword = isDuo ? false : Boolean(parsed.hasPassword);
         const entry: WorldChatEntry = {
           id: `wi_${now.toString(36)}_${(++this.worldMsgSeq).toString(36)}`,
           kind: 'invite',
           sender: hostName,
-          text: `mời vào bàn ${roomName}`,
+          text: isDuo ? 'mời tổ đội Rank 2v2' : `mời vào bàn ${roomName}`,
           ts: now,
+          ...(isAdmin ? { isAdmin: true } : {}),
           invite: {
             code,
             roomName,
@@ -677,6 +1826,7 @@ export class LobbyHub extends DurableObject<Env> {
             players,
             maxPlayers,
             hasPassword,
+            ...(isDuo ? { isDuo: true } : {}),
           },
         };
         this.pushWorldEntryToMenuClients(entry, ws);
@@ -687,11 +1837,290 @@ export class LobbyHub extends DurableObject<Env> {
     }
   }
 
+  private sendJsonSafe(ws: WebSocket, payload: unknown) {
+    try {
+      if (ws.readyState === 1) ws.send(JSON.stringify(payload));
+    } catch {
+      // ignore closed socket
+    }
+  }
+
+  private serializeRankParty(party: RankParty) {
+    return {
+      code: party.code,
+      members: party.members.map((m, idx) => ({
+        uid: m.uid,
+        displayName: m.displayName,
+        champion: m.champion,
+        rankPoints: m.rankPoints,
+        isLeader: idx === 0,
+      })),
+    };
+  }
+
+  private broadcastRankPartyState(party: RankParty) {
+    const payload = { __sys: 'rank_party_state', party: this.serializeRankParty(party) };
+    for (const m of party.members) {
+      this.sendJsonSafe(m.ws, payload);
+    }
+  }
+
+  private findRankPartyBySocketOrUid(ws?: WebSocket, uid?: string): RankParty | null {
+    for (const party of this.rankParties.values()) {
+      if (party.members.some((m) => (ws && m.ws === ws) || (uid && m.uid === uid))) {
+        return party;
+      }
+    }
+    return null;
+  }
+
+  private leaveRankParty(ws?: WebSocket, uid?: string) {
+    for (const [code, party] of [...this.rankParties.entries()]) {
+      const had = party.members.some((m) => (ws && m.ws === ws) || (uid && m.uid === uid));
+      if (!had) continue;
+      this.removePartyFromRankQueues(code);
+      party.members = party.members.filter(
+        (m) => (!ws || m.ws !== ws) && (!uid || m.uid !== uid) && m.ws.readyState === 1
+      );
+      if (party.members.length === 0) {
+        this.rankParties.delete(code);
+      } else {
+        this.broadcastRankPartyState(party);
+      }
+    }
+  }
+
+  private removePartyFromRankQueues(partyCode: string) {
+    if (!partyCode) return;
+    const prev = this.rankQueues['2v2'];
+    const removed: RankQueueUnit[] = [];
+    this.rankQueues['2v2'] = prev.filter((u) => {
+      if (u.partyCode === partyCode) {
+        removed.push(u);
+        return false;
+      }
+      return true;
+    });
+    if (removed.length > 0) {
+      for (const u of removed) {
+        for (const m of u.members) {
+          this.sendJsonSafe(m.ws, { __sys: 'rank_queue_state', queued: false, mode: null, queueCount: 0 });
+        }
+      }
+      this.broadcastRankQueueCount('2v2');
+    }
+  }
+
+  private countQueuedPlayers(mode: '1v1' | '2v2'): number {
+    let total = 0;
+    for (const u of this.rankQueues[mode]) total += u.members.length;
+    return total;
+  }
+
+  private removeFromRankQueues(ws?: WebSocket, uid?: string, notifyPeers = false) {
+    for (const mode of ['1v1', '2v2'] as const) {
+      const prevCount = this.countQueuedPlayers(mode);
+      const removed: RankQueueUnit[] = [];
+      this.rankQueues[mode] = this.rankQueues[mode].filter((u) => {
+        const hit = u.members.some((m) => (ws && m.ws === ws) || (uid && m.uid === uid));
+        const allAlive = u.members.every((m) => m.ws.readyState === 1);
+        if (hit || !allAlive) {
+          removed.push(u);
+          return false;
+        }
+        return true;
+      });
+      if (notifyPeers && removed.length > 0) {
+        for (const u of removed) {
+          for (const m of u.members) {
+            if ((!ws || m.ws !== ws) && (!uid || m.uid !== uid)) {
+              this.sendJsonSafe(m.ws, { __sys: 'rank_queue_state', queued: false, mode: null, queueCount: 0 });
+            }
+          }
+        }
+      }
+      if (this.countQueuedPlayers(mode) !== prevCount) {
+        this.broadcastRankQueueCount(mode);
+      }
+    }
+  }
+
+  private pruneDisconnectedRankQueue(mode: '1v1' | '2v2') {
+    const removed: RankQueueUnit[] = [];
+    this.rankQueues[mode] = this.rankQueues[mode].filter((u) => {
+      const allAlive = u.members.every((m) => m.ws.readyState === 1);
+      if (!allAlive) {
+        removed.push(u);
+        return false;
+      }
+      return true;
+    });
+    for (const u of removed) {
+      for (const m of u.members) {
+        if (m.ws.readyState === 1) {
+          this.sendJsonSafe(m.ws, { __sys: 'rank_queue_state', queued: false, mode: null, queueCount: 0 });
+        }
+      }
+    }
+  }
+
+  private broadcastRankQueueCount(mode: '1v1' | '2v2') {
+    const q = this.rankQueues[mode];
+    const msg = JSON.stringify({
+      __sys: 'rank_queue_state',
+      queued: true,
+      mode,
+      queueCount: this.countQueuedPlayers(mode),
+      needed: mode === '2v2' ? 4 : 2,
+    });
+    for (const unit of q) {
+      for (const entry of unit.members) {
+        try {
+          entry.ws.send(msg);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private async tryFormRankMatch(mode: '1v1' | '2v2') {
+    this.pruneDisconnectedRankQueue(mode);
+    const needed = mode === '2v2' ? 4 : 2;
+    const q = this.rankQueues[mode];
+    let matchedUnits: RankQueueUnit[] = [];
+    let group: RankQueueMember[] = [];
+
+    const allowSameIp = this.env.ALLOW_SAME_IP_RANK === '1';
+    if (mode === '1v1') {
+      if (q.length < 2) {
+        this.broadcastRankQueueCount(mode);
+        return;
+      }
+      let foundPair: [number, number] | null = null;
+      for (let i = 0; i < q.length && !foundPair; i++) {
+        for (let j = i + 1; j < q.length; j++) {
+          if (canOpposeInRank(q[i].members, q[j].members, allowSameIp)) {
+            foundPair = [i, j];
+            break;
+          }
+        }
+      }
+      if (!foundPair) {
+        this.broadcastRankQueueCount(mode);
+        return;
+      }
+      const [i, j] = foundPair;
+      matchedUnits = [q[i], q[j]];
+      this.rankQueues['1v1'] = q.filter((_, idx) => idx !== i && idx !== j);
+      group = matchedUnits.map((u) => u.members[0]);
+    } else {
+      const picked = pickTeamsFor2v2(q, allowSameIp);
+      if (!picked) {
+        this.broadcastRankQueueCount(mode);
+        return;
+      }
+      const usedSet = new Set(picked.used);
+      matchedUnits = picked.used.map((idx) => q[idx]);
+      this.rankQueues['2v2'] = q.filter((_, idx) => !usedSet.has(idx));
+      // Interleave Team A (seats 0, 2) and Team B (seats 1, 3) so teamIndex = idx % 2 preserves Duo teammates!
+      group = [picked.teamA[0], picked.teamB[0], picked.teamA[1], picked.teamB[1]];
+    }
+
+    const uniqUids = new Set(group.map((g) => g.uid).filter(Boolean));
+    if (uniqUids.size < needed) {
+      this.broadcastRankQueueCount(mode);
+      return;
+    }
+
+    const code = `R${randomRoomCode().slice(0, 5)}`;
+    const teamSize: 1 | 2 = mode === '2v2' ? 2 : 1;
+    const preSeats: RoomSeatRecord[] = group.map((g, idx) => {
+      const fresh = this.profileStore.getUserSummaryForQueue(g.uid);
+      return {
+        id: g.cid,
+        userId: g.uid,
+        ipHash: g.ipHash || '',
+        isAdmin: Boolean(fresh?.isAdmin),
+        name: fresh?.displayName || g.displayName,
+        champion: fresh?.selectedChampion || g.champion,
+        ready: false,
+        rankPoints: fresh?.rankPoints ?? g.rankPoints,
+        teamIndex: teamSize === 2 ? ((idx % 2) as 0 | 1) : undefined,
+      };
+    });
+
+    try {
+      const roomStub = this.env.GAME_ROOM.get(this.env.GAME_ROOM.idFromName(code));
+      const res = await roomStub.fetch(
+        new Request(`https://room.internal/internal/ranked-upsert`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Client-Id': group[0].cid,
+          },
+          body: JSON.stringify({
+            code,
+            name: teamSize === 2 ? `Rank 2v2 #${code}` : `Rank 1v1 #${code}`,
+            hostName: preSeats[0].name,
+            hostChampion: preSeats[0].champion,
+            hostUserId: preSeats[0].userId,
+            hostIsAdmin: Boolean(preSeats[0].isAdmin),
+            maxPlayers: needed,
+            gameMode: 'pool8',
+            mapId: table.randomMap(),
+            assistLevel: 'short',
+            targetScore: 12,
+            isPublic: false,
+            isRanked: true,
+            teamSize,
+            preSeats,
+          }),
+        })
+      );
+      if (!res.ok) throw new Error('upsert_failed');
+
+      // Dissolve matched Duo parties now that their Ranked room is allocated
+      for (const u of matchedUnits) {
+        if (u.partyCode) this.rankParties.delete(u.partyCode);
+      }
+
+      const playersSummary = preSeats.map((s) => ({
+        name: s.name,
+        champion: s.champion,
+        rankPoints: s.rankPoints ?? 0,
+        teamIndex: s.teamIndex,
+        ...(s.isAdmin ? { isAdmin: true } : {}),
+      }));
+      group.forEach((g, idx) => {
+        this.sendJsonSafe(g.ws, {
+          __sys: 'rank_match_found',
+          code,
+          mode,
+          teamSize,
+          seat: idx,
+          role: idx === 0 ? 'host' : 'guest',
+          players: playersSummary,
+        });
+      });
+      this.broadcastRankQueueCount(mode);
+    } catch {
+      // Return surviving units back to front of queue if room allocation failed
+      const aliveUnits = matchedUnits.filter((u) => u.members.every((m) => m.ws.readyState === 1));
+      this.rankQueues[mode] = [...aliveUnits, ...this.rankQueues[mode]];
+      this.broadcastRankQueueCount(mode);
+    }
+  }
+
   webSocketClose(ws: WebSocket) {
+    this.leaveRankParty(ws);
+    this.removeFromRankQueues(ws, undefined, true);
     this.schedulePresenceBroadcast(ws);
   }
 
   webSocketError(ws: WebSocket) {
+    this.leaveRankParty(ws);
+    this.removeFromRankQueues(ws, undefined, true);
     this.schedulePresenceBroadcast(ws);
   }
 }
@@ -702,8 +2131,11 @@ export class LobbyHub extends DurableObject<Env> {
  */
 export class GameRoom extends DurableObject<Env> {
   private room: RoomStateRecord | null = null;
+  private destroyed = false;
   private lastSqlFlushAt = 0;
   private lobbyListed = false;
+  private lastLobbySig = '';
+  private lastLobbySyncedAt = 0;
   private wsRateWindows = new Map<WebSocket, { count: number; windowStart: number }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -716,6 +2148,9 @@ export class GameRoom extends DurableObject<Env> {
       }
       const listed = await this.ctx.storage.get<boolean>('lobby_listed');
       this.lobbyListed = Boolean(listed);
+      if (this.room && this.lobbyListed) {
+        this.lastLobbySyncedAt = this.room.updatedAt || Date.now();
+      }
     });
   }
 
@@ -726,10 +2161,10 @@ export class GameRoom extends DurableObject<Env> {
     }));
   }
 
-  private getPeerFlags() {
-    const hostSockets = this.ctx.getWebSockets('host');
-    const guestSockets = this.ctx.getWebSockets('guest');
-    const spectatorSockets = this.ctx.getWebSockets('spectator');
+  private getPeerFlags(excludeWs?: WebSocket) {
+    const hostSockets = this.ctx.getWebSockets('host').filter((s) => s !== excludeWs);
+    const guestSockets = this.ctx.getWebSockets('guest').filter((s) => s !== excludeWs);
+    const spectatorSockets = this.ctx.getWebSockets('spectator').filter((s) => s !== excludeWs);
     const hasHost = hostSockets.length > 0;
     const hasGuest = guestSockets.length > 0;
     let guestClientId = '';
@@ -761,6 +2196,7 @@ export class GameRoom extends DurableObject<Env> {
       guestName: r.guestName || undefined,
       guestChampion: r.guestChampion || undefined,
       gameMode: r.gameMode,
+      mapId: table.validMap(r.mapId),
       assistLevel: r.assistLevel,
       targetScore: r.targetScore,
       isPublic: r.isPublic,
@@ -769,9 +2205,164 @@ export class GameRoom extends DurableObject<Env> {
       players: r.seats?.length ?? effectivePlayers,
       maxPlayers: r.maxPlayers ?? 2,
       spectators: r.spectators?.length ?? 0,
+      isRanked: Boolean(r.isRanked),
+      teamSize: r.teamSize === 2 ? 2 : 1,
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,
     };
+  }
+
+  private async settleRankedOutcome(opts: {
+    winnerSeat?: number;
+    winnerTeam?: number;
+    forfeitSeat?: number;
+    earlyAborted?: boolean;
+    matchState?: { players?: Array<{ highRun?: number }>; shotCount?: number } | null;
+  }) {
+    if (!this.room?.isRanked || this.room.rankSettled || !this.room.seats?.length) return;
+    this.room.rankSettled = true;
+    await this.persistRoom(true);
+
+    const isTeam = this.room.teamSize === 2 && this.room.seats.length === 4;
+    const winTeam =
+      typeof opts.winnerTeam === 'number'
+        ? opts.winnerTeam
+        : typeof opts.winnerSeat === 'number'
+        ? this.room.seats[opts.winnerSeat]?.teamIndex ?? (opts.winnerSeat % 2)
+        : 0;
+    const shotsBySeat = this.room.liveMatch?.shotsBySeat || {};
+    const shotTotalFromMap = Object.values(shotsBySeat).reduce((s, v) => s + Math.max(0, Number(v) || 0), 0);
+    const seatsWhoShot = Object.values(shotsBySeat).filter((v) => Number(v) > 0).length;
+    const shotCount = Math.max(
+      Number(this.room.liveMatch?.shotCount ?? opts.matchState?.shotCount ?? this.room.liveMatch?.match?.shotCount ?? 0),
+      shotTotalFromMap
+    );
+    const startedAt = Number(this.room.liveMatch?.matchStartedAt) || 0;
+    const elapsedMs = startedAt > 0 ? Math.max(0, Date.now() - startedAt) : 0;
+    const tooShortOrSingleShooter =
+      shotCount < RANK_MIN_VALID_SHOTS ||
+      elapsedMs < RANK_MIN_MATCH_DURATION_MS ||
+      (seatsWhoShot < 2 && shotCount < 6);
+    const earlyAborted = Boolean(opts.earlyAborted ?? tooShortOrSingleShooter);
+
+    const outcomes = this.room.seats
+      .map((seat, idx) => {
+        if (!seat.userId) return null;
+        const won = isTeam
+          ? (seat.teamIndex ?? (idx % 2)) === winTeam
+          : idx === opts.winnerSeat;
+        const highRun = opts.matchState?.players?.[idx]?.highRun ?? 0;
+        return {
+          userId: seat.userId,
+          seat: idx,
+          won,
+          forfeit: idx === opts.forfeitSeat,
+          highRun,
+          ipHash: seat.ipHash || '',
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+    if (outcomes.length === 0) return;
+
+    try {
+      const lobbyStub = this.env.LOBBY_HUB.get(this.env.LOBBY_HUB.idFromName('global-lobby'));
+      const res = await lobbyStub.fetch('https://lobby.internal/internal/rank-settle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          matchKey: `${this.room.code}_r${this.room.matchNum || 1}`,
+          earlyAborted,
+          outcomes,
+        }),
+      });
+      if (res.ok) {
+        const settled = (await res.json()) as { results?: unknown[]; earlyAborted?: boolean };
+        if (Array.isArray(settled.results) && settled.results.length > 0) {
+          const pkt = JSON.stringify({
+            type: 'rank_settled',
+            results: settled.results,
+            earlyAborted: Boolean(settled.earlyAborted),
+          });
+          for (const ws of this.ctx.getWebSockets()) {
+            try {
+              ws.send(pkt);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore internal network error
+    }
+  }
+
+  private async settleCasualOutcome(opts: {
+    winnerSeat: number;
+    matchState?: { players?: Array<{ highRun?: number }>; shotCount?: number } | null;
+  }) {
+    if (!this.room || this.room.isRanked || this.room.casualSettled || !this.room.seats || this.room.seats.length < 2) {
+      return;
+    }
+    const shotsBySeat = this.room.liveMatch?.shotsBySeat || {};
+    const shotTotalFromMap = Object.values(shotsBySeat).reduce((s, v) => s + Math.max(0, Number(v) || 0), 0);
+    const shotCount = Math.max(
+      Number(this.room.liveMatch?.shotCount ?? opts.matchState?.shotCount ?? this.room.liveMatch?.match?.shotCount ?? 0),
+      shotTotalFromMap
+    );
+    if (shotCount < 1) return;
+    const startedAt = Number(this.room.liveMatch?.matchStartedAt) || 0;
+    const durationMs = startedAt > 0 ? Math.max(0, Date.now() - startedAt) : 0;
+    if (durationMs < 10_000 && shotCount < 3) return;
+    this.room.casualSettled = true;
+    await this.persistRoom(true);
+
+    const isTeam = this.room.teamSize === 2 && this.room.seats.length === 4;
+    const winTeam = this.room.seats[opts.winnerSeat]?.teamIndex ?? (opts.winnerSeat % 2);
+    const outcomes = this.room.seats
+      .map((seat, idx) => {
+        if (!seat.userId) return null;
+        const won = isTeam ? (seat.teamIndex ?? (idx % 2)) === winTeam : idx === opts.winnerSeat;
+        const highRun = opts.matchState?.players?.[idx]?.highRun ?? 0;
+        return {
+          userId: seat.userId,
+          seat: idx,
+          won,
+          highRun,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+    if (outcomes.length === 0) return;
+
+    try {
+      const lobbyStub = this.env.LOBBY_HUB.get(this.env.LOBBY_HUB.idFromName('global-lobby'));
+      const res = await lobbyStub.fetch('https://lobby.internal/internal/casual-settle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          matchKey: `${this.room.code}_c${this.room.matchNum || 1}`,
+          durationMs,
+          outcomes,
+        }),
+      });
+      if (res.ok) {
+        const settled = (await res.json()) as { results?: unknown[] };
+        if (Array.isArray(settled.results) && settled.results.length > 0) {
+          const pkt = JSON.stringify({ type: 'casual_settled', results: settled.results });
+          for (const ws of this.ctx.getWebSockets()) {
+            try {
+              ws.send(pkt);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore internal network error
+    }
   }
 
   private async persistRoom(force = false) {
@@ -784,26 +2375,71 @@ export class GameRoom extends DurableObject<Env> {
     }
   }
 
-  private async syncLobbyDirectory() {
-    if (!this.room) return;
+  private lobbyListingSignature(pub: PublicRoomListing): string {
+    return JSON.stringify([
+      pub.name,
+      pub.hostName,
+      pub.hostChampion,
+      pub.guestName ?? '',
+      pub.guestChampion ?? '',
+      pub.gameMode,
+      pub.assistLevel,
+      pub.targetScore,
+      pub.isPublic,
+      pub.hasPassword,
+      pub.status,
+      pub.players,
+      pub.maxPlayers,
+      pub.spectators ?? 0,
+    ]);
+  }
+
+  private async syncLobbyDirectory(force = false, excludeWs?: WebSocket) {
+    if (this.destroyed || !this.room) return;
     const stub = this.env.LOBBY_HUB.get(this.env.LOBBY_HUB.idFromName('global-lobby'));
     const now = Date.now();
-    const hostGoneTooLong =
+    const { hasHost, totalLiveCount } = this.getPeerFlags(excludeWs);
+    const soloHostGone =
+      !hasHost &&
+      this.room.status === 'waiting' &&
+      totalLiveCount === 0 &&
       this.room.hostDisconnectedAt !== null &&
-      now - this.room.hostDisconnectedAt >= LOBBY_HIDE_DISCONNECTED_HOST_MS;
+      (Boolean(excludeWs) || now - this.room.createdAt > 4_000);
+    const hostGoneTooLong =
+      soloHostGone ||
+      (this.room.hostDisconnectedAt !== null &&
+        now - this.room.hostDisconnectedAt >= LOBBY_HIDE_DISCONNECTED_HOST_MS);
 
     if (this.room.isPublic && !hostGoneTooLong) {
-      this.lobbyListed = true;
-      await this.ctx.storage.put('lobby_listed', true);
+      const pub = this.toPublic(this.room);
+      const sig = this.lobbyListingSignature(pub);
+      const refreshWindow = this.room.status === 'waiting' ? 3.5 * 60_000 : 8 * 60_000;
+      if (
+        !force &&
+        this.lobbyListed &&
+        sig === this.lastLobbySig &&
+        now - this.lastLobbySyncedAt < refreshWindow
+      ) {
+        return;
+      }
+      if (!this.lobbyListed) {
+        this.lobbyListed = true;
+        await this.ctx.storage.put('lobby_listed', true);
+      }
+      if (this.destroyed || !this.room) return;
+      this.lastLobbySig = sig;
+      this.lastLobbySyncedAt = now;
       await stub
         .fetch('https://lobby.internal/internal/upsert', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(this.toPublic(this.room)),
+          body: JSON.stringify(pub),
         })
         .catch(() => {});
     } else if (this.lobbyListed) {
       this.lobbyListed = false;
+      this.lastLobbySig = '';
+      this.lastLobbySyncedAt = 0;
       await this.ctx.storage.put('lobby_listed', false);
       await stub
         .fetch('https://lobby.internal/internal/remove', {
@@ -818,6 +2454,8 @@ export class GameRoom extends DurableObject<Env> {
   private async removeFromLobbyDirectory(code: string) {
     if (!code) return;
     this.lobbyListed = false;
+    this.lastLobbySig = '';
+    this.lastLobbySyncedAt = 0;
     const stub = this.env.LOBBY_HUB.get(this.env.LOBBY_HUB.idFromName('global-lobby'));
     await stub
       .fetch('https://lobby.internal/internal/remove', {
@@ -830,28 +2468,81 @@ export class GameRoom extends DurableObject<Env> {
 
   private voluntaryLeavers = new Set<string>();
 
-  private hasDisconnectedSeats(): boolean {
-    if (!this.room?.seatDisconnects) return false;
-    return Object.keys(this.room.seatDisconnects).length > 0;
-  }
+  private async scheduleNextAlarm(excludeWs?: WebSocket) {
+    if (this.destroyed || !this.room) return;
+    const now = Date.now();
+    const { hasHost, hasGuest, liveCount, totalLiveCount } = this.getPeerFlags(excludeWs);
+    const isWaiting = this.room.status !== 'playing';
+    let targetAt = now + (isWaiting ? 180_000 : 300_000);
 
-  private async scheduleNextAlarm() {
-    if (!this.room) return;
-    const { hasHost, hasGuest, liveCount } = this.getPeerFlags();
-    let delayMs = 120_000;
-    if (
-      !hasHost ||
-      this.room.hostDisconnectedAt !== null ||
-      (!hasGuest && this.room.guestDisconnectedAt !== null) ||
-      this.hasDisconnectedSeats() ||
-      liveCount === 0
-    ) {
-      delayMs = 5_000;
+    if (!hasHost || this.room.hostDisconnectedAt !== null) {
+      const discAt = this.room.hostDisconnectedAt ?? now;
+      const hostGrace = !isWaiting
+        ? HOST_PLAYING_GRACE_MS
+        : totalLiveCount === 0
+        ? HOST_SOLO_WAITING_GRACE_MS
+        : HOST_WAITING_GRACE_MS;
+      if (this.lobbyListed && now - discAt < LOBBY_HIDE_DISCONNECTED_HOST_MS) {
+        targetAt = Math.min(targetAt, discAt + LOBBY_HIDE_DISCONNECTED_HOST_MS + 250);
+      }
+      targetAt = Math.min(targetAt, discAt + hostGrace + 250);
+    } else {
+      const lastHostAlive = this.room.lastHostAliveAt || this.room.updatedAt || this.room.createdAt;
+      const livenessTtl = isWaiting ? HOST_WAITING_LIVENESS_TTL_MS : HOST_PLAYING_LIVENESS_TTL_MS;
+      targetAt = Math.min(targetAt, lastHostAlive + livenessTtl + 250);
     }
-    await this.ctx.storage.setAlarm(Date.now() + delayMs);
+
+    const lastAct = this.room.lastActivityAt || this.room.updatedAt || this.room.createdAt;
+    const maxIdleTtl = isWaiting ? WAITING_ROOM_MAX_IDLE_MS : PLAYING_ROOM_MAX_IDLE_MS;
+    targetAt = Math.min(targetAt, lastAct + maxIdleTtl + 250);
+
+    if (hasHost && liveCount > 0 && this.room.isPublic && this.lobbyListed) {
+      const refreshWindow = isWaiting ? 3.5 * 60_000 : 8 * 60_000;
+      const lastSync = this.lastLobbySyncedAt || this.room.updatedAt || this.room.createdAt;
+      targetAt = Math.min(targetAt, lastSync + refreshWindow + 500);
+    }
+
+    const guestGrace = !isWaiting ? GUEST_PLAYING_GRACE_MS : GUEST_WAITING_GRACE_MS;
+    if (this.room.seatDisconnects) {
+      for (const discAt of Object.values(this.room.seatDisconnects)) {
+        if (typeof discAt === 'number' && Number.isFinite(discAt)) {
+          targetAt = Math.min(targetAt, discAt + guestGrace + 250);
+        }
+      }
+    }
+    if (!hasGuest && this.room.guestDisconnectedAt !== null) {
+      targetAt = Math.min(targetAt, this.room.guestDisconnectedAt + guestGrace + 250);
+    }
+    if (liveCount === 0) {
+      targetAt = Math.min(targetAt, this.room.updatedAt + ROOM_IDLE_TTL_MS + 250);
+    }
+
+    const nextAt = Math.max(now + 1_500, targetAt);
+    const existing = await this.ctx.storage.getAlarm();
+    const tolerance = nextAt - now <= 60_000 ? 1_500 : 30_000;
+    if (
+      existing &&
+      existing > now + 500 &&
+      existing <= nextAt + tolerance &&
+      existing >= nextAt - tolerance
+    ) {
+      return;
+    }
+    await this.ctx.storage.setAlarm(nextAt);
   }
 
   private async closeRoomAndDestroy(roleWhoClosed: 'host' | 'guest' = 'host', reason?: string) {
+    this.destroyed = true;
+    if (this.room?.isRanked && this.room.status === 'playing' && !this.room.rankSettled) {
+      if (roleWhoClosed === 'host') {
+        const hostTeam = this.room.seats?.[0]?.teamIndex ?? 0;
+        const winTeam = hostTeam === 0 ? 1 : 0;
+        const oppSeat = Math.max(1, this.room.seats?.findIndex((s) => (s.teamIndex ?? 1) === winTeam && !s.left) ?? 1);
+        await this.settleRankedOutcome({ winnerSeat: oppSeat, winnerTeam: winTeam, forfeitSeat: 0 });
+      } else {
+        await this.settleRankedOutcome({ winnerSeat: 0, winnerTeam: this.room.seats?.[0]?.teamIndex ?? 0, forfeitSeat: 1 });
+      }
+    }
     const code = this.room?.code || '';
     const msg = JSON.stringify({
       __sys: 'peer_closed',
@@ -930,6 +2621,22 @@ export class GameRoom extends DurableObject<Env> {
       const activeSeats = this.room.seats!.filter((s) => !s.left);
       this.room.players = activeSeats.length;
 
+      if (this.room.isRanked && !this.room.rankSettled) {
+        const isTeam = this.room.teamSize === 2 && this.room.seats!.length === 4;
+        const departedTeam = departedSeat.teamIndex ?? (seatIdx % 2);
+        const oppTeam = departedTeam === 0 ? 1 : 0;
+        const winnerSeat = activeSeats.length > 0 ? this.room.seats!.findIndex((s) => !s.left) : 0;
+        if (!isTeam || activeSeats.filter((s) => (s.teamIndex ?? 0) === departedTeam).length === 0) {
+          await this.settleRankedOutcome({
+            winnerSeat: Math.max(0, winnerSeat),
+            winnerTeam: oppTeam,
+            forfeitSeat: seatIdx,
+          });
+          await this.closeRoomAndDestroy('guest', `${departedSeat.name} đã thoát khỏi trận Rank.`);
+          return;
+        }
+      }
+
       if (activeSeats.length <= 1) {
         await this.closeRoomAndDestroy('guest', 'Đối thủ đã rời phòng — Bàn đấu kết thúc.');
         return;
@@ -958,28 +2665,64 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   private async evaluateRoomHealth(): Promise<boolean> {
-    if (!this.room) return false;
+    if (this.destroyed || !this.room) return false;
     const now = Date.now();
-    const { hasHost, liveCount } = this.getPeerFlags();
+    const { hasHost, liveCount, totalLiveCount } = this.getPeerFlags();
+    const isWaiting = this.room.status !== 'playing';
 
     if (!hasHost) {
       if (this.room.hostDisconnectedAt === null) {
         this.room.hostDisconnectedAt = now;
         await this.persistRoom(true);
       }
-      const hostGrace =
-        this.room.status === 'playing' ? HOST_PLAYING_GRACE_MS : HOST_WAITING_GRACE_MS;
+      const hostGrace = !isWaiting
+        ? HOST_PLAYING_GRACE_MS
+        : totalLiveCount === 0
+        ? HOST_SOLO_WAITING_GRACE_MS
+        : HOST_WAITING_GRACE_MS;
       if (now - this.room.hostDisconnectedAt > hostGrace) {
         await this.closeRoomAndDestroy('host', 'Chủ phòng mất kết nối quá thời gian chờ.');
         return false;
       }
-      if (now - this.room.hostDisconnectedAt >= LOBBY_HIDE_DISCONNECTED_HOST_MS && this.lobbyListed) {
+      const soloExpiredVisibility = isWaiting && totalLiveCount === 0 && now - this.room.createdAt > 4_000;
+      if (
+        (soloExpiredVisibility || now - this.room.hostDisconnectedAt >= LOBBY_HIDE_DISCONNECTED_HOST_MS) &&
+        this.lobbyListed
+      ) {
         await this.syncLobbyDirectory();
       }
     } else if (this.room.hostDisconnectedAt !== null) {
       this.room.hostDisconnectedAt = null;
+      this.room.lastHostAliveAt = now;
       await this.persistRoom(true);
       await this.syncLobbyDirectory();
+    }
+
+    // Half-open TCP / frozen background mobile tab guard:
+    // Auto-close rooms where host stops sending real liveness heartbeats (time_ping / gameplay)
+    if (hasHost) {
+      const lastHostAlive = this.room.lastHostAliveAt || this.room.updatedAt || this.room.createdAt;
+      const livenessTtl = isWaiting ? HOST_WAITING_LIVENESS_TTL_MS : HOST_PLAYING_LIVENESS_TTL_MS;
+      if (now - lastHostAlive > livenessTtl) {
+        await this.closeRoomAndDestroy(
+          'host',
+          'Chủ phòng không còn hoạt động — Bàn đã tự động đóng.'
+        );
+        return false;
+      }
+    }
+
+    // AFK idle room guard (even when host tab remains open with no real action)
+    const lastAct = this.room.lastActivityAt || this.room.updatedAt || this.room.createdAt;
+    const maxIdleTtl = isWaiting ? WAITING_ROOM_MAX_IDLE_MS : PLAYING_ROOM_MAX_IDLE_MS;
+    if (now - lastAct > maxIdleTtl) {
+      await this.closeRoomAndDestroy(
+        'host',
+        isWaiting
+          ? 'Bàn chờ quá lâu chưa bắt đầu — Đã tự động đóng.'
+          : 'Bàn không có hoạt động trong thời gian dài — Đã tự động đóng.'
+      );
+      return false;
     }
 
     const guestGrace =
@@ -1009,6 +2752,21 @@ export class GameRoom extends DurableObject<Env> {
             const activeSeats = this.room.seats.filter((s) => !s.left);
             this.room.players = activeSeats.length;
             this.room.guestDisconnectedAt = null;
+            if (this.room.isRanked && !this.room.rankSettled) {
+              const isTeam = this.room.teamSize === 2 && this.room.seats.length === 4;
+              const departedTeam = this.room.seats[seatIdx].teamIndex ?? (seatIdx % 2);
+              const oppTeam = departedTeam === 0 ? 1 : 0;
+              if (!isTeam || activeSeats.filter((s) => (s.teamIndex ?? 0) === departedTeam).length === 0) {
+                const winnerSeat = Math.max(0, this.room.seats.findIndex((s) => !s.left));
+                await this.settleRankedOutcome({
+                  winnerSeat,
+                  winnerTeam: oppTeam,
+                  forfeitSeat: seatIdx,
+                });
+                await this.closeRoomAndDestroy('guest', `${departedName} mất kết nối quá thời gian chờ.`);
+                return false;
+              }
+            }
             if (activeSeats.length <= 1) {
               await this.closeRoomAndDestroy('guest', 'Đối thủ mất kết nối quá thời gian chờ.');
               return false;
@@ -1055,16 +2813,16 @@ export class GameRoom extends DurableObject<Env> {
       return false;
     }
 
-    // Keep quiet public rooms with live connected host registered in LobbyHub past LOBBY_ZOMBIE_TTL_MS
+    // Keep active or healthy waiting public rooms registered in LobbyHub past LOBBY_ZOMBIE_TTL_MS
+    const lobbyRefreshWindow = isWaiting ? 3.5 * 60_000 : 8 * 60_000;
     if (
       hasHost &&
       liveCount > 0 &&
       this.room.isPublic &&
       this.lobbyListed &&
-      now - this.room.updatedAt > 8 * 60_000
+      now - this.lastLobbySyncedAt > lobbyRefreshWindow
     ) {
-      await this.persistRoom(false);
-      await this.syncLobbyDirectory();
+      await this.syncLobbyDirectory(true);
     }
 
     return true;
@@ -1079,33 +2837,101 @@ export class GameRoom extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+
+    // 0. Internal health-check & admin force-close endpoints (called by LobbyHub)
+    if (url.pathname === '/internal/health-check' && request.method === 'POST') {
+      const code = sanitizeCode(url.searchParams.get('code') || this.room?.code);
+      const alive = await this.evaluateRoomHealth();
+      if (!alive || !this.room) {
+        if (code) await this.removeFromLobbyDirectory(code);
+        return jsonResponse({ ok: true, alive: false });
+      }
+      await this.scheduleNextAlarm();
+      const now = Date.now();
+      return jsonResponse({
+        ok: true,
+        alive: true,
+        status: this.room.status,
+        players: this.room.players,
+        idleMs: now - (this.room.lastActivityAt || this.room.updatedAt || this.room.createdAt),
+        hostSilentMs: now - (this.room.lastHostAliveAt || this.room.updatedAt || this.room.createdAt),
+      });
+    }
+
+    if (url.pathname === '/internal/admin-close' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as { code?: string; reason?: string };
+      const code = sanitizeCode(body.code || url.searchParams.get('code') || this.room?.code);
+      const reason = sanitizeStr(body.reason, 120, 'Quản trị viên đã đóng bàn này.');
+      if (this.room) {
+        await this.closeRoomAndDestroy('host', reason);
+      } else if (code) {
+        await this.removeFromLobbyDirectory(code);
+      }
+      return jsonResponse({ ok: true, closed: true });
+    }
+
     await this.evaluateRoomHealth();
 
-    // 1. Create / Re-register Room (`POST /api/rooms/:code/upsert`)
-    const upsertMatch = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9]+)\/upsert$/);
-    if (upsertMatch && request.method === 'POST') {
+    // 1. Create / Re-register Room (`POST /api/rooms/:code/public-upsert` or internal `/internal/ranked-upsert`)
+    const publicUpsertMatch = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9]+)\/(?:public-)?upsert$/);
+    const isInternalRankedUpsert = url.pathname === '/internal/ranked-upsert';
+    if ((publicUpsertMatch || isInternalRankedUpsert) && request.method === 'POST') {
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
-      const code = sanitizeCode(body.code || upsertMatch[1]);
+      const code = sanitizeCode(body.code || publicUpsertMatch?.[1]);
       const now = Date.now();
       const prev = this.room;
       const incomingCid = sanitizeStr(request.headers.get('X-Client-Id') || body.clientId, 48, '');
       if (prev && prev.hostClientId && incomingCid !== prev.hostClientId) {
         return jsonResponse({ error: 'Mã bàn đã thuộc về chủ phòng khác.' }, 403);
       }
+      if (!isInternalRankedUpsert && prev?.isRanked) {
+        return jsonResponse({ error: 'Không thể ghi đè bàn Đấu Rank.' }, 403);
+      }
       const { hasHost, liveCount } = this.getPeerFlags();
 
+      const preSeats =
+        isInternalRankedUpsert && Array.isArray(body.preSeats)
+          ? (body.preSeats as RoomSeatRecord[]).map((s, idx) => ({
+              id: sanitizeStr(s.id, 48, ''),
+              userId: s.userId ? sanitizeStr(s.userId, 48, '') : undefined,
+              ipHash: s.ipHash ? sanitizeStr(s.ipHash, 48, '') : '',
+              isAdmin: Boolean(s.isAdmin),
+              name: sanitizeStr(s.name, 22, `Cơ thủ ${idx + 1}`),
+              champion: sanitizeStr(s.champion, 16, 'braum'),
+              ready: Boolean(s.ready),
+              rankPoints: Number.isFinite(Number(s.rankPoints)) ? Math.max(0, Math.floor(Number(s.rankPoints))) : 0,
+              teamIndex: body.teamSize === 2 ? (((idx % 2) as 0 | 1)) : undefined,
+            }))
+          : prev?.seats;
+
+      const hostIsAdmin = Boolean(isInternalRankedUpsert ? body.hostIsAdmin : body.hostIsAdmin);
+      const rawHostName = sanitizeStr(body.hostName, 22, prev?.hostName || 'Chủ bàn');
+      const safeHostName = !hostIsAdmin && isReservedAdminDisplayName(rawHostName) ? 'Chủ bàn' : rawHostName;
+
+      this.destroyed = false;
       this.room = {
         code,
         name: sanitizeStr(body.name, 42, prev?.name || `Bàn #${code}`),
-        hostName: sanitizeStr(body.hostName, 24, prev?.hostName || 'Chủ bàn'),
+        hostName: safeHostName,
         hostChampion: sanitizeStr(body.hostChampion, 16, prev?.hostChampion || 'ekko'),
+        hostUserId: sanitizeStr(body.hostUserId, 48, prev?.hostUserId || ''),
+        hostIsAdmin,
+        hostRankPoints:
+          body.hostRankPoints !== undefined && Number.isFinite(Number(body.hostRankPoints))
+            ? Math.max(0, Math.min(99_999, Math.floor(Number(body.hostRankPoints))))
+            : prev?.hostRankPoints,
         maxPlayers: table.capacity(body.gameMode, body.maxPlayers),
-        seats: prev?.seats,
+        seats: preSeats,
         spectators: prev?.spectators,
         nextSpecSeq: prev?.nextSpecSeq,
         liveMatch: prev?.liveMatch,
         verifyFailures: prev?.verifyFailures,
         admissions: prev?.admissions,
+        isRanked: isInternalRankedUpsert && body.isRanked === true,
+        teamSize: isInternalRankedUpsert && body.teamSize === 2 ? 2 : 1,
+        rankSettled: prev?.rankSettled ?? false,
+        casualSettled: prev?.casualSettled ?? false,
+        matchNum: prev?.matchNum ?? 1,
         guestName: prev?.guestName ?? '',
         guestChampion: prev?.guestChampion ?? '',
         hostClientId: incomingCid || prev?.hostClientId || '',
@@ -1113,14 +2939,17 @@ export class GameRoom extends DurableObject<Env> {
         hostDisconnectedAt: hasHost ? null : now,
         guestDisconnectedAt: prev?.guestDisconnectedAt ?? null,
         gameMode: validMode(body.gameMode, prev?.gameMode || 'pool8'),
+        mapId: table.validMap(body.mapId ?? prev?.mapId),
         assistLevel: validAssist(body.assistLevel, prev?.assistLevel || 'short'),
         targetScore: Math.max(5, Math.min(50, Number(body.targetScore) || prev?.targetScore || 12)),
-        isPublic: body.isPublic !== false,
+        isPublic: isInternalRankedUpsert ? false : body.isPublic !== false,
         password: sanitizeStr(body.password, 24, prev?.password ?? ''),
-        status: body.status === 'playing' ? 'playing' : 'waiting',
-        players: Math.max(1, liveCount || prev?.players || 1),
+        status: prev?.status === 'playing' ? 'playing' : 'waiting',
+        players: preSeats?.length || Math.max(1, liveCount || prev?.players || 1),
         createdAt: prev?.createdAt ?? now,
         updatedAt: now,
+        lastActivityAt: now,
+        lastHostAliveAt: now,
       };
 
       await this.persistRoom(true);
@@ -1139,11 +2968,26 @@ export class GameRoom extends DurableObject<Env> {
       const role: 'host' | 'guest' | 'spectator' =
         rawRole === 'host' ? 'host' : rawRole === 'spectator' ? 'spectator' : 'guest';
       const clientId = sanitizeStr(url.searchParams.get('cid'), 48, '');
+      const verifiedUid = sanitizeStr(request.headers.get('X-Verified-Uid'), 48, '');
+      const verifiedNet = sanitizeStr(request.headers.get('X-Verified-Net'), 48, '');
+      let verifiedName = '';
+      try {
+        verifiedName = sanitizeStr(decodeURIComponent(request.headers.get('X-Verified-Name') || ''), 22, '');
+      } catch {
+        verifiedName = '';
+      }
+      const verifiedRpRaw = request.headers.get('X-Verified-Rp');
+      const verifiedRp =
+        verifiedRpRaw !== null && Number.isFinite(Number(verifiedRpRaw))
+          ? Math.max(0, Math.min(99_999, Math.floor(Number(verifiedRpRaw))))
+          : undefined;
+      const verifiedAdmin = request.headers.get('X-Verified-Admin') === '1';
 
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
 
       if (!this.room || this.room.code !== code) {
+        if (code) void this.removeFromLobbyDirectory(code);
         this.ctx.acceptWebSocket(server);
         try {
           server.send(
@@ -1165,9 +3009,24 @@ export class GameRoom extends DurableObject<Env> {
       const returningSeat = !isSpec && Boolean(this.room.seats?.some(s => s.id === clientId));
       const returningSpec = isSpec && Boolean(this.room.spectators?.some(s => s.id === clientId));
       const returning = returningSeat || returningSpec;
-      const allowed = role === 'host' ? clientId === this.room.hostClientId :
-        table.canJoin(this.room, clientId, isSpec) && (!this.room.password || returning ||
-          (this.room.admissions?.[clientId] ?? 0) > Date.now());
+
+      let allowed =
+        role === 'host'
+          ? clientId === this.room.hostClientId
+          : table.canJoin(this.room, clientId, isSpec) &&
+            (!this.room.password || returning || (this.room.admissions?.[clientId] ?? 0) > Date.now());
+
+      if (allowed && this.room.isRanked) {
+        if (isSpec || !verifiedUid) {
+          allowed = false;
+        } else {
+          const seatMatch = this.room.seats?.find((s) => s.id === clientId);
+          if (!seatMatch || !seatMatch.userId || seatMatch.userId !== verifiedUid) {
+            allowed = false;
+          }
+        }
+      }
+
       if (!allowed) {
         this.ctx.acceptWebSocket(server);
         server.send(JSON.stringify({__sys:'room_rejected',reason:'Không thể vào bàn.'}));
@@ -1179,13 +3038,32 @@ export class GameRoom extends DurableObject<Env> {
           try { existing.close(1000, 'replaced'); } catch {}
         }
       }
-      table.arrive(this.room, clientId, isSpec);
+      table.arrive(
+        this.room,
+        clientId,
+        isSpec,
+        verifiedUid
+          ? {
+              id: verifiedUid,
+              displayName: verifiedName,
+              rankPoints: verifiedRp,
+              isAdmin: verifiedAdmin,
+            }
+          : null
+      );
+      if (!isSpec && verifiedNet) {
+        const arriveSeat = this.room.seats?.find((s) => s.id === clientId);
+        if (arriveSeat && !arriveSeat.ipHash) arriveSeat.ipHash = verifiedNet;
+      }
       this.ctx.acceptWebSocket(server, [role]);
       server.serializeAttachment({ roomCode: code, role, clientId } satisfies WsMeta);
 
       const flags = this.getPeerFlags();
+      const wsNow = Date.now();
+      this.room.lastActivityAt = wsNow;
       if (role === 'host') {
         this.room.hostDisconnectedAt = null;
+        this.room.lastHostAliveAt = wsNow;
         if (clientId) this.room.hostClientId = clientId;
       } else if (role === 'guest') {
         this.room.guestDisconnectedAt = null;
@@ -1251,15 +3129,22 @@ export class GameRoom extends DurableObject<Env> {
     // 3. Per-room REST endpoints (`/api/rooms/:code[/action]`)
     const m = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9]+)(?:\/(heartbeat|verify|close|leave))?$/);
     if (m) {
+      const reqCode = sanitizeCode(m[1]);
       const action = m[2] || '';
 
       if (!action && request.method === 'GET') {
-        if (!this.room) return jsonResponse({ error: 'Not found' }, 404);
+        if (!this.room) {
+          if (reqCode) void this.removeFromLobbyDirectory(reqCode);
+          return jsonResponse({ error: 'Not found' }, 404);
+        }
         return jsonResponse({ room: this.toPublic(this.room) });
       }
 
       if ((!action && request.method === 'DELETE') || (action === 'close' && request.method === 'POST')) {
-        if (!this.room) return jsonResponse({ ok: true });
+        if (!this.room) {
+          if (reqCode) void this.removeFromLobbyDirectory(reqCode);
+          return jsonResponse({ ok: true });
+        }
         const body =
           request.method === 'POST'
             ? ((await request.json().catch(() => ({}))) as Record<string, unknown>)
@@ -1273,7 +3158,10 @@ export class GameRoom extends DurableObject<Env> {
       }
 
       if (action === 'leave' && request.method === 'POST') {
-        if (!this.room) return jsonResponse({ ok: true });
+        if (!this.room) {
+          if (reqCode) void this.removeFromLobbyDirectory(reqCode);
+          return jsonResponse({ ok: true });
+        }
         const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
         const reqCid = sanitizeStr(request.headers.get('X-Client-Id') || body.clientId, 48, '');
         if (reqCid) {
@@ -1284,6 +3172,7 @@ export class GameRoom extends DurableObject<Env> {
 
       if (action === 'verify' && request.method === 'POST') {
         if (!this.room) {
+          if (reqCode) void this.removeFromLobbyDirectory(reqCode);
           return jsonResponse({ ok: false, error: 'Bàn không tồn tại hoặc đã đóng.' }, 404);
         }
         const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
@@ -1337,7 +3226,10 @@ export class GameRoom extends DurableObject<Env> {
       }
 
       if (action === 'heartbeat' && request.method === 'POST') {
-        if (!this.room) return jsonResponse({ ok: false }, 404);
+        if (!this.room) {
+          if (reqCode) void this.removeFromLobbyDirectory(reqCode);
+          return jsonResponse({ ok: false }, 404);
+        }
         const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
         const reqCid = sanitizeStr(request.headers.get('X-Client-Id') || body.clientId, 48, '');
         if (this.room.hostClientId && reqCid !== this.room.hostClientId) {
@@ -1367,6 +3259,9 @@ export class GameRoom extends DurableObject<Env> {
     if (body.gameMode) {
       this.room.gameMode = validMode(body.gameMode, this.room.gameMode);
     }
+    if (body.mapId && !this.room.isRanked) {
+      this.room.mapId = table.validMap(body.mapId);
+    }
     if (body.assistLevel) {
       this.room.assistLevel = validAssist(body.assistLevel, this.room.assistLevel);
     }
@@ -1380,6 +3275,9 @@ export class GameRoom extends DurableObject<Env> {
       this.room.status = body.status;
     }
 
+    const patchNow = Date.now();
+    this.room.lastActivityAt = patchNow;
+    this.room.lastHostAliveAt = patchNow;
     const { hasHost, hasGuest, liveCount } = this.getPeerFlags();
     if (hasHost) this.room.hostDisconnectedAt = null;
     this.room.players =
@@ -1429,15 +3327,38 @@ export class GameRoom extends DurableObject<Env> {
     const meta = ws.deserializeAttachment() as WsMeta | null;
     if (!meta) return;
 
-    if (this.room) {
-      this.room.updatedAt = now;
-    }
-
     if (typeof message !== 'string' || !this.room) return;
     if (!message.startsWith('{"__sys":')) {
+      this.room.updatedAt = now;
+      this.room.lastActivityAt = now;
+      if (meta.role === 'host') {
+        this.room.lastHostAliveAt = now;
+      }
       const peers = this.endpoints();
       if (table.route(this.room, meta.clientId, message, peers)) {
         table.publish(this.room, this.toPublic(this.room), peers);
+        const lm = this.room.liveMatch as {
+          match?: {
+            gameOver?: boolean;
+            winnerIndex?: number | null;
+            shotCount?: number;
+            players?: Array<{ highRun?: number }>;
+          };
+          shotCount?: number;
+        } | null;
+        if (lm?.match?.gameOver && typeof lm.match.winnerIndex === 'number') {
+          if (this.room.isRanked && !this.room.rankSettled) {
+            void this.settleRankedOutcome({
+              winnerSeat: lm.match.winnerIndex,
+              matchState: lm.match,
+            });
+          } else if (!this.room.isRanked && !this.room.casualSettled) {
+            void this.settleCasualOutcome({
+              winnerSeat: lm.match.winnerIndex,
+              matchState: lm.match,
+            });
+          }
+        }
         void this.persistRoom(true);
         void this.syncLobbyDirectory();
       } else if (now - this.lastSqlFlushAt >= SQL_FLUSH_INTERVAL_MS) {
@@ -1453,6 +3374,9 @@ export class GameRoom extends DurableObject<Env> {
         return;
       }
       if (sys.__sys === 'time_ping') {
+        if (meta.role === 'host') {
+          this.room.lastHostAliveAt = now;
+        }
         ws.send(JSON.stringify({ __sys: 'time_pong', t0: sys.t0, ts: Date.now() }));
         return;
       }
@@ -1462,6 +3386,32 @@ export class GameRoom extends DurableObject<Env> {
       }
       if (sys.__sys === 'room_meta' && meta.role === 'host') {
         void this.applyRoomMetaPatch(sys);
+        return;
+      }
+      if (sys.__sys === 'rtc_signal') {
+        if (byteLen > 16_384) return;
+        if (meta.role !== 'host' && meta.role !== 'guest') return;
+        const sigType = typeof sys.sigType === 'string' ? sys.sigType : '';
+        if (sigType !== 'offer' && sigType !== 'answer' && sigType !== 'ice' && sigType !== 'reset') {
+          return;
+        }
+        if ((this.room.seats?.length ?? 0) > 2) return;
+        const targetRole = meta.role === 'host' ? 'guest' : 'host';
+        const targetSockets = this.ctx.getWebSockets(targetRole);
+        if (targetSockets.length !== 1) return;
+        const relay = JSON.stringify({
+          __sys: 'rtc_signal',
+          sigType,
+          gen: typeof sys.gen === 'number' && Number.isFinite(sys.gen) ? Math.trunc(sys.gen) : 0,
+          sdp: typeof sys.sdp === 'string' ? sys.sdp.slice(0, 12_000) : undefined,
+          candidate:
+            sys.candidate && typeof sys.candidate === 'object' ? sys.candidate : undefined,
+        });
+        try {
+          targetSockets[0].send(relay);
+        } catch {
+          // ignore
+        }
         return;
       }
     } catch {
@@ -1530,10 +3480,14 @@ export class GameRoom extends DurableObject<Env> {
     }
 
     await this.persistRoom(true);
-    if (meta.role === 'guest' && this.room.status !== 'playing') {
-      await this.syncLobbyDirectory();
+    const otherPeersLeft = this.ctx.getWebSockets().filter((s) => s !== ws).length;
+    if (
+      (meta.role === 'guest' && this.room.status !== 'playing') ||
+      (meta.role === 'host' && this.room.status !== 'playing' && otherPeersLeft === 0)
+    ) {
+      await this.syncLobbyDirectory(false, ws);
     }
-    await this.scheduleNextAlarm();
+    await this.scheduleNextAlarm(ws);
   }
 
   webSocketClose(ws: WebSocket) {

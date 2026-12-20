@@ -44,14 +44,16 @@ self.addEventListener('fetch', (event) => {
   }
 
   // 2. Unhashed 3D models, textures & MP3 emotes (/assets/*): Stale-While-Revalidate
-  // Serves instantaneously from cache on reload while refreshing updated deploys in background.
+  // Skip Range requests (HTML5 <audio> streaming/looping) so partial 206 responses never break caching or playback.
+  if (req.headers.has('range')) return;
+
   if (url.pathname.startsWith('/assets/') && HEAVY_EXT.test(url.pathname)) {
     event.respondWith(
       caches.open(ASSET_CACHE).then(async (cache) => {
         const cached = await cache.match(req);
         const networkFetch = fetch(req)
           .then((fresh) => {
-            if (fresh && fresh.ok) {
+            if (fresh && fresh.status === 200) {
               cache.put(req, fresh.clone()).catch(() => {});
             }
             return fresh;

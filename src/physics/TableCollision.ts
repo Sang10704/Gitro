@@ -37,11 +37,7 @@ export function setActiveMapCollision(
   activeObstacles = obstacles.slice();
 }
 
-/**
- * Exact physical outer wooden rail footprint of the scaled 3D table meshes:
- * - Hitman 9ft Pool Table scaled OBJ bounds: X in [-1.396, +1.396], Z in [-0.798, +0.798]
- * - 10ft Carom Table built wood rail bounds: X in [-1.575, +1.575], Z in [-0.865, +0.865]
- */
+/** Rail footprint shared by the models and avatar clearance checks. */
 export function getTableOuterBounds(spec: TableSpec): TableOuterBounds {
   return {
     outerHalfX: spec.isCarom ? 1.59 : 1.42,
@@ -248,15 +244,33 @@ export function computeTableSafeWalkWaypoints(
   // axis and use as much separation as the endpoints actually allow.
   const gap = spectator ? Math.min(MIN_PLAYER_SEPARATION,
     distance(start, spectator), distance(end, spectator)) - 1e-6 : 0;
+  const furniture = activeObstacles.map(box => ({
+    cx:(box.minX+box.maxX)/2, cz:(box.minZ+box.maxZ)/2,
+    hx:(box.maxX-box.minX)/2, hz:(box.maxZ-box.minZ)/2,
+    corners:[{x:box.maxX,z:box.maxZ},{x:box.minX,z:box.maxZ},
+             {x:box.minX,z:box.minZ},{x:box.maxX,z:box.minZ}],
+  }));
+  const padding = Math.min(.34,PLAYER_BODY_RADIUS)-1e-6;
   function visible(a: Point, b: Point) {
     return !segmentIntersectsRect(a.x, a.z, b.x, b.z, x + r, z) &&
       !segmentIntersectsRect(a.x, a.z, b.x, b.z, x, z + r) &&
       corners.every(c => segmentDistance(a, b, c) >= r) &&
-      (!spectator || segmentDistance(a, b, spectator) >= gap);
+      (!spectator || segmentDistance(a, b, spectator) >= gap) &&
+      furniture.every(({cx,cz,hx,hz,corners}) =>
+        !segmentIntersectsRect(a.x-cx,a.z-cz,b.x-cx,b.z-cz,hx+padding,hz) &&
+        !segmentIntersectsRect(a.x-cx,a.z-cz,b.x-cx,b.z-cz,hx,hz+padding) &&
+        corners.every(c=>segmentDistance(a,b,c)>=padding));
   }
   if (visible(start, end)) return [end];
 
   const nodes = [start, end];
+  for (const box of furniture) {
+    for (const c of box.corners) {
+      const px = c.x + Math.sign(c.x-box.cx)*(padding+.04);
+      const pz = c.z + Math.sign(c.z-box.cz)*(padding+.04);
+      if (Math.abs(px)<=roomHalfX && Math.abs(pz)<=roomHalfZ) nodes.push({x:px,z:pz});
+    }
+  }
   // Slightly oversize the arcs so chords between adjacent points clear the rail.
   corners.forEach((c, i) => {
     for (let j = 0; j <= 4; j++) {
@@ -327,7 +341,10 @@ export function advanceAIWalk(
     const target = walk.route[0] ?? walk.stand;
     const dx = target.x - actor.x, dz = target.z - actor.z;
     const dist = Math.hypot(dx, dz);
-    const speed = walk.route.length ? routeSpeed : settleSpeed;
+    const remaining = Math.hypot(actor.x-walk.stand.x,actor.z-walk.stand.z);
+    const braking = Math.sqrt(2 * 5.5 * remaining);
+    const speed = Math.min(walk.route.length ? routeSpeed : settleSpeed,
+      actor.speed + 10*dt, Math.max(.15,braking));
     const step = Math.min(dist, speed * time);
     if (dist > 0) {
       actor.x += dx * (step / dist);
@@ -342,7 +359,18 @@ export function advanceAIWalk(
   actor.mode = actor.speed > .08 ? 'walk' : 'idle';
   const remaining = Math.hypot(actor.x - walk.stand.x, actor.z - walk.stand.z);
   const turnRate = 9 * Math.max(1, speedScale * 0.9);
-  const yaw = remaining < .38 || actor.mode === 'idle' ? walk.stand.yaw : Math.atan2(-dx, -dz);
+  // Start looking around a corner before the feet reach the waypoint.
+  const corner = walk.route[0], next = walk.route[1];
+  let yaw = Math.atan2(-dx, -dz);
+  if (corner && next) {
+    const ahead = Math.max(0,1-Math.hypot(corner.x-actor.x,corner.z-actor.z)/.42);
+    const change = Math.atan2(corner.x-next.x,corner.z-next.z)-yaw;
+    yaw += Math.atan2(Math.sin(change),Math.cos(change))*ahead*.65;
+  }
+  if (remaining < .65) {
+    const change = walk.stand.yaw-yaw;
+    yaw += Math.atan2(Math.sin(change),Math.cos(change))*Math.min(1,(.65-remaining)/.42);
+  }
   const delta = Math.atan2(Math.sin(yaw - actor.yaw), Math.cos(yaw - actor.yaw));
   actor.yaw += clampVal(delta, -turnRate * dt, turnRate * dt);
   return !walk.route.length && remaining < 1e-6 && Math.abs(delta) <= turnRate * dt;

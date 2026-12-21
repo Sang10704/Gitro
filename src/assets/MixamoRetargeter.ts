@@ -118,6 +118,7 @@ export interface NativeMixamoAnimator {
     shrug?: THREE.AnimationAction;
   };
   currentAction: SharedAnimKey;
+  walkRate?: number;
   hasCustomAimClip: boolean;
   aimDuration: number;
 }
@@ -437,7 +438,7 @@ export function bakeWorldRetargetedClip(opts: {
 /**
  * Exact 2-bone analytical IK solved directly in xbotScene world space (+Z forward, +Y up, -X right).
  */
-function solveTwoBoneXbotArmIK(
+export function solveTwoBoneXbotArmIK(
   upperBone: THREE.Object3D,
   foreBone: THREE.Object3D,
   handBone: THREE.Object3D,
@@ -1021,6 +1022,31 @@ function curlFingers(
   }
 }
 
+// Local tip direction shared by the preview wrist and the cue anchor.
+export const wardrobeTip = new THREE.Vector3(.19, 1, -.14).normalize();
+
+function holdWardrobeCue(root: THREE.Group, bones: HumanoidBones, metrics: ArmMetrics,
+  remember: (bone: THREE.Object3D) => void) {
+  const { rShoulder, rElbow, rHand } = bones;
+  if (!rShoulder || !rElbow || !rHand) return;
+  for (const bone of [rShoulder, rElbow, rHand]) remember(bone);
+  root.updateMatrixWorld(true);
+  const rotation = root.getWorldQuaternion(new THREE.Quaternion());
+  const length = metrics.rUpperLen + metrics.rForeLen;
+  // The wrist follows the breathing shoulder. Bend the elbow back and
+  // slightly out, leaving room for the butt beside the hip.
+  const wrist = new THREE.Vector3(.13, -.62 * length, -.48 * length)
+    .applyQuaternion(rotation).add(rShoulder.getWorldPosition(new THREE.Vector3()));
+  solveTwoBoneXbotArmIK(rShoulder, rElbow, rHand, wrist,
+    new THREE.Vector3(.42, -.7, 1).applyQuaternion(rotation));
+  const inward = new THREE.Vector3().crossVectors(wardrobeTip, new THREE.Vector3(0,0,-1)).normalize();
+  const forward = new THREE.Vector3().crossVectors(inward, wardrobeTip);
+  const grip = new THREE.Quaternion().setFromRotationMatrix(
+    new THREE.Matrix4().makeBasis(wardrobeTip, forward, inward));
+  rHand.quaternion.copy(rElbow.getWorldQuaternion(new THREE.Quaternion()).invert())
+    .multiply(rotation).multiply(grip);
+}
+
 function alignHands(
   root: THREE.Group, holder: THREE.Group, bones: HumanoidBones, metrics: ArmMetrics,
   line: WorldCueLine, weight: number
@@ -1201,6 +1227,7 @@ export function updateNativeMixamoRig(opts: {
   bones: HumanoidBones;
   armMetrics: ArmMetrics;
   restFrames: Map<THREE.Object3D, BoneRestFrame>;
+  wardrobe?: boolean;
   mode: 'idle' | 'walk' | 'aim' | 'sit';
   walkSpeed: number;
   pullback: number;
@@ -1232,6 +1259,7 @@ export function updateNativeMixamoRig(opts: {
   }
   const carry = carryPoses.get(root);
   carry?.forEach((q, bone) => bone.quaternion.copy(q));
+  carry?.clear();
   if (carry && (mode === 'aim' || mode === 'sit' || emote)) carryPoses.delete(root);
   const previous = aimPoses.get(root);
   previous?.base.forEach((q, bone) => bone.quaternion.copy(q));
@@ -1248,13 +1276,17 @@ export function updateNativeMixamoRig(opts: {
     const prev = anim.actions[anim.currentAction];
     const next = anim.actions[desiredKey] || anim.actions.idle;
     if (prev && prev !== next) {
+      const stride = desiredKey === 'walk' && next.isScheduled() ? next.time : 0;
       next.reset();
+      next.time = stride;
       next.enabled = true;
       next.setEffectiveWeight(1);
       next.play();
       // Always fade out from current weight so interrupting an emote by walking never pops.
       prev.setEffectiveWeight(prev.getEffectiveWeight());
-      prev.crossFadeTo(next, desiredKey === 'shoot' ? 0.06 : 0.16, false);
+      const locomotion = (desiredKey === 'walk' && anim.currentAction === 'idle') ||
+        (desiredKey === 'idle' && anim.currentAction === 'walk');
+      prev.crossFadeTo(next, desiredKey === 'shoot' ? 0.06 : locomotion ? .21 : .16, false);
     } else if (!prev) {
       next.reset().play();
     }
@@ -1265,7 +1297,9 @@ export function updateNativeMixamoRig(opts: {
   const activeAct = anim.actions[anim.currentAction] || anim.actions.idle;
   if (anim.currentAction === 'walk') {
     activeAct.paused = false;
-    activeAct.timeScale = Math.max(0.75, Math.min(1.65, walkSpeed / 1.65));
+    const rate = THREE.MathUtils.clamp(walkSpeed / 1.65,.24,1.65);
+    anim.walkRate = THREE.MathUtils.damp(anim.walkRate ?? rate,rate,18,stepDt);
+    activeAct.timeScale = anim.walkRate;
     anim.mixer.update(stepDt);
   } else if (anim.currentAction === 'aim' && !anim.hasCustomAimClip) {
     // Hold the address stance during live IK so the bridge stays planted.
@@ -1302,10 +1336,12 @@ export function updateNativeMixamoRig(opts: {
       if (bones.rHand && !emote && !aimPoses.has(root)) {
         const base = carry ?? new Map<THREE.Object3D, THREE.Quaternion>();
         carryPoses.set(root, base);
-        curlFingers(bones.rHand, false, bone => {
+        const remember = (bone: THREE.Object3D) => {
           const original = base.get(bone) ?? new THREE.Quaternion();
           base.set(bone, original.copy(bone.quaternion));
-        });
+        };
+        if (opts.wardrobe) holdWardrobeCue(root, bones, opts.armMetrics, remember);
+        curlFingers(bones.rHand, false, remember);
       }
       return null;
     }

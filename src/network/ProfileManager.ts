@@ -1,36 +1,158 @@
 import {
   CHAMPIONS,
+  CLOTHS,
+  CUES,
+  DEFAULT_CLOTH_ID,
   isStrictAdminUser,
+  normalizeClothId,
+  normalizeCueId,
   type ChampionId,
+  type ClothId,
+  type CueId,
   type GameMode,
   type MatchMode,
   type RoomListing,
 } from '../types/game';
 import {
   FREE_CHAMPIONS,
+  FREE_CLOTHS,
+  FREE_CUES,
+  buildDefaultShopCatalog,
+  getCueRankRequirement,
   getRankTier,
+  normalizeShopCatalog,
   type CasualSettleEntry,
   type LeaderboardEntry,
   type MatchRewardSummary,
   type RankSettleEntry,
+  type ShopCatalogConfig,
+  type ShopItemPricing,
 } from '../types/rank';
+
+export interface ModeStats {
+  pool: { matches: number; wins: number; highRun: number };
+  carom: { matches: number; wins: number; highRun: number };
+}
+
+export interface RecentMatchItem {
+  mode: GameMode;
+  isRanked: boolean;
+  won: boolean;
+  oppUid: string;
+  oppName: string;
+  oppChampion: ChampionId;
+  highRun: number;
+  rpDelta: number;
+  coinsDelta: number;
+  ts: number;
+}
+
+export type FriendRelation =
+  | 'self'
+  | 'none'
+  | 'outgoing_pending'
+  | 'incoming_pending'
+  | 'friends'
+  | 'blocked'
+  | 'blocked_by';
+
+export interface PublicLiveStatus {
+  state: 'offline' | 'lobby' | 'in_room' | 'in_match';
+  privateRoom?: boolean;
+  room?: {
+    code: string;
+    name: string;
+    gameMode: GameMode;
+    players: number;
+    maxPlayers: number;
+    status: 'waiting' | 'playing';
+  };
+}
+
+export interface PublicPlayerProfile {
+  id: string;
+  username: string;
+  displayName: string;
+  bio: string;
+  selectedChampion: ChampionId;
+  selectedCue: CueId;
+  selectedCloth?: ClothId;
+  isAdmin: boolean;
+  rankPoints: number;
+  peakRankPoints: number;
+  rankWins: number;
+  rankLosses: number;
+  matchesPlayed: number;
+  wins: number;
+  highRun: number;
+  modeStats: ModeStats;
+  collection: {
+    champions: number;
+    totalChampions: number;
+    cues: number;
+    totalCues: number;
+    cloths?: number;
+    totalCloths?: number;
+  };
+  recentMatches: RecentMatchItem[];
+  relation: FriendRelation;
+  live: PublicLiveStatus;
+  lastSeenAt: number;
+  createdAt: number;
+}
+
+export interface FriendCardItem {
+  id: string;
+  username: string;
+  displayName: string;
+  selectedChampion: ChampionId;
+  selectedCue?: CueId;
+  rankPoints: number;
+  isAdmin: boolean;
+  relation: FriendRelation;
+  live: PublicLiveStatus;
+  lastSeenAt?: number;
+  updatedAt?: number;
+}
+
+export interface RecentOpponentItem extends FriendCardItem {
+  lastMode: GameMode;
+  lastWon: boolean;
+  lastTs: number;
+}
+
+export interface FriendsOverviewData {
+  friends: FriendCardItem[];
+  incoming: FriendCardItem[];
+  outgoing: FriendCardItem[];
+  recentOpponents: RecentOpponentItem[];
+}
 
 export interface UserProfile {
   id: string;
   username: string;
   email: string;
   displayName: string;
+  bio?: string;
   avatarUrl: string;
   selectedChampion: ChampionId;
+  selectedCue: CueId;
+  selectedCloth: ClothId;
   authProvider: 'guest' | 'local' | 'google';
   matchesPlayed: number;
   wins: number;
   highRun: number;
   coins: number;
   rankPoints: number;
+  peakRankPoints?: number;
   rankWins: number;
   rankLosses: number;
+  modeStats?: ModeStats;
+  recentMatches?: RecentMatchItem[];
   unlockedChampions: ChampionId[];
+  unlockedCues: CueId[];
+  unlockedCloths: ClothId[];
+  discordRewardClaimed?: boolean;
   isAdmin?: boolean;
   isBanned?: boolean;
   banReason?: string;
@@ -62,6 +184,12 @@ export interface BannedNetworkRecord {
   createdAt: number;
 }
 
+export interface DiscordWebhookStatus {
+  configured: boolean;
+  enabled: boolean;
+  hint: string;
+}
+
 export interface AdminOverviewData {
   summary: {
     totalUsers: number;
@@ -84,16 +212,22 @@ export interface AdminOverviewData {
     detail: string;
     createdAt: number;
   }>;
+  shopCatalog?: ShopCatalogConfig;
+  discordWebhook?: DiscordWebhookStatus;
   serverTime: number;
 }
 
 interface SessionResponse {
   ok?: boolean;
   authenticated?: boolean;
+  alreadyClaimed?: boolean;
+  coinsAdded?: number;
   error?: string;
   user?: UserProfile | null;
   sessionToken?: string;
+  wsTicket?: string;
   googleClientId?: string;
+  shopCatalog?: unknown;
 }
 
 interface GoogleIdentityWindow extends Window {
@@ -127,8 +261,11 @@ interface GoogleIdentityWindow extends Window {
 
 const SESSION_TOKEN_KEY = 'bida3d_session_token_v1';
 const PROFILE_CACHE_KEY = 'bida3d_profile_cache_v1';
+const SHOP_CATALOG_CACHE_KEY = 'bida3d_shop_catalog_v1';
 const NICK_KEY = 'bida3d_nick';
 const CHAMP_KEY = 'bida3d_champ';
+const CUE_KEY = 'bida3d_cue';
+const CLOTH_KEY = 'bida3d_cloth';
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -254,6 +391,45 @@ function sanitizeUnlockedList(raw: unknown, selected: ChampionId): ChampionId[] 
   return Array.from(out);
 }
 
+function validCue(raw: unknown, fallback: CueId = 'classic'): CueId {
+  const s = String(raw ?? '').trim().toLowerCase() as CueId;
+  return s in CUES ? s : fallback;
+}
+
+function sanitizeUnlockedCueList(raw: unknown, selected: CueId, rankPoints = 0): CueId[] {
+  const out = new Set<CueId>(FREE_CUES);
+  const rp = Math.max(0, Math.floor(Number(rankPoints) || 0));
+  for (const key of Object.keys(CUES) as CueId[]) {
+    const req = getCueRankRequirement(key);
+    if (req && rp >= req.minRankPoints) out.add(key);
+  }
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const id = String(item ?? '').trim().toLowerCase() as CueId;
+      if (id in CUES) out.add(id);
+    }
+  }
+  if (selected in CUES) out.add(selected);
+  return Array.from(out);
+}
+
+function validCloth(raw: unknown, fallback: ClothId = DEFAULT_CLOTH_ID): ClothId {
+  const s = String(raw ?? '').trim().toLowerCase() as ClothId;
+  return s in CLOTHS ? s : fallback;
+}
+
+function sanitizeUnlockedClothList(raw: unknown, selected: ClothId): ClothId[] {
+  const out = new Set<ClothId>(FREE_CLOTHS);
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const id = String(item ?? '').trim().toLowerCase() as ClothId;
+      if (id in CLOTHS) out.add(id);
+    }
+  }
+  if (selected in CLOTHS) out.add(selected);
+  return Array.from(out);
+}
+
 function buildInitialCachedProfile(): { user: UserProfile; authenticated: boolean } {
   try {
     const cachedRaw = readStorage(PROFILE_CACHE_KEY);
@@ -268,6 +444,8 @@ function buildInitialCachedProfile(): { user: UserProfile; authenticated: boolea
           : 'guest';
       if (parsed && typeof parsed.id === 'string' && provider !== 'guest') {
         const selChamp = validChampion(parsed.selectedChampion || readStorage(CHAMP_KEY));
+        const selCue = validCue(parsed.selectedCue || readStorage(CUE_KEY), 'classic');
+        const selCloth = validCloth(parsed.selectedCloth || readStorage(CLOTH_KEY), DEFAULT_CLOTH_ID);
         return {
           authenticated: true,
           user: {
@@ -275,17 +453,33 @@ function buildInitialCachedProfile(): { user: UserProfile; authenticated: boolea
             username: String(parsed.username || ''),
             email: String(parsed.email || ''),
             displayName: String(parsed.displayName || readStorage(NICK_KEY) || 'Cơ thủ').slice(0, 22),
+            bio: String(parsed.bio || '').slice(0, 60),
             avatarUrl: String(parsed.avatarUrl || ''),
             selectedChampion: selChamp,
+            selectedCue: selCue,
+            selectedCloth: selCloth,
             authProvider: provider,
             matchesPlayed: Number(parsed.matchesPlayed) || 0,
             wins: Number(parsed.wins) || 0,
             highRun: Number(parsed.highRun) || 0,
             coins: Number.isFinite(Number(parsed.coins)) ? Math.max(0, Math.floor(Number(parsed.coins))) : 100,
             rankPoints: Math.max(0, Math.floor(Number(parsed.rankPoints) || 0)),
+            peakRankPoints: Math.max(
+              Math.max(0, Math.floor(Number(parsed.rankPoints) || 0)),
+              Math.max(0, Math.floor(Number(parsed.peakRankPoints) || 0))
+            ),
             rankWins: Math.max(0, Math.floor(Number(parsed.rankWins) || 0)),
             rankLosses: Math.max(0, Math.floor(Number(parsed.rankLosses) || 0)),
+            modeStats: parsed.modeStats,
+            recentMatches: Array.isArray(parsed.recentMatches) ? parsed.recentMatches.slice(0, 10) : [],
             unlockedChampions: sanitizeUnlockedList(parsed.unlockedChampions, selChamp),
+            unlockedCues: sanitizeUnlockedCueList(
+              parsed.unlockedCues,
+              selCue,
+              Math.max(0, Math.floor(Number(parsed.rankPoints) || 0))
+            ),
+            unlockedCloths: sanitizeUnlockedClothList(parsed.unlockedCloths, selCloth),
+            discordRewardClaimed: Boolean(parsed.discordRewardClaimed),
             isAdmin: false,
             isBanned: Boolean(parsed.isBanned),
             banReason: String(parsed.banReason || ''),
@@ -310,6 +504,8 @@ function buildInitialCachedProfile(): { user: UserProfile; authenticated: boolea
       displayName: (readStorage(NICK_KEY) || 'Cơ thủ').slice(0, 22),
       avatarUrl: '',
       selectedChampion: validChampion(readStorage(CHAMP_KEY), 'braum'),
+      selectedCue: validCue(readStorage(CUE_KEY), 'classic'),
+      selectedCloth: DEFAULT_CLOTH_ID,
       authProvider: 'guest',
       matchesPlayed: 0,
       wins: 0,
@@ -319,6 +515,8 @@ function buildInitialCachedProfile(): { user: UserProfile; authenticated: boolea
       rankWins: 0,
       rankLosses: 0,
       unlockedChampions: [...FREE_CHAMPIONS],
+      unlockedCues: [...FREE_CUES],
+      unlockedCloths: [...FREE_CLOTHS],
       createdAt: now,
       updatedAt: now,
     },
@@ -337,11 +535,76 @@ export class ProfileManager {
   private gsiLoadPromise: Promise<boolean> | null = null;
   private gsiInitializedFor = '';
   private lastRecordedMatchKey = '';
+  private cachedWsTicket = '';
+  private cachedWsTicketAt = 0;
+  private inflightWsTicket: Promise<string> | null = null;
+  private shopCatalog: ShopCatalogConfig = buildDefaultShopCatalog();
+  private leaderboardMemCache: {
+    expiresAt: number;
+    data: {
+      ok: boolean;
+      entries: LeaderboardEntry[];
+      me: LeaderboardEntry | null;
+      rankEntries: LeaderboardEntry[];
+      rankMe: LeaderboardEntry | null;
+      winsEntries: LeaderboardEntry[];
+      winsMe: LeaderboardEntry | null;
+    };
+  } | null = null;
+  private inflightLeaderboard: Promise<{
+    ok: boolean;
+    entries: LeaderboardEntry[];
+    me: LeaderboardEntry | null;
+    rankEntries: LeaderboardEntry[];
+    rankMe: LeaderboardEntry | null;
+    winsEntries: LeaderboardEntry[];
+    winsMe: LeaderboardEntry | null;
+    error?: string;
+  }> | null = null;
+  private publicProfileCache = new Map<string, { data: PublicPlayerProfile; expiresAt: number }>();
+  private inflightPublicProfiles = new Map<
+    string,
+    Promise<{ ok: boolean; profile?: PublicPlayerProfile; error?: string }>
+  >();
+  private friendsOverviewCache: { data: FriendsOverviewData; expiresAt: number } | null = null;
+  private inflightFriendsOverview: Promise<{ ok: boolean; data?: FriendsOverviewData; error?: string }> | null = null;
+  private playerSearchCache = new Map<string, { results: FriendCardItem[]; expiresAt: number }>();
 
   constructor() {
     const init = buildInitialCachedProfile();
     this.user = init.user;
     this.authenticated = init.authenticated;
+    try {
+      const rawShop = readStorage(SHOP_CATALOG_CACHE_KEY);
+      if (rawShop) {
+        this.shopCatalog = normalizeShopCatalog(JSON.parse(rawShop));
+      }
+    } catch {
+      // ignore invalid shop cache
+    }
+  }
+
+  getShopCatalog(): ShopCatalogConfig {
+    return this.shopCatalog;
+  }
+
+  getChampionPricing(id: ChampionId): ShopItemPricing {
+    return this.shopCatalog.champions[id] ?? { basePrice: 0, discountPct: 0, finalPrice: 0 };
+  }
+
+  getCuePricing(id: CueId): ShopItemPricing {
+    return this.shopCatalog.cues[id] ?? { basePrice: 0, discountPct: 0, finalPrice: 0 };
+  }
+
+  getClothPricing(id: ClothId): ShopItemPricing {
+    return this.shopCatalog.cloths?.[id] ?? { basePrice: 0, discountPct: 0, finalPrice: 0 };
+  }
+
+  applyShopCatalog(raw: unknown, emitChange = true) {
+    if (!raw || typeof raw !== 'object') return;
+    this.shopCatalog = normalizeShopCatalog(raw);
+    writeStorage(SHOP_CATALOG_CACHE_KEY, JSON.stringify(this.shopCatalog));
+    if (emitChange) this.emit();
   }
 
   getProfile(): UserProfile {
@@ -405,6 +668,9 @@ export class ProfileManager {
   private clearLocalAuthState() {
     this.authenticated = false;
     this.sessionToken = '';
+    this.cachedWsTicket = '';
+    this.cachedWsTicketAt = 0;
+    this.inflightWsTicket = null;
     writeStorage(SESSION_TOKEN_KEY, '');
     writeStorage(PROFILE_CACHE_KEY, '');
     const now = Date.now();
@@ -415,6 +681,8 @@ export class ProfileManager {
       displayName: (readStorage(NICK_KEY) || 'Cơ thủ').slice(0, 22),
       avatarUrl: '',
       selectedChampion: validChampion(readStorage(CHAMP_KEY), 'braum'),
+      selectedCue: validCue(readStorage(CUE_KEY), 'classic'),
+      selectedCloth: DEFAULT_CLOTH_ID,
       authProvider: 'guest',
       matchesPlayed: 0,
       wins: 0,
@@ -424,12 +692,17 @@ export class ProfileManager {
       rankWins: 0,
       rankLosses: 0,
       unlockedChampions: [...FREE_CHAMPIONS],
+      unlockedCues: [...FREE_CUES],
+      unlockedCloths: [...FREE_CLOTHS],
       createdAt: now,
       updatedAt: now,
     };
   }
 
   private applyServerResponse(data: SessionResponse) {
+    if (data.shopCatalog && typeof data.shopCatalog === 'object') {
+      this.applyShopCatalog(data.shopCatalog, false);
+    }
     if (typeof data.googleClientId === 'string') {
       const trimmed = data.googleClientId.trim();
       if (trimmed) this.googleClientId = trimmed;
@@ -446,6 +719,10 @@ export class ProfileManager {
       this.sessionToken = data.sessionToken;
       writeStorage(SESSION_TOKEN_KEY, data.sessionToken);
     }
+    if (typeof data.wsTicket === 'string' && data.wsTicket) {
+      this.cachedWsTicket = data.wsTicket;
+      this.cachedWsTicketAt = Date.now();
+    }
 
     if (data.user && typeof data.user.id === 'string') {
       const u = data.user;
@@ -456,22 +733,40 @@ export class ProfileManager {
           ? 'local'
           : 'guest';
       const selChamp = validChampion(u.selectedChampion, this.user.selectedChampion);
+      const selCue = validCue(u.selectedCue, this.user.selectedCue || 'classic');
+      const selCloth = validCloth(u.selectedCloth, this.user.selectedCloth || DEFAULT_CLOTH_ID);
       this.user = {
         id: u.id,
         username: String(u.username || ''),
         email: String(u.email || ''),
         displayName: String(u.displayName || 'Cơ thủ').slice(0, 22),
+        bio: String(u.bio || '').slice(0, 60),
         avatarUrl: String(u.avatarUrl || ''),
         selectedChampion: selChamp,
+        selectedCue: selCue,
+        selectedCloth: selCloth,
         authProvider: provider,
         matchesPlayed: Number(u.matchesPlayed) || 0,
         wins: Number(u.wins) || 0,
         highRun: Number(u.highRun) || 0,
         coins: Number.isFinite(Number(u.coins)) ? Math.max(0, Math.floor(Number(u.coins))) : 100,
         rankPoints: Math.max(0, Math.floor(Number(u.rankPoints) || 0)),
+        peakRankPoints: Math.max(
+          Math.max(0, Math.floor(Number(u.rankPoints) || 0)),
+          Math.max(0, Math.floor(Number(u.peakRankPoints) || 0))
+        ),
         rankWins: Math.max(0, Math.floor(Number(u.rankWins) || 0)),
         rankLosses: Math.max(0, Math.floor(Number(u.rankLosses) || 0)),
+        modeStats: u.modeStats,
+        recentMatches: Array.isArray(u.recentMatches) ? u.recentMatches.slice(0, 10) : [],
         unlockedChampions: sanitizeUnlockedList(u.unlockedChampions, selChamp),
+        unlockedCues: sanitizeUnlockedCueList(
+          u.unlockedCues,
+          selCue,
+          Math.max(0, Math.floor(Number(u.rankPoints) || 0))
+        ),
+        unlockedCloths: sanitizeUnlockedClothList(u.unlockedCloths, selCloth),
+        discordRewardClaimed: Boolean(u.discordRewardClaimed),
         isAdmin: u.isAdmin === true && isStrictAdminUser(u.username),
         isBanned: Boolean(u.isBanned),
         banReason: String(u.banReason || ''),
@@ -483,6 +778,8 @@ export class ProfileManager {
       this.serverOnline = true;
       writeStorage(NICK_KEY, this.user.displayName);
       writeStorage(CHAMP_KEY, this.user.selectedChampion);
+      writeStorage(CUE_KEY, this.user.selectedCue);
+      writeStorage(CLOTH_KEY, this.user.selectedCloth);
       if (this.authenticated) {
         writeStorage(PROFILE_CACHE_KEY, JSON.stringify(this.user));
       } else {
@@ -508,20 +805,43 @@ export class ProfileManager {
   }
 
   async fetchWsTicket(): Promise<string> {
-    if (!this.isAuthenticated()) return '';
-    try {
-      const res = await fetch(buildApiUrl('/api/auth/ws-ticket'), {
-        method: 'GET',
-        headers: this.getAuthHeaders(),
-        credentials: 'include',
-        cache: 'no-store',
-      });
-      if (!res.ok) return '';
-      const data = (await res.json().catch(() => ({}))) as { authenticated?: boolean; wsTicket?: string };
-      return data.authenticated && typeof data.wsTicket === 'string' ? data.wsTicket : '';
-    } catch {
+    if (!this.isAuthenticated()) {
+      this.cachedWsTicket = '';
+      this.cachedWsTicketAt = 0;
       return '';
     }
+    if (this.cachedWsTicket && Date.now() - this.cachedWsTicketAt < 75_000) {
+      return this.cachedWsTicket;
+    }
+    if (this.inflightWsTicket) {
+      return this.inflightWsTicket;
+    }
+    const job = (async () => {
+      try {
+        const res = await fetch(buildApiUrl('/api/auth/ws-ticket'), {
+          method: 'GET',
+          headers: this.getAuthHeaders(),
+          credentials: 'include',
+          cache: 'no-store',
+        });
+        if (!res.ok) return '';
+        const data = (await res.json().catch(() => ({}))) as { authenticated?: boolean; wsTicket?: string };
+        if (data.authenticated && typeof data.wsTicket === 'string' && data.wsTicket) {
+          this.cachedWsTicket = data.wsTicket;
+          this.cachedWsTicketAt = Date.now();
+          return data.wsTicket;
+        }
+        return '';
+      } catch {
+        return '';
+      }
+    })();
+    this.inflightWsTicket = job;
+    return job.finally(() => {
+      if (this.inflightWsTicket === job) {
+        this.inflightWsTicket = null;
+      }
+    });
   }
 
   async initSession(): Promise<UserProfile> {
@@ -625,17 +945,43 @@ export class ProfileManager {
 
   async saveProfile(patch: {
     displayName?: string;
+    bio?: string;
     selectedChampion?: ChampionId;
+    selectedCue?: CueId;
+    selectedCloth?: ClothId;
   }): Promise<{ ok: boolean; user: UserProfile; synced: boolean }> {
     if (patch.displayName !== undefined) {
       const cleanName = patch.displayName.replace(/[\r\n\t<>&"]/g, '').trim() || 'Cơ thủ';
       this.user = { ...this.user, displayName: cleanName.slice(0, 22), updatedAt: Date.now() };
       writeStorage(NICK_KEY, this.user.displayName);
     }
+    if (patch.bio !== undefined) {
+      const cleanBio = patch.bio
+        .replace(/[\r\n\t<>]/g, ' ')
+        .replace(/https?:\/\/\S+/gi, '')
+        .replace(/\b(?:www\.|discord\.gg\/)\S+/gi, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim()
+        .slice(0, 60);
+      this.user = { ...this.user, bio: cleanBio, updatedAt: Date.now() };
+    }
     if (patch.selectedChampion !== undefined) {
       const cleanChamp = validChampion(patch.selectedChampion, this.user.selectedChampion);
       this.user = { ...this.user, selectedChampion: cleanChamp, updatedAt: Date.now() };
       writeStorage(CHAMP_KEY, this.user.selectedChampion);
+    }
+    if (patch.selectedCue !== undefined) {
+      const cleanCue = normalizeCueId(patch.selectedCue);
+      this.user = { ...this.user, selectedCue: cleanCue, updatedAt: Date.now() };
+      writeStorage(CUE_KEY, this.user.selectedCue);
+    }
+    if (patch.selectedCloth !== undefined) {
+      const cleanCloth = normalizeClothId(patch.selectedCloth);
+      this.user = { ...this.user, selectedCloth: cleanCloth, updatedAt: Date.now() };
+      writeStorage(CLOTH_KEY, this.user.selectedCloth);
+    }
+    if (this.user.id) {
+      this.publicProfileCache.delete(this.user.id);
     }
     if (this.isAuthenticated()) {
       writeStorage(PROFILE_CACHE_KEY, JSON.stringify(this.user));
@@ -653,7 +999,10 @@ export class ProfileManager {
         credentials: 'include',
         body: JSON.stringify({
           displayName: this.user.displayName,
+          bio: this.user.bio ?? '',
           selectedChampion: this.user.selectedChampion,
+          selectedCue: this.user.selectedCue,
+          selectedCloth: this.user.selectedCloth,
         }),
       });
       if (res.ok) {
@@ -674,6 +1023,68 @@ export class ProfileManager {
   hasUnlockedChampion(id: ChampionId): boolean {
     if (FREE_CHAMPIONS.includes(id)) return true;
     return this.user.unlockedChampions.includes(id);
+  }
+
+  hasUnlockedCue(id: CueId): boolean {
+    if (FREE_CUES.includes(id)) return true;
+    const rankReq = getCueRankRequirement(id);
+    if (rankReq && this.user.rankPoints >= rankReq.minRankPoints) return true;
+    return this.user.unlockedCues.includes(id);
+  }
+
+  hasUnlockedCloth(id: ClothId): boolean {
+    if (FREE_CLOTHS.includes(id)) return true;
+    return this.user.unlockedCloths.includes(id);
+  }
+
+  async unlockCloth(
+    clothId: ClothId,
+    equip = true
+  ): Promise<{ ok: boolean; error?: string; user?: UserProfile }> {
+    if (!this.isAuthenticated()) {
+      return { ok: false, error: 'Vui lòng đăng nhập để mở khóa nỉ bàn.' };
+    }
+    try {
+      const res = await fetch(buildApiUrl('/api/shop/unlock'), {
+        method: 'POST',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify({ clothId, equip }),
+      });
+      const data = (await res.json().catch(() => ({}))) as SessionResponse;
+      if (!res.ok || !data.ok || !data.user) {
+        return { ok: false, error: data.error || 'Không thể mở khóa nỉ bàn.' };
+      }
+      this.applyServerResponse(data);
+      return { ok: true, user: this.user };
+    } catch {
+      return { ok: false, error: 'Không kết nối được máy chủ cửa hàng.' };
+    }
+  }
+
+  async unlockCue(
+    cueId: CueId,
+    equip = true
+  ): Promise<{ ok: boolean; error?: string; user?: UserProfile }> {
+    if (!this.isAuthenticated()) {
+      return { ok: false, error: 'Vui lòng đăng nhập để mở khóa cơ bida.' };
+    }
+    try {
+      const res = await fetch(buildApiUrl('/api/shop/unlock'), {
+        method: 'POST',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify({ cueId, equip }),
+      });
+      const data = (await res.json().catch(() => ({}))) as SessionResponse;
+      if (!res.ok || !data.ok || !data.user) {
+        return { ok: false, error: data.error || 'Không thể mở khóa cơ bida.' };
+      }
+      this.applyServerResponse(data);
+      return { ok: true, user: this.user };
+    } catch {
+      return { ok: false, error: 'Không kết nối được máy chủ cửa hàng.' };
+    }
   }
 
   async unlockChampion(
@@ -701,7 +1112,222 @@ export class ProfileManager {
     }
   }
 
-  async fetchLeaderboard(): Promise<{
+  hasClaimedDiscordReward(): boolean {
+    return Boolean(this.user.discordRewardClaimed);
+  }
+
+  async claimDiscordReward(): Promise<{
+    ok: boolean;
+    alreadyClaimed?: boolean;
+    coinsAdded?: number;
+    error?: string;
+    user?: UserProfile;
+  }> {
+    if (!this.isAuthenticated()) {
+      return { ok: false, error: 'Vui lòng đăng nhập tài khoản để nhận thưởng Discord.' };
+    }
+    try {
+      const res = await fetch(buildApiUrl('/api/profile/discord-reward'), {
+        method: 'POST',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify({}),
+      });
+      const data = (await res.json().catch(() => ({}))) as SessionResponse;
+      if (!res.ok || !data.ok || !data.user) {
+        return { ok: false, error: data.error || 'Không thể xác nhận thưởng Discord.' };
+      }
+      this.applyServerResponse(data);
+      return {
+        ok: true,
+        alreadyClaimed: Boolean(data.alreadyClaimed),
+        coinsAdded: Number(data.coinsAdded) || 0,
+        user: this.user,
+      };
+    } catch {
+      return { ok: false, error: 'Không kết nối được máy chủ để nhận thưởng.' };
+    }
+  }
+
+  invalidateSocialAndLeaderboardCaches(specificUid?: string) {
+    this.friendsOverviewCache = null;
+    this.playerSearchCache.clear();
+    if (specificUid) {
+      this.publicProfileCache.delete(specificUid);
+    } else {
+      this.publicProfileCache.clear();
+    }
+  }
+
+  async fetchPublicProfile(
+    idOrHandle: string,
+    force = false
+  ): Promise<{ ok: boolean; profile?: PublicPlayerProfile; error?: string }> {
+    const key = idOrHandle.trim();
+    if (!key) return { ok: false, error: 'Định danh người chơi trống.' };
+    const now = Date.now();
+    if (!force) {
+      const hit = this.publicProfileCache.get(key);
+      if (hit && hit.expiresAt > now) {
+        return { ok: true, profile: hit.data };
+      }
+      const pending = this.inflightPublicProfiles.get(key);
+      if (pending) return pending;
+    }
+    const job = (async () => {
+      try {
+        const res = await fetch(buildApiUrl(`/api/users/${encodeURIComponent(key)}`), {
+          method: 'GET',
+          headers: this.authHeaders(),
+          credentials: 'include',
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          profile?: PublicPlayerProfile;
+          error?: string;
+        };
+        if (!res.ok || !data.ok || !data.profile) {
+          return { ok: false, error: data.error || 'Không tìm thấy hồ sơ cơ thủ này.' };
+        }
+        if (this.publicProfileCache.size >= 40) {
+          const firstKey = this.publicProfileCache.keys().next().value;
+          if (firstKey) this.publicProfileCache.delete(firstKey);
+        }
+        const exp = Date.now() + 25_000;
+        this.publicProfileCache.set(key, { data: data.profile, expiresAt: exp });
+        this.publicProfileCache.set(data.profile.id, { data: data.profile, expiresAt: exp });
+        return { ok: true, profile: data.profile };
+      } catch {
+        return { ok: false, error: 'Không kết nối được máy chủ hồ sơ.' };
+      }
+    })();
+    this.inflightPublicProfiles.set(key, job);
+    return job.finally(() => {
+      if (this.inflightPublicProfiles.get(key) === job) {
+        this.inflightPublicProfiles.delete(key);
+      }
+    });
+  }
+
+  async fetchFriendsOverview(
+    force = false
+  ): Promise<{ ok: boolean; data?: FriendsOverviewData; error?: string }> {
+    if (!this.isAuthenticated()) {
+      return { ok: false, error: 'Vui lòng đăng nhập để dùng tính năng Bạn bè.' };
+    }
+    const now = Date.now();
+    if (!force && this.friendsOverviewCache && this.friendsOverviewCache.expiresAt > now) {
+      return { ok: true, data: this.friendsOverviewCache.data };
+    }
+    if (!force && this.inflightFriendsOverview) {
+      return this.inflightFriendsOverview;
+    }
+    const job = (async () => {
+      try {
+        const res = await fetch(buildApiUrl('/api/friends'), {
+          method: 'GET',
+          headers: this.authHeaders(),
+          credentials: 'include',
+        });
+        const json = (await res.json().catch(() => ({}))) as Partial<FriendsOverviewData> & {
+          ok?: boolean;
+          error?: string;
+        };
+        if (!res.ok || !json.ok) {
+          return { ok: false, error: json.error || 'Không tải được danh sách bạn bè.' };
+        }
+        const payload: FriendsOverviewData = {
+          friends: Array.isArray(json.friends) ? json.friends : [],
+          incoming: Array.isArray(json.incoming) ? json.incoming : [],
+          outgoing: Array.isArray(json.outgoing) ? json.outgoing : [],
+          recentOpponents: Array.isArray(json.recentOpponents) ? json.recentOpponents : [],
+        };
+        this.friendsOverviewCache = { data: payload, expiresAt: Date.now() + 20_000 };
+        return { ok: true, data: payload };
+      } catch {
+        return { ok: false, error: 'Không kết nối được máy chủ bạn bè.' };
+      }
+    })();
+    this.inflightFriendsOverview = job;
+    return job.finally(() => {
+      if (this.inflightFriendsOverview === job) {
+        this.inflightFriendsOverview = null;
+      }
+    });
+  }
+
+  async searchPlayers(
+    query: string,
+    signal?: AbortSignal
+  ): Promise<{ ok: boolean; results: FriendCardItem[]; error?: string }> {
+    const clean = (query.startsWith('@') ? query.slice(1) : query).trim().toLowerCase();
+    if (clean.length < 2) return { ok: true, results: [] };
+    const hit = this.playerSearchCache.get(clean);
+    if (hit && hit.expiresAt > Date.now()) {
+      return { ok: true, results: hit.results };
+    }
+    try {
+      const res = await fetch(buildApiUrl(`/api/friends/search?q=${encodeURIComponent(clean)}`), {
+        method: 'GET',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        signal,
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        results?: FriendCardItem[];
+        error?: string;
+      };
+      if (!res.ok || !json.ok) {
+        return { ok: false, results: [], error: json.error || 'Không thể tìm kiếm.' };
+      }
+      const list = Array.isArray(json.results) ? json.results : [];
+      if (this.playerSearchCache.size >= 24) this.playerSearchCache.clear();
+      this.playerSearchCache.set(clean, { results: list, expiresAt: Date.now() + 20_000 });
+      return { ok: true, results: list };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return { ok: true, results: [] };
+      }
+      return { ok: false, results: [], error: 'Mất kết nối máy chủ.' };
+    }
+  }
+
+  async friendAction(
+    targetUid: string,
+    action: 'request' | 'accept' | 'remove' | 'block' | 'unblock'
+  ): Promise<{ ok: boolean; relation?: FriendRelation; pendingCount?: number; error?: string }> {
+    if (!this.isAuthenticated()) {
+      return { ok: false, error: 'Vui lòng đăng nhập để kết bạn.' };
+    }
+    try {
+      const res = await fetch(buildApiUrl('/api/friends/action'), {
+        method: 'POST',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify({ targetUid, action }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        relation?: FriendRelation;
+        pendingCount?: number;
+        error?: string;
+      };
+      if (!res.ok || !json.ok) {
+        return { ok: false, error: json.error || 'Không thể thực hiện thao tác.' };
+      }
+      this.invalidateSocialAndLeaderboardCaches(targetUid);
+      return {
+        ok: true,
+        relation: json.relation,
+        pendingCount: typeof json.pendingCount === 'number' ? json.pendingCount : undefined,
+      };
+    } catch {
+      return { ok: false, error: 'Không kết nối được máy chủ.' };
+    }
+  }
+
+  async fetchLeaderboard(force = false): Promise<{
     ok: boolean;
     entries: LeaderboardEntry[];
     me: LeaderboardEntry | null;
@@ -711,23 +1337,62 @@ export class ProfileManager {
     winsMe: LeaderboardEntry | null;
     error?: string;
   }> {
-    try {
-      const res = await fetch(buildApiUrl('/api/leaderboard'), {
-        method: 'GET',
-        headers: this.authHeaders(),
-        credentials: 'include',
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        entries?: LeaderboardEntry[];
-        me?: LeaderboardEntry | null;
-        rankEntries?: LeaderboardEntry[];
-        rankMe?: LeaderboardEntry | null;
-        winsEntries?: LeaderboardEntry[];
-        winsMe?: LeaderboardEntry | null;
-        error?: string;
-      };
-      if (!res.ok || !data.ok) {
+    const now = Date.now();
+    if (!force && this.leaderboardMemCache && this.leaderboardMemCache.expiresAt > now) {
+      return this.leaderboardMemCache.data;
+    }
+    if (!force && this.inflightLeaderboard) {
+      return this.inflightLeaderboard;
+    }
+    const job = (async () => {
+      try {
+        const res = await fetch(buildApiUrl('/api/leaderboard'), {
+          method: 'GET',
+          headers: this.authHeaders(),
+          credentials: 'include',
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          entries?: LeaderboardEntry[];
+          me?: LeaderboardEntry | null;
+          rankEntries?: LeaderboardEntry[];
+          rankMe?: LeaderboardEntry | null;
+          winsEntries?: LeaderboardEntry[];
+          winsMe?: LeaderboardEntry | null;
+          error?: string;
+        };
+        if (!res.ok || !data.ok) {
+          return {
+            ok: false,
+            entries: [],
+            me: null,
+            rankEntries: [],
+            rankMe: null,
+            winsEntries: [],
+            winsMe: null,
+            error: data.error || 'Không tải được bảng xếp hạng.',
+          };
+        }
+        const rankEntries = Array.isArray(data.rankEntries)
+          ? data.rankEntries
+          : Array.isArray(data.entries)
+          ? data.entries
+          : [];
+        const rankMe = data.rankMe !== undefined ? data.rankMe : data.me ?? null;
+        const winsEntries = Array.isArray(data.winsEntries) ? data.winsEntries : [];
+        const winsMe = data.winsMe ?? null;
+        const okPayload = {
+          ok: true,
+          entries: rankEntries,
+          me: rankMe,
+          rankEntries,
+          rankMe,
+          winsEntries,
+          winsMe,
+        };
+        this.leaderboardMemCache = { data: okPayload, expiresAt: Date.now() + 25_000 };
+        return okPayload;
+      } catch {
         return {
           ok: false,
           entries: [],
@@ -736,38 +1401,16 @@ export class ProfileManager {
           rankMe: null,
           winsEntries: [],
           winsMe: null,
-          error: data.error || 'Không tải được bảng xếp hạng.',
+          error: 'Mất kết nối máy chủ.',
         };
       }
-      const rankEntries = Array.isArray(data.rankEntries)
-        ? data.rankEntries
-        : Array.isArray(data.entries)
-        ? data.entries
-        : [];
-      const rankMe = data.rankMe !== undefined ? data.rankMe : data.me ?? null;
-      const winsEntries = Array.isArray(data.winsEntries) ? data.winsEntries : [];
-      const winsMe = data.winsMe ?? null;
-      return {
-        ok: true,
-        entries: rankEntries,
-        me: rankMe,
-        rankEntries,
-        rankMe,
-        winsEntries,
-        winsMe,
-      };
-    } catch {
-      return {
-        ok: false,
-        entries: [],
-        me: null,
-        rankEntries: [],
-        rankMe: null,
-        winsEntries: [],
-        winsMe: null,
-        error: 'Mất kết nối máy chủ.',
-      };
-    }
+    })();
+    this.inflightLeaderboard = job;
+    return job.finally(() => {
+      if (this.inflightLeaderboard === job) {
+        this.inflightLeaderboard = null;
+      }
+    });
   }
 
   applyRankedSettlement(entry: RankSettleEntry): MatchRewardSummary {
@@ -776,10 +1419,13 @@ export class ProfileManager {
     const oldTier = getRankTier(oldRp);
     const newTier = getRankTier(newRp);
     if (this.user.id === entry.userId || !this.user.id) {
+      this.leaderboardMemCache = null;
+      this.invalidateSocialAndLeaderboardCaches();
       this.user = {
         ...this.user,
         coins: Math.max(0, Math.floor(Number(entry.coins) || this.user.coins)),
         rankPoints: newRp,
+        peakRankPoints: Math.max(this.user.peakRankPoints ?? 0, oldRp, newRp),
         rankWins: this.user.rankWins + (entry.won ? 1 : 0),
         rankLosses: this.user.rankLosses + (entry.won ? 0 : 1),
         matchesPlayed: this.user.matchesPlayed + 1,
@@ -810,6 +1456,8 @@ export class ProfileManager {
     const tier = getRankTier(rp);
     const counted = !entry.pairCapped;
     if (this.user.id === entry.userId || !this.user.id) {
+      this.leaderboardMemCache = null;
+      this.invalidateSocialAndLeaderboardCaches();
       this.user = {
         ...this.user,
         coins: Math.max(0, Math.floor(Number(entry.coins) || this.user.coins)),
@@ -843,6 +1491,8 @@ export class ProfileManager {
     won: boolean;
     highRun: number;
     isRanked?: boolean;
+    oppName?: string;
+    oppChampion?: ChampionId;
   }): Promise<MatchRewardSummary | null> {
     if (!this.isAuthenticated()) return null;
     if (params.isRanked) return null;
@@ -874,6 +1524,8 @@ export class ProfileManager {
           won: params.won,
           highRun: clampedRun,
           isRanked: false,
+          ...(params.oppName ? { oppName: params.oppName } : {}),
+          ...(params.oppChampion ? { oppChampion: params.oppChampion } : {}),
         }),
       });
       if (res.ok) {
@@ -967,6 +1619,10 @@ export class ProfileManager {
       if (!res.ok || !json.ok || !json.summary || !Array.isArray(json.users)) {
         return { ok: false, error: json.error || 'Không thể tải danh sách quản trị.' };
       }
+      const catalog = json.shopCatalog ? normalizeShopCatalog(json.shopCatalog) : this.shopCatalog;
+      if (json.shopCatalog) {
+        this.applyShopCatalog(catalog, false);
+      }
       return {
         ok: true,
         data: {
@@ -975,9 +1631,75 @@ export class ProfileManager {
           rooms: Array.isArray(json.rooms) ? json.rooms : [],
           bannedNetworks: Array.isArray(json.bannedNetworks) ? json.bannedNetworks : [],
           auditLogs: Array.isArray(json.auditLogs) ? json.auditLogs : [],
+          shopCatalog: catalog,
+          discordWebhook:
+            json.discordWebhook && typeof json.discordWebhook === 'object'
+              ? {
+                  configured: Boolean(json.discordWebhook.configured),
+                  enabled: Boolean(json.discordWebhook.enabled),
+                  hint: String(json.discordWebhook.hint || ''),
+                }
+              : undefined,
           serverTime: Number(json.serverTime) || Date.now(),
         },
       };
+    } catch {
+      return { ok: false, error: 'Không kết nối được máy chủ quản trị.' };
+    }
+  }
+
+  async adminSetDiscordWebhookEnabled(
+    enabled: boolean
+  ): Promise<{ ok: boolean; discordWebhook?: DiscordWebhookStatus; error?: string }> {
+    try {
+      const res = await fetch(buildApiUrl('/api/admin/discord'), {
+        method: 'PUT',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify({ enabled }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        discordWebhook?: DiscordWebhookStatus;
+        error?: string;
+      };
+      if (!res.ok || !json.ok || !json.discordWebhook) {
+        return { ok: false, error: json.error || 'Không thể cập nhật trạng thái Discord Webhook.' };
+      }
+      return {
+        ok: true,
+        discordWebhook: {
+          configured: Boolean(json.discordWebhook.configured),
+          enabled: Boolean(json.discordWebhook.enabled),
+          hint: String(json.discordWebhook.hint || ''),
+        },
+      };
+    } catch {
+      return { ok: false, error: 'Không kết nối được máy chủ quản trị.' };
+    }
+  }
+
+  async adminUpdateShopCatalog(
+    shopCatalog: ShopCatalogConfig
+  ): Promise<{ ok: boolean; shopCatalog?: ShopCatalogConfig; error?: string }> {
+    try {
+      const res = await fetch(buildApiUrl('/api/admin/shop'), {
+        method: 'PUT',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify({ shopCatalog }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        shopCatalog?: unknown;
+        error?: string;
+      };
+      if (!res.ok || !json.ok || !json.shopCatalog) {
+        return { ok: false, error: json.error || 'Không thể lưu bảng giá cửa hàng.' };
+      }
+      const next = normalizeShopCatalog(json.shopCatalog);
+      this.applyShopCatalog(next, true);
+      return { ok: true, shopCatalog: next };
     } catch {
       return { ok: false, error: 'Không kết nối được máy chủ quản trị.' };
     }

@@ -1,4 +1,4 @@
-import type { EmoteId } from '../types/game';
+import type { CueId, EmoteId } from '../types/game';
 
 export type UiClickVariant = 'tap' | 'confirm' | 'back';
 
@@ -18,6 +18,7 @@ const EMOTE_MP3_URLS: Partial<Record<EmoteId, string>> = {
   clap: './assets/sounds/clap.mp3',
   flex: './assets/sounds/flex.mp3',
   jump: './assets/sounds/jump.mp3',
+  shrug: './assets/sounds/shrug.mp3',
 };
 
 export class SoundEngine {
@@ -26,6 +27,7 @@ export class SoundEngine {
   private bgmAudio: HTMLAudioElement | null = null;
   private bgmSource: MediaElementAudioSourceNode | null = null;
   private bgmGain: GainNode | null = null;
+  private cachedElementVolumeSupport: boolean | null = null;
   private bgmVolume = DEFAULT_BGM_VOLUME;
   private lastNonZeroBgmVolume = DEFAULT_BGM_VOLUME;
   private sfxVolume = DEFAULT_SFX_VOLUME;
@@ -34,11 +36,16 @@ export class SoundEngine {
   private userUnlocked = false;
   private bgmStartedOnce = false;
   private bgmPlayPending = false;
+  private wasHidden = false;
+  private kickedSinceResume = false;
+  private contextWedged = false;
+  private healthProbeTimer: number | null = null;
   private bgmFadeRaf: number | null = null;
   private lastStepTime = 0;
   private lastBallClackTime = 0;
   private lastCushionTime = 0;
   private lastUiClickTime = 0;
+  private emoteRawBytes = new Map<EmoteId, Promise<ArrayBuffer | null>>();
   private emoteBuffers = new Map<EmoteId, AudioBuffer>();
   private emoteLoading = new Map<EmoteId, Promise<AudioBuffer | null>>();
   private activeEmoteSource: AudioBufferSourceNode | null = null;
@@ -80,6 +87,18 @@ export class SoundEngine {
       document.addEventListener('visibilitychange', () => {
         this.handleVisibilityChange();
       });
+      window.addEventListener('focus', () => {
+        if (!document.hidden) this.handleAppResume();
+      });
+      window.addEventListener('pageshow', (e) => {
+        if (e.persisted || !document.hidden) this.handleAppResume();
+      });
+
+      if (typeof fetch === 'function') {
+        window.setTimeout(() => {
+          this.prefetchEmoteBytes();
+        }, 900);
+      }
     }
   }
 
@@ -96,33 +115,214 @@ export class SoundEngine {
     return clamped * clamped;
   }
 
-  private ensureRawContext(): AudioContext | null {
-    if (!this.ctx && typeof window !== 'undefined') {
-      const AC =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (AC) this.ctx = new AC();
+  private configureAudioSession() {
+    if (typeof navigator === 'undefined') return;
+    try {
+      const nav = navigator as Navigator & { audioSession?: { type?: string } };
+      if (nav.audioSession && nav.audioSession.type !== 'playback') {
+        nav.audioSession.type = 'playback';
+      }
+    } catch {
+      // ignore unsupported browsers
     }
-    if (this.ctx && this.ctx.state !== 'running' && this.ctx.state !== 'closed') {
-      this.ctx.resume().catch(() => {});
+  }
+
+  private supportsElementVolume(): boolean {
+    if (this.cachedElementVolumeSupport !== null) return this.cachedElementVolumeSupport;
+    if (typeof Audio === 'undefined') {
+      this.cachedElementVolumeSupport = true;
+      return true;
+    }
+    try {
+      const probe = new Audio();
+      probe.volume = 0.37;
+      this.cachedElementVolumeSupport = Math.abs(probe.volume - 0.37) < 0.05;
+    } catch {
+      this.cachedElementVolumeSupport = false;
+    }
+    return this.cachedElementVolumeSupport;
+  }
+
+  private createFreshRawContext(): AudioContext | null {
+    if (typeof window === 'undefined') return null;
+    const AC =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AC) return null;
+    try {
+      const ctx = new AC();
+      this.ctx = ctx;
+      ctx.addEventListener?.('statechange', () => {
+        if (this.ctx !== ctx) return;
+        const st = ctx.state as string;
+        if (st === 'interrupted' || st === 'suspended') {
+          this.kickedSinceResume = false;
+          if (!document.hidden && this.userUnlocked) {
+            void ctx.resume().catch(() => {});
+          }
+        } else if (st === 'running') {
+          this.contextWedged = false;
+          this.syncMasterGain();
+        } else if (st === 'closed') {
+          this.contextWedged = true;
+        }
+      });
+      return ctx;
+    } catch {
+      return null;
+    }
+  }
+
+  private kickContext(ctx: AudioContext) {
+    if (this.kickedSinceResume || (ctx.state as string) === 'closed') return;
+    try {
+      const buf = ctx.createBuffer(1, 1, Math.max(22050, ctx.sampleRate || 44100));
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.start(0);
+      this.kickedSinceResume = true;
+    } catch {
+      // ignore if browser blocks before user gesture
+    }
+  }
+
+  private rebuildContext() {
+    const oldCtx = this.ctx;
+    const hadBgmGraph = Boolean(this.bgmSource || this.bgmGain);
+    let savedBgmTime = 0;
+    let wasBgmPlaying = false;
+    if (hadBgmGraph && this.bgmAudio) {
+      savedBgmTime = Number.isFinite(this.bgmAudio.currentTime) ? this.bgmAudio.currentTime : 0;
+      wasBgmPlaying = !this.bgmAudio.paused;
+      try {
+        this.bgmAudio.pause();
+      } catch {
+        // ignore
+      }
+      try {
+        this.bgmSource?.disconnect();
+        this.bgmGain?.disconnect();
+      } catch {
+        // ignore
+      }
+      this.bgmAudio.removeAttribute('src');
+      this.bgmAudio = null;
+    }
+
+    this.bgmSource = null;
+    this.bgmGain = null;
+    this.masterGain = null;
+    this.activeEmoteSource = null;
+    this.emoteBuffers.clear();
+    this.emoteLoading.clear();
+    this.lastStepTime = 0;
+    this.lastBallClackTime = 0;
+    this.lastCushionTime = 0;
+    this.lastUiClickTime = 0;
+    this.kickedSinceResume = false;
+    this.contextWedged = false;
+    this.ctx = null;
+
+    if (oldCtx && oldCtx.state !== 'closed') {
+      try {
+        void oldCtx.close().catch(() => {});
+      } catch {
+        // ignore
+      }
+    }
+
+    const fresh = this.createFreshRawContext();
+    if (fresh && hadBgmGraph && this.bgmVolume > 0.001) {
+      const freshAudio = this.ensureBgmElement();
+      if (freshAudio && savedBgmTime > 0) {
+        try {
+          freshAudio.currentTime = savedBgmTime;
+        } catch {
+          freshAudio.addEventListener(
+            'loadedmetadata',
+            () => {
+              try {
+                freshAudio.currentTime = savedBgmTime;
+              } catch {
+                // ignore
+              }
+            },
+            { once: true }
+          );
+        }
+      }
+      if (wasBgmPlaying) {
+        this.startOrSyncBgm(false);
+      }
+    }
+  }
+
+  private scheduleHealthProbe(fromUserGesture = false) {
+    if (typeof window === 'undefined' || !this.ctx || !this.userUnlocked || document.hidden) return;
+    if (this.healthProbeTimer !== null) {
+      window.clearTimeout(this.healthProbeTimer);
+      this.healthProbeTimer = null;
+    }
+    const targetCtx = this.ctx;
+    const t0 = targetCtx.currentTime;
+    this.healthProbeTimer = window.setTimeout(() => {
+      this.healthProbeTimer = null;
+      if (this.ctx !== targetCtx || document.hidden || !this.userUnlocked) return;
+      const st = targetCtx.state as string;
+      const dt = targetCtx.currentTime - t0;
+      const stalledAfterGesture = fromUserGesture && st === 'suspended';
+      if (st === 'closed' || st === 'interrupted' || (st === 'running' && dt < 0.004) || stalledAfterGesture) {
+        this.contextWedged = true;
+        if (st !== 'closed') {
+          void targetCtx.resume().catch(() => {});
+        }
+      }
+    }, 260);
+  }
+
+  private ensureRawContext(allowCreate = false): AudioContext | null {
+    this.configureAudioSession();
+    if (this.ctx && (this.ctx.state as string) === 'closed') {
+      this.contextWedged = true;
+    }
+    if (!this.ctx && (this.userUnlocked || allowCreate)) {
+      this.createFreshRawContext();
+    }
+    if (this.ctx && this.ctx.state !== 'running' && (this.ctx.state as string) !== 'closed') {
+      void this.ctx
+        .resume()
+        .then(() => {
+          if (this.ctx && this.ctx.state === 'running') {
+            this.contextWedged = false;
+            this.kickContext(this.ctx);
+            this.syncMasterGain();
+          }
+        })
+        .catch(() => {});
     }
     return this.ctx;
   }
 
   private connectBgmGraph(audio: HTMLAudioElement): boolean {
-    if (this.bgmGain && this.bgmSource && this.ctx) {
+    // Only pipe <audio> through Web Audio GainNode on iOS/iPadOS where HTMLMediaElement.volume is read-only.
+    // On Desktop & Android, keeping <audio> native prevents AudioContext suspend/interrupt from killing BGM.
+    if (this.supportsElementVolume()) {
+      return false;
+    }
+    if (this.bgmGain && this.bgmSource && this.ctx && (this.ctx.state as string) !== 'closed') {
       return true;
     }
-    const ctx = this.ensureRawContext();
+    const ctx = this.ensureRawContext(true);
     if (!ctx) return false;
     try {
       const src = ctx.createMediaElementSource(audio);
       const gain = ctx.createGain();
-      gain.gain.setValueAtTime(0, ctx.currentTime);
+      gain.gain.setValueAtTime(this.computeBgmGain(this.bgmVolume), ctx.currentTime);
       src.connect(gain).connect(ctx.destination);
       this.bgmSource = src;
       this.bgmGain = gain;
-      // Keep HTMLMediaElement at 1.0 so GainNode controls volume smoothly on iOS Safari & Desktop alike
+      // Keep HTMLMediaElement at 1.0 so GainNode controls volume smoothly on iOS Safari
       audio.volume = 1.0;
       return true;
     } catch {
@@ -199,7 +399,7 @@ export class SoundEngine {
       audio.loop = true;
       audio.preload = 'auto';
       audio.setAttribute('playsinline', '');
-      audio.volume = 1.0;
+      audio.volume = this.supportsElementVolume() ? this.computeBgmGain(this.bgmVolume) : 1.0;
       audio.src = BGM_URL;
       // Explicit loop fallback for mobile browsers that occasionally stop on `ended`
       audio.addEventListener('ended', () => {
@@ -228,17 +428,25 @@ export class SoundEngine {
     const audio = this.ensureBgmElement();
     if (!audio) return;
     audio.loop = true;
-    const ctx = this.ensureRawContext();
-    if (ctx && ctx.state !== 'running' && ctx.state !== 'closed') {
+    const ctx = this.ensureRawContext(false);
+    if (ctx && ctx.state !== 'running' && (ctx.state as string) !== 'closed') {
       ctx.resume().catch(() => {});
     }
     this.connectBgmGraph(audio);
     const targetGain = this.computeBgmGain(this.bgmVolume);
+    const useFade = withFade && (!this.bgmGain || this.ctx?.state === 'running');
 
     if (audio.paused) {
       if (this.bgmPlayPending) return;
       this.bgmPlayPending = true;
-      if (withFade) {
+      if (audio.error) {
+        try {
+          audio.load();
+        } catch {
+          // ignore
+        }
+      }
+      if (useFade) {
         this.applyBgmGain(0, 0);
       } else {
         this.cancelBgmFade();
@@ -251,8 +459,8 @@ export class SoundEngine {
             this.bgmPlayPending = false;
             this.bgmStartedOnce = true;
             if (this.bgmVolume > 0.001 && !document.hidden) {
-              if (withFade) {
-                this.fadeBgmVolume(this.computeBgmGain(this.bgmVolume), 520);
+              if (useFade) {
+                this.fadeBgmVolume(this.computeBgmGain(this.bgmVolume), 420);
               } else {
                 this.cancelBgmFade();
                 this.applyBgmGain(this.computeBgmGain(this.bgmVolume), 0.02);
@@ -261,13 +469,14 @@ export class SoundEngine {
           })
           .catch(() => {
             this.bgmPlayPending = false;
-            // Autoplay blocked until next explicit user gesture
+            // Restore target gain so next user gesture play() never opens at 0 gain
+            this.applyBgmGain(this.computeBgmGain(this.bgmVolume), 0);
           });
       } else {
         this.bgmPlayPending = false;
         this.bgmStartedOnce = true;
       }
-    } else if (withFade) {
+    } else if (useFade) {
       this.fadeBgmVolume(targetGain, 260);
     } else {
       this.cancelBgmFade();
@@ -276,14 +485,46 @@ export class SoundEngine {
   }
 
   private handleVisibilityChange() {
-    if (!this.bgmAudio) return;
     if (document.hidden) {
+      this.wasHidden = true;
+      this.kickedSinceResume = false;
       this.cancelBgmFade();
-      if (!this.bgmAudio.paused) {
+      if (this.bgmAudio && !this.bgmAudio.paused) {
         this.bgmAudio.pause();
       }
-    } else if (this.userUnlocked && this.bgmVolume > 0.001) {
-      this.startOrSyncBgm(true);
+      return;
+    }
+    this.handleAppResume();
+  }
+
+  handleAppResume() {
+    if (typeof window === 'undefined' || document.hidden) return;
+    this.configureAudioSession();
+    if (this.ctx) {
+      const st = this.ctx.state as string;
+      if (st === 'closed' || st === 'interrupted') {
+        this.contextWedged = true;
+      }
+      if (st !== 'closed') {
+        this.kickedSinceResume = false;
+        void this.ctx
+          .resume()
+          .then(() => {
+            if (this.ctx && this.ctx.state === 'running') {
+              this.contextWedged = false;
+              this.kickContext(this.ctx);
+              this.syncMasterGain();
+            }
+          })
+          .catch(() => {});
+      }
+      if (this.wasHidden) {
+        this.wasHidden = false;
+        this.scheduleHealthProbe(false);
+      }
+    }
+    if (this.userUnlocked && this.bgmVolume > 0.001) {
+      this.startOrSyncBgm(false);
     }
   }
 
@@ -311,12 +552,55 @@ export class SoundEngine {
 
   private ensureContext(): AudioContext | null {
     if (this.muted || this.sfxVolume <= 0.001) return null;
-    const ctx = this.ensureRawContext();
+    if (!this.ctx && !this.userUnlocked) return null;
+    const ctx = this.ensureRawContext(false);
     if (ctx) {
       this.getOutput(ctx);
       this.preloadEmoteMp3s();
     }
     return ctx;
+  }
+
+  private createExpNoiseBuffer(ctx: AudioContext, durSec: number, decaySec: number): AudioBuffer {
+    const sampleCount = Math.max(1, Math.floor(ctx.sampleRate * durSec));
+    const buf = ctx.createBuffer(1, sampleCount, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < data.length; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * decaySec));
+    }
+    return buf;
+  }
+
+  private prefetchEmoteBytes() {
+    if (this.muted || this.sfxVolume <= 0.001 || typeof fetch !== 'function') return;
+    for (const [id, url] of Object.entries(EMOTE_MP3_URLS) as Array<[EmoteId, string]>) {
+      if (!this.emoteBuffers.has(id) && !this.emoteRawBytes.has(id)) {
+        void this.fetchEmoteRaw(id, url);
+      }
+    }
+  }
+
+  private fetchEmoteRaw(id: EmoteId, url: string): Promise<ArrayBuffer | null> {
+    const inflight = this.emoteRawBytes.get(id);
+    if (inflight) return inflight;
+    if (typeof fetch !== 'function') return Promise.resolve(null);
+
+    const job = (async () => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) {
+          this.emoteRawBytes.delete(id);
+          return null;
+        }
+        return await res.arrayBuffer();
+      } catch {
+        this.emoteRawBytes.delete(id);
+        return null;
+      }
+    })();
+
+    this.emoteRawBytes.set(id, job);
+    return job;
   }
 
   private preloadEmoteMp3s() {
@@ -337,10 +621,10 @@ export class SoundEngine {
       try {
         const ctx = this.ctx;
         if (!ctx) return null;
-        const res = await fetch(url);
-        if (!res.ok) return null;
-        const arr = await res.arrayBuffer();
-        const buf = await ctx.decodeAudioData(arr);
+        const raw = await this.fetchEmoteRaw(id, url);
+        if (!raw) return null;
+        // Slice before decodeAudioData so the cached ArrayBuffer stays reusable if AudioContext rebuilds.
+        const buf = await ctx.decodeAudioData(raw.slice(0));
         this.emoteBuffers.set(id, buf);
         return buf;
       } catch {
@@ -365,12 +649,13 @@ export class SoundEngine {
     }
     const now = ctx.currentTime;
     const dur = Math.min(buf.duration, maxDur);
+    const tailFade = buf.duration > maxDur ? 0.32 : Math.min(0.08, dur * 0.2);
     const src = ctx.createBufferSource();
     src.buffer = buf;
     const g = ctx.createGain();
     g.gain.setValueAtTime(gainLevel, now);
-    if (dur > 0.35) {
-      g.gain.setValueAtTime(gainLevel, now + dur - 0.3);
+    if (dur > tailFade + 0.04) {
+      g.gain.setValueAtTime(gainLevel, now + dur - tailFade);
       g.gain.linearRampToValueAtTime(0.001, now + dur);
     }
     src.connect(g).connect(this.getOutput(ctx));
@@ -384,8 +669,20 @@ export class SoundEngine {
 
   unlock() {
     this.userUnlocked = true;
-    this.ensureRawContext();
+    this.configureAudioSession();
+    if (this.contextWedged || (this.ctx && ((this.ctx.state as string) === 'closed' || (this.ctx.state as string) === 'interrupted'))) {
+      this.rebuildContext();
+    }
+    this.prefetchEmoteBytes();
+    const ctx = this.ensureRawContext(true);
+    if (ctx) {
+      this.kickContext(ctx);
+    }
     this.ensureContext();
+    this.syncMasterGain();
+    if (ctx && !document.hidden) {
+      this.scheduleHealthProbe(true);
+    }
     if (this.bgmVolume > 0.001 && (!this.bgmAudio || this.bgmAudio.paused)) {
       this.startOrSyncBgm(!this.bgmStartedOnce);
     } else if (this.bgmVolume > 0.001 && this.bgmAudio && !this.bgmAudio.paused) {
@@ -564,7 +861,7 @@ export class SoundEngine {
     }
   }
 
-  playCueStrike(power: number, miscued = false) {
+  playCueStrike(power: number, miscued = false, cueId?: CueId) {
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
@@ -589,6 +886,52 @@ export class SoundEngine {
       gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
       src.connect(bp).connect(gain).connect(this.getOutput(ctx));
       src.start(now);
+      return;
+    }
+
+    if (cueId === 'tube') {
+      // 1. Hollow fluorescent-tube "bop" thump (low air-cavity pitch drop)
+      const thump = ctx.createOscillator();
+      thump.type = 'sine';
+      thump.frequency.setValueAtTime(175 + power * 85, now);
+      thump.frequency.exponentialRampToValueAtTime(58, now + 0.085);
+      const gThump = ctx.createGain();
+      gThump.gain.setValueAtTime(vol * 0.92, now);
+      gThump.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+      thump.connect(gThump).connect(this.getOutput(ctx));
+      thump.start(now);
+      thump.stop(now + 0.105);
+
+      // 2. Subtle crisp glass tube ring partials (~2.5kHz & ~4.3kHz)
+      for (const [freq, amp, dur] of [
+        [2540 + Math.random() * 140, 0.22, 0.052],
+        [4280 + Math.random() * 200, 0.14, 0.036],
+      ] as const) {
+        const glassOsc = ctx.createOscillator();
+        glassOsc.type = 'sine';
+        glassOsc.frequency.setValueAtTime(freq, now);
+        const gGlass = ctx.createGain();
+        gGlass.gain.setValueAtTime(vol * amp, now);
+        gGlass.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+        glassOsc.connect(gGlass).connect(this.getOutput(ctx));
+        glassOsc.start(now);
+        glassOsc.stop(now + dur + 0.005);
+      }
+
+      // 3. Faint short electrical ballast buzz/crackle tail
+      const buzz = ctx.createOscillator();
+      buzz.type = 'sawtooth';
+      buzz.frequency.setValueAtTime(100, now);
+      const buzzFilter = ctx.createBiquadFilter();
+      buzzFilter.type = 'bandpass';
+      buzzFilter.frequency.setValueAtTime(420, now);
+      buzzFilter.Q.setValueAtTime(3.2, now);
+      const gBuzz = ctx.createGain();
+      gBuzz.gain.setValueAtTime(vol * 0.16, now + 0.006);
+      gBuzz.gain.exponentialRampToValueAtTime(0.0008, now + 0.155);
+      buzz.connect(buzzFilter).connect(gBuzz).connect(this.getOutput(ctx));
+      buzz.start(now);
+      buzz.stop(now + 0.165);
       return;
     }
 
@@ -736,64 +1079,122 @@ export class SoundEngine {
     if (now - this.lastStepTime < 0.36) return;
     this.lastStepTime = now;
 
-    const osc = ctx.createOscillator();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(98 + Math.random() * 18, now);
-    osc.frequency.exponentialRampToValueAtTime(42, now + 0.075);
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.09, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
-    osc.connect(g).connect(this.getOutput(ctx));
-    osc.start(now);
-    osc.stop(now + 0.085);
+    const jitter = 0.94 + Math.random() * 0.12;
+
+    // 1. Soft cushioned heel/sole thump on club carpet
+    const thump = ctx.createOscillator();
+    thump.type = 'sine';
+    thump.frequency.setValueAtTime(92 * jitter, now);
+    thump.frequency.exponentialRampToValueAtTime(46 * jitter, now + 0.065);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 280;
+    const gThump = ctx.createGain();
+    gThump.gain.setValueAtTime(0.0008, now);
+    gThump.gain.linearRampToValueAtTime(0.058, now + 0.006);
+    gThump.gain.exponentialRampToValueAtTime(0.0008, now + 0.072);
+    thump.connect(lp).connect(gThump).connect(this.getOutput(ctx));
+    thump.start(now);
+    thump.stop(now + 0.078);
+
+    // 2. Subtle leather-on-carpet brush transient
+    const scuffDur = 0.055;
+    const scuff = ctx.createBufferSource();
+    scuff.buffer = this.createExpNoiseBuffer(ctx, scuffDur, 0.018);
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = 640 * jitter;
+    bp.Q.value = 1.15;
+    const gScuff = ctx.createGain();
+    gScuff.gain.setValueAtTime(0.0008, now);
+    gScuff.gain.linearRampToValueAtTime(0.045, now + 0.005);
+    gScuff.gain.exponentialRampToValueAtTime(0.0008, now + scuffDur);
+    scuff.connect(bp).connect(gScuff).connect(this.getOutput(ctx));
+    scuff.start(now);
   }
 
   playChatPop() {
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
+    const jitter = 0.96 + Math.random() * 0.08;
+
+    // Tactile muted cork/marimba bubble tap (no harsh sine sweep)
     const osc = ctx.createOscillator();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(760, now);
-    osc.frequency.exponentialRampToValueAtTime(1120, now + 0.055);
+    osc.frequency.setValueAtTime(380 * jitter, now);
+    osc.frequency.exponentialRampToValueAtTime(520 * jitter, now + 0.042);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 1400;
     const g = ctx.createGain();
-    g.gain.setValueAtTime(0.001, now);
-    g.gain.linearRampToValueAtTime(0.09, now + 0.012);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
-    osc.connect(g).connect(this.getOutput(ctx));
+    g.gain.setValueAtTime(0.0008, now);
+    g.gain.linearRampToValueAtTime(0.068, now + 0.005);
+    g.gain.exponentialRampToValueAtTime(0.0008, now + 0.075);
+    osc.connect(lp).connect(g).connect(this.getOutput(ctx));
     osc.start(now);
-    osc.stop(now + 0.1);
+    osc.stop(now + 0.08);
+
+    const puffDur = 0.016;
+    const puff = ctx.createBufferSource();
+    puff.buffer = this.createExpNoiseBuffer(ctx, puffDur, 0.0035);
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = 1150;
+    bp.Q.value = 1.0;
+    const gPuff = ctx.createGain();
+    gPuff.gain.setValueAtTime(0.026, now);
+    gPuff.gain.exponentialRampToValueAtTime(0.0008, now + puffDur);
+    puff.connect(bp).connect(gPuff).connect(this.getOutput(ctx));
+    puff.start(now);
   }
 
   /**
-   * Classic crisp Gunny-style lobby megaphone herald chime (respects SFX slider & mute).
+   * Warm acoustic celesta/brass herald chime for lobby room invitations (respects SFX slider & mute).
    */
   playMegaphone() {
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
     [
-      [587.33, 0, 0.14, 0.12],
-      [880.0, 0.08, 0.28, 0.15],
+      [587.33, 0, 0.19, 0.095],
+      [880.0, 0.09, 0.34, 0.115],
     ].forEach(([freq, off, dur, peak]) => {
       const t = now + off;
-      const osc = ctx.createOscillator();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(freq, t);
+      const body = ctx.createOscillator();
+      body.type = 'triangle';
+      body.frequency.setValueAtTime(freq, t);
+
+      const overtone = ctx.createOscillator();
+      overtone.type = 'sine';
+      overtone.frequency.setValueAtTime(freq * 2, t);
+
+      const gOver = ctx.createGain();
+      gOver.gain.setValueAtTime(0.28, t);
+
       const lp = ctx.createBiquadFilter();
       lp.type = 'lowpass';
-      lp.frequency.value = 2600;
+      lp.frequency.value = 2100;
+      lp.Q.value = 0.7;
+
       const g = ctx.createGain();
-      g.gain.setValueAtTime(0.001, t);
+      g.gain.setValueAtTime(0.0008, t);
       g.gain.linearRampToValueAtTime(peak, t + 0.012);
-      g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-      osc.connect(lp).connect(g).connect(this.getOutput(ctx));
-      osc.start(t);
-      osc.stop(t + dur + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0008, t + dur);
+
+      body.connect(lp);
+      overtone.connect(gOver).connect(lp);
+      lp.connect(g).connect(this.getOutput(ctx));
+
+      body.start(t);
+      body.stop(t + dur + 0.02);
+      overtone.start(t);
+      overtone.stop(t + dur * 0.65);
     });
   }
 
   playEmote(emote: EmoteId) {
+    if (emote === 'wave') return;
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
@@ -891,23 +1292,6 @@ export class SoundEngine {
       return;
     }
 
-    if (emote === 'wave') {
-      // Warm upbeat 3-note greeting chime
-      [523.25, 659.25, 783.99].forEach((f, idx) => {
-        const t = now + idx * 0.085;
-        const osc = ctx.createOscillator();
-        osc.type = 'triangle';
-        osc.frequency.setValueAtTime(f, t);
-        const g = ctx.createGain();
-        g.gain.setValueAtTime(0.2, t);
-        g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
-        osc.connect(g).connect(this.getOutput(ctx));
-        osc.start(t);
-        osc.stop(t + 0.23);
-      });
-      return;
-    }
-
     if (emote === 'flex') {
       // Powerful brass-like champion chord swell
       [130.81, 196.0, 261.63].forEach((f) => {
@@ -930,20 +1314,24 @@ export class SoundEngine {
       return;
     }
 
-    // shrug: playful descending slide-whistle "wah-wah"
+    // Offline-only subtle muffled low brass fallback if shrug.mp3 has not cached yet
     [
-      [440, 350, 0, 0.22],
-      [330, 210, 0.24, 0.34],
+      [311.13, 277.18, 0, 0.22],
+      [261.63, 196.0, 0.24, 0.36],
     ].forEach(([f0, f1, off, dur]) => {
       const t = now + off;
       const osc = ctx.createOscillator();
       osc.type = 'triangle';
       osc.frequency.setValueAtTime(f0, t);
       osc.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 920;
       const g = ctx.createGain();
-      g.gain.setValueAtTime(0.22, t);
-      g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-      osc.connect(g).connect(this.getOutput(ctx));
+      g.gain.setValueAtTime(0.0008, t);
+      g.gain.linearRampToValueAtTime(0.12, t + 0.014);
+      g.gain.exponentialRampToValueAtTime(0.0008, t + dur);
+      osc.connect(lp).connect(g).connect(this.getOutput(ctx));
       osc.start(t);
       osc.stop(t + dur + 0.02);
     });

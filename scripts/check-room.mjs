@@ -46,11 +46,15 @@ try {
   for(let i=1;i<4;i++) send(i,{type:'guest_pick',champion:'ekko',name:'Guest '+i,ready:true});
   await until(()=>peers.every(ws=>ws.state.seats.every(s=>s.ready)));
   const gestures=['laugh','clap','jump','wave','flex','shrug'];
-  for (const emoteId of gestures) send(2,{type:'lobby_emote',emoteId});
-  await until(()=>peers.every((ws,i)=>i===2||ws.packets.filter(p=>p.type==='lobby_emote').length===6));
+  for (const emoteId of gestures) {
+    send(2,{type:'lobby_emote',emoteId});
+    await delay(500);
+  }
+  await until(()=>peers.every(ws=>ws.packets.filter(p=>p.type==='lobby_emote').length===6));
   for (const [i,ws] of peers.entries()) {
     const list=ws.packets.filter(p=>p.type==='lobby_emote');
-    assert.deepEqual(list.map(p=>p.emoteId),i===2?[]:gestures);
+    assert.deepEqual(list.map(p=>p.emoteId),gestures);
+    assert.deepEqual(list.map(p=>p.idleSinceMs),peers[0].packets.filter(p=>p.type==='lobby_emote').map(p=>p.idleSinceMs));
     assert.ok(list.every(p=>p.senderSeat===2));
     assert.ok(ws.state.seats.every(s=>s.ready));
   }

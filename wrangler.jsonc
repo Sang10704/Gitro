@@ -14,7 +14,8 @@
     "run_worker_first": ["/api/*", "/ws", "/ws/*"]
   },
   "vars": {
-    "GOOGLE_CLIENT_ID": ""
+    "GOOGLE_CLIENT_ID": "",
+    "PUBLIC_SITE_URL": "https://gitro.gitrohub.workers.dev"
   },
   "durable_objects": {
     "bindings": [

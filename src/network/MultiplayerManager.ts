@@ -47,11 +47,30 @@ export interface WorldChatMessage {
   id: string;
   kind: 'chat' | 'invite' | 'megaphone';
   sender: string;
+  senderUid?: string;
   text: string;
   ts: number;
   isAdmin?: boolean;
   rankPoints?: number;
   invite?: WorldInvitePayload;
+}
+
+export interface FriendEventPayload {
+  kind: 'request' | 'accepted' | 'removed';
+  fromUid: string;
+  fromName: string;
+  pendingCount: number;
+}
+
+export interface FriendDirectInvitePayload {
+  kind: 'room' | 'duo';
+  code: string;
+  roomName: string;
+  gameMode: GameMode;
+  fromUid: string;
+  fromName: string;
+  fromChampion: ChampionId;
+  inviteGrant?: boolean;
 }
 
 export interface RankQueueStatePayload {
@@ -62,6 +81,7 @@ export interface RankQueueStatePayload {
 }
 
 export interface RankPartyMemberPayload {
+  idleSinceMs?: number;
   uid: string;
   displayName: string;
   champion: ChampionId;
@@ -104,10 +124,15 @@ export interface MultiplayerEvents {
   onWorldMegaphone?: (message: WorldChatMessage, isSelf: boolean) => void;
   onWorldNotice?: (error: string) => void;
   onAccountRevoked?: (reason: string) => void;
+  onShopCatalogUpdate?: (catalog: unknown) => void;
+  onPendingFriendCount?: (count: number) => void;
+  onFriendEvent?: (ev: FriendEventPayload) => void;
+  onFriendInvite?: (inv: FriendDirectInvitePayload) => void;
+  onFriendInviteAck?: (res: { ok: boolean; error?: string; targetUid?: string }) => void;
   onRankQueueState?: (state: RankQueueStatePayload) => void;
   onRankMatchFound?: (payload: RankMatchFoundPayload) => void;
   onRankPartyState?: (party: RankPartyStatePayload | null) => void;
-  onRankPartyEmote?: (slot: number, emote: string) => void;
+  onRankPartyEmote?: (slot: number, emote: string, idleSinceMs?: number) => void;
   onRankPartyVoice?: (signal: PartyVoiceSignalIn) => void;
   onRoomVoice?: (signal: RoomVoiceSignalIn) => void;
   onRankNotice?: (error: string) => void;
@@ -254,6 +279,8 @@ export class MultiplayerManager {
   private lobbySnapshotWaiters: Array<() => void> = [];
   private lobbyRoomsMap = new Map<string, RoomListing>();
   private lobbyPingTimer: number | null = null;
+  private lobbyPongTimer: number | null = null;
+  private lastLobbyPongAt = 0;
   private lobbyReconnectTimer: number | null = null;
   private lobbyRetryCount = 0;
   private worldChatCache: WorldChatMessage[] = [];
@@ -355,38 +382,9 @@ export class MultiplayerManager {
     }
     window.addEventListener('online', this.onBrowserOnline);
     window.addEventListener('offline', this.onBrowserOffline);
-    window.addEventListener('pagehide', this.onPageHide);
     document.addEventListener('visibilitychange', this.onDocVisible);
     this.startEdgePingSampler();
   }
-
-  private onPageHide = () => {
-    // Only auto-close immediately when host is sitting ALONE in a waiting room (1/2).
-    // Active matches ('playing') and rooms with guests keep the 25-35s accidental F5 recovery window intact.
-    if (
-      this.manualDisconnect ||
-      this.role !== 'host' ||
-      !this.roomCode ||
-      this.currentRoom?.status !== 'waiting' ||
-      this.roomSeatCount > 1 ||
-      this.roomSpectatorCount > 0 ||
-      (this.currentRoom?.players ?? 1) > 1
-    ) {
-      return;
-    }
-    const closingCode = this.roomCode;
-    this.clearSavedSession();
-    try {
-      fetch(buildApiUrl(`/api/rooms/${encodeURIComponent(closingCode)}/close`), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Client-Id': this.clientId },
-        body: JSON.stringify({ clientId: this.clientId }),
-        keepalive: true,
-      }).catch(() => {});
-    } catch {
-      // ignore
-    }
-  };
 
   private setHealth(next: NetHealthSnapshot) {
     if (
@@ -416,6 +414,9 @@ export class MultiplayerManager {
     if (typeof window === 'undefined') return;
     const probe = async () => {
       if (document.hidden) return;
+      if (!this.presenceStreamDesired && !this.lobbyWatchDesired && this.role === 'offline') {
+        return;
+      }
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         this.netOffline = true;
         return;
@@ -485,8 +486,12 @@ export class MultiplayerManager {
 
   private onDocVisible = () => {
     if (document.hidden) return;
-    if ((this.presenceStreamDesired || this.lobbyWatchDesired) && (!this.lobbyWs || this.lobbyWs.readyState !== WebSocket.OPEN)) {
-      this.connectLobbyStream();
+    if (this.presenceStreamDesired || this.lobbyWatchDesired) {
+      if (!this.lobbyWs || this.lobbyWs.readyState !== WebSocket.OPEN) {
+        this.connectLobbyStream();
+      } else if (Date.now() - this.lastLobbyPongAt > 15_000) {
+        this.sendLobbyPing(this.lobbyWs);
+      }
     }
     if (this.manualDisconnect || this.role === 'offline' || !this.roomCode) return;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
@@ -935,6 +940,29 @@ export class MultiplayerManager {
     return { ok: true };
   }
 
+  sendFriendInvite(params: { targetUid: string; kind: 'room' | 'duo'; code: string }): { ok: boolean; error?: string } {
+    const targetUid = params.targetUid.trim().slice(0, 48);
+    const code = params.code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!targetUid || !code) return { ok: false, error: 'Thiếu mã phòng hoặc người nhận.' };
+    if (!this.lobbyWs || this.lobbyWs.readyState !== WebSocket.OPEN) {
+      this.connectLobbyStream();
+      return { ok: false, error: 'Đang kết nối lại máy chủ sảnh, hãy thử lại.' };
+    }
+    try {
+      this.lobbyWs.send(
+        JSON.stringify({
+          __sys: 'friend_invite_send',
+          targetUid,
+          kind: params.kind,
+          code,
+        })
+      );
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Không thể gửi lời mời lúc này.' };
+    }
+  }
+
   setPresenceIdentity(patch: { userId?: string; inMatch?: boolean; enabled?: boolean }) {
     const nextUid = patch.userId !== undefined ? patch.userId.trim().slice(0, 48) : this.presenceUid;
     const nextInMatch =
@@ -1148,12 +1176,41 @@ export class MultiplayerManager {
     });
   }
 
+  private clearLobbyPongTimer() {
+    if (this.lobbyPongTimer !== null) {
+      window.clearTimeout(this.lobbyPongTimer);
+      this.lobbyPongTimer = null;
+    }
+  }
+
+  private sendLobbyPing(ws: WebSocket) {
+    if (this.lobbyWs !== ws || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.pendingLobbyPingSentAt = performance.now();
+      ws.send('{"__sys":"ping"}');
+      this.clearLobbyPongTimer();
+      this.lobbyPongTimer = window.setTimeout(() => {
+        this.lobbyPongTimer = null;
+        if (this.lobbyWs !== ws || ws.readyState !== WebSocket.OPEN) return;
+        try {
+          ws.close(4000, 'lobby_ping_timeout');
+        } catch {
+          // ignore
+        }
+      }, 8_500);
+    } catch {
+      // ignore
+    }
+  }
+
   private closeLobbyStream() {
     this.lobbyConnectGen += 1;
     if (this.lobbyPingTimer !== null) {
       window.clearInterval(this.lobbyPingTimer);
       this.lobbyPingTimer = null;
     }
+    this.clearLobbyPongTimer();
+    this.lastLobbyPongAt = 0;
     if (this.lobbyReconnectTimer !== null) {
       window.clearTimeout(this.lobbyReconnectTimer);
       this.lobbyReconnectTimer = null;
@@ -1230,19 +1287,12 @@ export class MultiplayerManager {
         if (this.lobbyWs !== ws) return;
         this.netOffline = false;
         this.lobbyRetryCount = 0;
-        const sendLobbyPing = () => {
-          if (this.lobbyWs === ws && ws.readyState === WebSocket.OPEN) {
-            try {
-              this.pendingLobbyPingSentAt = performance.now();
-              ws.send('{"__sys":"ping"}');
-            } catch {
-              // ignore
-            }
-          }
-        };
-        sendLobbyPing();
-        // 55s keepalive answered at Cloudflare C++ Edge via setWebSocketAutoResponse (0 DO requests!)
-        this.lobbyPingTimer = window.setInterval(sendLobbyPing, 55_000);
+        this.lastLobbyPongAt = Date.now();
+        this.sendLobbyPing(ws);
+        // 25s edge keepalive answered at Cloudflare C++ Edge via setWebSocketAutoResponse (0 DO requests)
+        this.lobbyPingTimer = window.setInterval(() => {
+          this.sendLobbyPing(ws);
+        }, 25_000);
         // Only send presence_state if identity changed while connecting (avoids waking DO unnecessarily)
         try {
           if (this.presenceUid !== initUid || this.presenceInMatch !== initInMatch) {
@@ -1265,6 +1315,8 @@ export class MultiplayerManager {
 
       ws.onmessage = (ev) => {
         if (this.lobbyWs !== ws) return;
+        this.lastLobbyPongAt = Date.now();
+        this.clearLobbyPongTimer();
         try {
           const msg = JSON.parse(String(ev.data)) as {
             __sys?: string;
@@ -1282,6 +1334,8 @@ export class MultiplayerManager {
             megaphone?: boolean;
             megaphoneRetryAt?: number;
             reason?: string;
+            shopCatalog?: unknown;
+            pendingFriendCount?: number;
             serverTime?: number;
           };
           if (msg.__sys === 'account_revoked') {
@@ -1309,6 +1363,36 @@ export class MultiplayerManager {
             this.emitPresence(msg.online, msg.inMatch);
           }
           if (msg.__sys === 'presence') {
+            return;
+          }
+          if (msg.__sys === 'shop_catalog' && msg.shopCatalog) {
+            this.events.onShopCatalogUpdate?.(msg.shopCatalog);
+            return;
+          }
+          if (msg.__sys === 'friend_event') {
+            const ev = msg as unknown as FriendEventPayload;
+            this.events.onFriendEvent?.({
+              kind: ev.kind === 'accepted' ? 'accepted' : ev.kind === 'removed' ? 'removed' : 'request',
+              fromUid: String(ev.fromUid || ''),
+              fromName: String(ev.fromName || 'Cơ thủ'),
+              pendingCount: Math.max(0, Number(ev.pendingCount) || 0),
+            });
+            return;
+          }
+          if (msg.__sys === 'friend_invite') {
+            const inv = msg as unknown as FriendDirectInvitePayload;
+            if (inv.code && inv.fromUid) {
+              this.events.onFriendInvite?.(inv);
+            }
+            return;
+          }
+          if (msg.__sys === 'friend_invite_ack') {
+            const ack = msg as unknown as { ok?: boolean; error?: string; targetUid?: string };
+            this.events.onFriendInviteAck?.({
+              ok: Boolean(ack.ok),
+              error: typeof ack.error === 'string' ? ack.error : undefined,
+              targetUid: typeof ack.targetUid === 'string' ? ack.targetUid : undefined,
+            });
             return;
           }
           if (msg.__sys === 'world_chat' && msg.message) {
@@ -1367,9 +1451,9 @@ export class MultiplayerManager {
             return;
           }
           if (msg.__sys === 'rank_party_emote') {
-            const m = msg as unknown as { slot?: number; emote?: string };
+            const m = msg as unknown as { slot?: number; emote?: string; idleSinceMs?: number };
             if (typeof m.slot === 'number' && typeof m.emote === 'string') {
-              this.events.onRankPartyEmote?.(m.slot, m.emote);
+              this.events.onRankPartyEmote?.(m.slot, m.emote, m.idleSinceMs);
             }
             return;
           }
@@ -1382,6 +1466,9 @@ export class MultiplayerManager {
           }
 
           if (msg.__sys === 'lobby_snapshot' && Array.isArray(msg.rooms)) {
+            if (typeof msg.pendingFriendCount === 'number') {
+              this.events.onPendingFriendCount?.(Math.max(0, Math.trunc(msg.pendingFriendCount)));
+            }
             if (Array.isArray(msg.worldChat)) {
               this.worldChatCache = msg.worldChat.slice(-60);
               this.worldChatHasMore = Boolean(msg.hasMoreWorldChat);
@@ -1430,6 +1517,7 @@ export class MultiplayerManager {
         if (this.lobbyWs !== ws) return;
         this.lobbyWs = null;
         this.lobbySnapshotReady = false;
+        this.clearLobbyPongTimer();
         this.resolveLobbySnapshotWaiters();
         if (this.lobbyPingTimer !== null) {
           window.clearInterval(this.lobbyPingTimer);
@@ -1589,13 +1677,20 @@ export class MultiplayerManager {
   async verifyRoomPassword(
     codeRaw: string,
     password: string,
-    spectate = false
+    spectate = false,
+    claimInviteGrant = false
   ): Promise<{ ok: boolean; error?: string; room?: RoomListing; spectate?: boolean }> {
     const code = codeRaw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (claimInviteGrant) {
+        headers['X-Invite-Claim'] = '1';
+        Object.assign(headers, this.authHeaderProvider?.() ?? {});
+      }
       const res = await fetch(buildApiUrl(`/api/rooms/${encodeURIComponent(code)}/verify`), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
+        credentials: claimInviteGrant ? 'include' : 'same-origin',
         body: JSON.stringify({ password, clientId: this.clientId, spectate }),
       });
       if ((res.headers.get('content-type') || '').includes('application/json')) {
@@ -1641,8 +1736,10 @@ export class MultiplayerManager {
       hostChampion: opts.hostChampion,
       gameMode: opts.gameMode,
       mapId: opts.mapId || 'club',
+      clothId: opts.hostCloth || opts.clothId || 'navy',
       assistLevel: opts.assistLevel,
       targetScore: opts.targetScore,
+      chalkEnabled: opts.chalkEnabled !== false,
       isPublic: opts.isPublic,
       hasPassword: Boolean(this.hostPassword),
       status: 'waiting',
@@ -1672,12 +1769,16 @@ export class MultiplayerManager {
           maxPlayers: listing.maxPlayers,
           hostName: listing.hostName,
           hostChampion: listing.hostChampion,
+          hostCue: opts.hostCue || 'classic',
+          hostCloth: listing.clothId || 'navy',
           hostRankPoints: opts.hostRankPoints,
           clientId: this.clientId,
           gameMode: listing.gameMode,
           mapId: listing.mapId || 'club',
+          clothId: listing.clothId || 'navy',
           assistLevel: listing.assistLevel,
           targetScore: listing.targetScore,
+          chalkEnabled: listing.chalkEnabled !== false,
           isPublic: listing.isPublic,
           password: this.hostPassword,
           status: 'waiting',
@@ -1838,12 +1939,13 @@ export class MultiplayerManager {
   async joinRoom(
     codeRaw: string,
     password = '',
-    spectate = false
+    spectate = false,
+    claimInviteGrant = false
   ): Promise<{ ok: boolean; error?: string; room?: RoomListing; spectate?: boolean }> {
     const code = codeRaw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (!code) return { ok: false, error: 'Mã bàn không hợp lệ.' };
 
-    const check = await this.verifyRoomPassword(code, password, spectate);
+    const check = await this.verifyRoomPassword(code, password, spectate, claimInviteGrant);
     if (!check.ok) {
       return { ok: false, error: check.error || 'Không thể vào bàn này.' };
     }
@@ -1973,6 +2075,8 @@ export class MultiplayerManager {
       }
       const nowMs = Date.now();
       const perfNow = performance.now();
+      const isWaiting = !this.currentRoom || this.currentRoom.status === 'waiting';
+      const pongTimeoutMs = isWaiting ? 22_000 : 9_500;
       if (this.pendingPingSentAt > 0 && perfNow - this.pendingPingSentAt >= 3200) {
         const stalledMs = Math.round(perfNow - this.pendingPingSentAt);
         if (this.health.kind !== 'reconnecting') {
@@ -1986,7 +2090,7 @@ export class MultiplayerManager {
           this.events.onStatusChange('Mạng phản hồi chậm — Đang đồng bộ kết nối...', false);
         }
       }
-      if (nowMs - this.lastPongAt > 9_500) {
+      if (nowMs - this.lastPongAt > pongTimeoutMs) {
         this.pendingPingSentAt = 0;
         try {
           this.ws.close(4000, 'keepalive_timeout');
@@ -1997,16 +2101,20 @@ export class MultiplayerManager {
       }
       this.keepaliveTickCount += 1;
       try {
-        // Zero-cost edge auto-response ping every 2.5s for instant RTT & lag detection;
-        // Host in a waiting room proves foreground liveness every 75s (30 * 2.5s = 0.05 DO req);
-        // during gameplay / non-host, wake DO for NTP drift refresh only every 5 minutes (120 * 2.5s).
-        const isWaitingHost =
-          this.role === 'host' && (!this.currentRoom || this.currentRoom.status === 'waiting');
+        // Zero-cost edge auto-response ping: 2.5s in active matches, 10s in waiting rooms.
+        // Waiting host sends 1 time_ping every ~85s (even when browsing another browser tab) so
+        // live desktop/mobile tabs stay open past the 3-minute dead-host guard, while suspended devices still reap cleanly.
+        const isWaitingHost = this.role === 'host' && isWaiting;
         const clockSyncMod =
-          this.clockSamples.length < 2 ? 4 : isWaitingHost ? 30 : 120;
-        if (!document.hidden && this.keepaliveTickCount % clockSyncMod === 0) {
+          this.clockSamples.length < 2 ? 4 : isWaitingHost ? 34 : 120;
+        const needsWaitingHostLiveness =
+          isWaitingHost && nowMs - this.lastTimePingAt >= 85_000;
+        if (
+          (!document.hidden && this.keepaliveTickCount % clockSyncMod === 0) ||
+          needsWaitingHostLiveness
+        ) {
           this.sendTimePing();
-        } else {
+        } else if (!isWaiting || this.keepaliveTickCount % 4 === 0) {
           if (this.pendingPingSentAt === 0) {
             this.pendingPingSentAt = perfNow;
           }
@@ -2244,6 +2352,12 @@ export class MultiplayerManager {
               return;
             }
             if (msg?.__sys === 'peer_reconnecting') {
+              const isNonHostInMultiSeat =
+                this.roomSeatCount > 2 && msg.role !== 'host' && this.currentRoom?.status === 'playing';
+              if (isNonHostInMultiSeat) {
+                this.events.onStatusChange('Một cơ thủ mất kết nối · Đang chờ kết nối lại...', true);
+                return;
+              }
               this.wsConnectedToPeer = false;
               this.closeRtcFastPath();
               const graceMs =
@@ -2278,7 +2392,7 @@ export class MultiplayerManager {
                   this.events.onStatusChange(reason, false);
                   this.events.onPeerClosed(whoLeft, reason, true);
                 }
-              }, graceMs + 1200);
+              }, graceMs + 4_500);
               return;
             }
             if (msg?.__sys === 'peer_closed') {

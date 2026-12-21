@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'vite';
+import * as THREE from 'three';
 
 const vite = await createServer({
   configFile: false,
@@ -10,13 +11,41 @@ const {
   createTableSpec,
   createInitialBalls,
   cloneBalls,
+  applyCueStrike,
   simulateShotHeadless,
   areBallsMoving,
 } = await vite.ssrLoadModule('/src/physics/BilliardsPhysics.ts');
-const { createInitialMatchState, evaluateShotRules, getActiveCueBallId } =
-  await vite.ssrLoadModule('/src/rules/GameRules.ts');
-const { isAdminAccount } = await vite.ssrLoadModule('/src/types/game.ts');
+const {
+  INITIAL_CHALK_CHARGES,
+  MAX_CHALK_CHARGES,
+  computeMiscueChance,
+  createInitialMatchState,
+  evaluateShotRules,
+  getActiveCueBallId,
+  isChalkMechanismEnabled,
+  pickRandomChalkRailSpot,
+  rollShotChalkMiscue,
+} = await vite.ssrLoadModule('/src/rules/GameRules.ts');
+const { CUES, CUE_IDS, isAdminAccount } = await vite.ssrLoadModule('/src/types/game.ts');
+const {
+  CUE_ORIGINAL_PRICES,
+  CUE_PRICES,
+  buildDefaultShopCatalog,
+  getCueRankRequirement,
+  normalizeShopCatalog,
+} = await vite.ssrLoadModule('/src/types/rank.ts');
+const { applyTubeCueFlicker, updateCueEffects, buildProceduralCueTemplates, buildTournamentBalls } =
+  await vite.ssrLoadModule('/src/assets/ProceduralCueAndBalls.ts');
+const { SoundEngine } = await vite.ssrLoadModule('/src/audio/SoundEngine.ts');
+const { getCueRankRequirement: getServerCueRankReq, sanitizeUnlockedCues } =
+  await import('../server/rankRules.mjs');
 const table = await import('../server/table.mjs');
+const {
+  DISCORD_ROOM_COOLDOWN_MS,
+  DiscordInviteDispatcher,
+  buildDiscordInvitePayload,
+  parseDiscordWebhookUrl,
+} = await import('../server/discordInvite.mjs');
 await vite.close();
 
 function match(gameMode, count) {
@@ -173,6 +202,7 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
     hostClientId: 'h1',
     hostName: 'Host',
     hostChampion: 'braum',
+    hostCue: 'bamboo',
     gameMode: 'carom3c',
     maxPlayers: 2,
     assistLevel: 'short',
@@ -181,7 +211,7 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
   };
   table.initialize(room);
   table.arrive(room, 'g1');
-  table.route(room, 'g1', JSON.stringify({ type: 'guest_pick', name: 'Guest', champion: 'naruto', ready: true }), peers);
+  table.route(room, 'g1', JSON.stringify({ type: 'guest_pick', name: 'Guest', champion: 'naruto', cue: 'mop', ready: true }), peers);
   const initBalls = createInitialBalls('carom3c', createTableSpec('carom3c'));
   table.route(
     room,
@@ -195,10 +225,15 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
   );
   assert.equal(room.status, 'playing');
   assert.equal(room.turn, 0);
+  assert.equal(room.liveMatch.config.p1Cue, 'bamboo');
+  assert.equal(room.liveMatch.config.p2Cue, 'mop');
+  const onlineState = createInitialMatchState(room.liveMatch.config);
+  assert.equal(onlineState.players[0].cue, 'bamboo');
+  assert.equal(onlineState.players[1].cue, 'mop');
 
   // Out-of-turn Guest take_shot must receive shot_rejected + match_resync rather than silent hang
   sentGuest.length = 0;
-  table.route(room, 'g1', JSON.stringify({ type: 'take_shot', shotId: 1, params: {}, ballsBefore: initBalls }), peers);
+  table.route(room, 'g1', JSON.stringify({ type: 'take_shot', shotId: 1, params: { aimAngle: 0, power: 0.5 }, ballsBefore: initBalls }), peers);
   assert.ok(sentGuest.some(p => p.type === 'shot_rejected' && p.turn === 0));
   assert.ok(sentGuest.some(p => p.type === 'match_resync'));
 
@@ -206,7 +241,7 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
   room.busy = true;
   room.busySince = Date.now() - 15_000;
   sentGuest.length = 0;
-  table.route(room, 'h1', JSON.stringify({ type: 'take_shot', shotId: 2, params: {}, ballsBefore: initBalls }), peers);
+  table.route(room, 'h1', JSON.stringify({ type: 'take_shot', shotId: 2, params: { aimAngle: 0, power: 0.5 }, ballsBefore: initBalls }), peers);
   assert.ok(sentGuest.some(p => p.type === 'take_shot'), 'expired busy lock must clear and relay take_shot');
   assert.equal(room.busy, true);
 
@@ -242,10 +277,514 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
   assert.ok(sentHost.some(p => p.type === 'request_resync' && p.requesterSeat === 1));
 }
 
-// 4. Admin identity recognition for "Cần Thơ"
+// 4. Procedural 3D Cues (13 models, including Silver-Master Rank cues) & High-Contrast Tournament Ball Set (19 balls)
+{
+  const dummyEnv = new THREE.Texture();
+  const { ballGeometry, ballMaterials } = buildTournamentBalls(dummyEnv);
+  assert.ok(ballGeometry.attributes.position.count > 200);
+  for (const id of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 100, 101, 102]) {
+    assert.ok(ballMaterials.has(id), `missing tournament ball material ${id}`);
+  }
+  const cueTemplates = buildProceduralCueTemplates(dummyEnv);
+  assert.deepEqual(Object.keys(cueTemplates).sort(), [...CUE_IDS].sort());
+  assert.equal(CUE_IDS.length, 13);
+  assert.equal(CUES.pvc.name, 'Ống nước');
+  assert.equal(CUES.bamboo.name, 'Cây tre');
+  assert.equal(CUES.mop.name, 'Cây lau');
+  assert.equal(CUES.tube.name, 'Bóng đèn tuýp');
+  assert.equal(CUES.ruler.name, 'Thước gỗ giáo viên');
+  assert.equal(CUES.katana.name, 'Kiếm Katana');
+  assert.equal(CUES.silverbolt.name, 'Ngân Tiễn Bạch Ngân');
+  assert.equal(CUES.goldpearl.name, 'Hoàng Kim Khảm Xà Cừ');
+  assert.equal(CUES.platcrystal.name, 'Bạch Kim Thiên Thanh');
+  assert.equal(CUES.diamondice.name, 'Lam Ngọc Băng Giá');
+  assert.equal(CUES.mastercrimson.name, 'Huyết Long Vương Miện');
+  assert.deepEqual(CUE_PRICES, CUE_ORIGINAL_PRICES);
+  const defCatalog = buildDefaultShopCatalog();
+  assert.equal(defCatalog.cues.pvc.finalPrice, 250);
+  assert.equal(defCatalog.cues.bamboo.finalPrice, 350);
+  assert.equal(defCatalog.cues.tube.finalPrice, 380);
+  assert.equal(defCatalog.cues.ruler.finalPrice, 420);
+  assert.equal(defCatalog.cues.mop.finalPrice, 450);
+  assert.equal(defCatalog.cues.katana.finalPrice, 750);
+  for (const rc of ['silverbolt', 'goldpearl', 'platcrystal', 'diamondice', 'mastercrimson']) {
+    assert.equal(defCatalog.cues[rc].finalPrice, 0);
+  }
+  const customCatalog = normalizeShopCatalog({
+    cues: {
+      pvc: { basePrice: 300, discountPct: 20 },
+      silverbolt: { basePrice: 500, discountPct: 10 },
+      goldpearl: { basePrice: 999, discountPct: 50 },
+      mastercrimson: { basePrice: 2000, discountPct: 0 },
+    },
+    champions: { naruto: { basePrice: 1000, discountPct: 25 } },
+  });
+  assert.equal(customCatalog.cues.pvc.finalPrice, 240);
+  assert.equal(customCatalog.cues.silverbolt.finalPrice, 0);
+  assert.equal(customCatalog.cues.goldpearl.finalPrice, 0, 'Rank reward cue price must remain 0');
+  assert.equal(customCatalog.cues.mastercrimson.finalPrice, 0);
+  assert.equal(customCatalog.champions.naruto.finalPrice, 750);
+  assert.equal(getCueRankRequirement('silverbolt')?.minRankPoints, 100);
+  assert.equal(getCueRankRequirement('goldpearl')?.minRankPoints, 250);
+  assert.equal(getCueRankRequirement('platcrystal')?.minRankPoints, 450);
+  assert.equal(getCueRankRequirement('diamondice')?.minRankPoints, 700);
+  assert.equal(getCueRankRequirement('mastercrimson')?.minRankPoints, 1000);
+  assert.equal(getServerCueRankReq('mastercrimson')?.minRankPoints, 1000);
+  assert.equal(sanitizeUnlockedCues([], 'classic', 99).includes('silverbolt'), false);
+  assert.deepEqual(
+    sanitizeUnlockedCues([], 'classic', 100).filter(c => c !== 'classic'),
+    ['silverbolt']
+  );
+  assert.deepEqual(
+    sanitizeUnlockedCues([], 'classic', 250).filter(c => c !== 'classic').sort(),
+    ['goldpearl', 'silverbolt']
+  );
+  assert.deepEqual(
+    sanitizeUnlockedCues([], 'classic', 450).filter(c => c !== 'classic').sort(),
+    ['goldpearl', 'platcrystal', 'silverbolt']
+  );
+  assert.deepEqual(
+    sanitizeUnlockedCues([], 'classic', 700).filter(c => c !== 'classic').sort(),
+    ['diamondice', 'goldpearl', 'platcrystal', 'silverbolt']
+  );
+  assert.deepEqual(
+    sanitizeUnlockedCues([], 'classic', 1000).filter(c => c !== 'classic').sort(),
+    ['diamondice', 'goldpearl', 'mastercrimson', 'platcrystal', 'silverbolt']
+  );
+  applyTubeCueFlicker(cueTemplates.tube, true, 10);
+  const tubeGlass = cueTemplates.tube.getObjectByName('tubeGlowGlass');
+  assert.ok(tubeGlass && tubeGlass.material, 'tube cue must expose tubeGlowGlass mesh');
+  const flickerDipIntensity = tubeGlass.material.emissiveIntensity;
+  applyTubeCueFlicker(cueTemplates.tube, false, 10);
+  assert.notEqual(flickerDipIntensity, tubeGlass.material.emissiveIntensity);
+  const patterns = new Set();
+  for (const id of CUE_IDS.filter(id => getCueRankRequirement(id))) {
+    const cue = cueTemplates[id].clone();
+    const lights = ['jointLight', 'gripLight'].map(name => cue.getObjectByName(name));
+    const samples = [];
+    for (let t = 0; t < 4500; t += 100) {
+      updateCueEffects(cue, id, t);
+      samples.push(...lights.map(light => light.visible ? light.scale.x : 0));
+    }
+    assert.ok(Math.max(...samples) > .05 && Math.max(...samples) <= .15, id);
+    patterns.add(samples.join(','));
+    updateCueEffects(cue, id, 900, true);
+    assert.ok(lights.every(light => !light.visible));
+  }
+  assert.equal(patterns.size, 5);
+  for (const cueId of CUE_IDS) {
+    const group = cueTemplates[cueId];
+    group.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(group);
+    const center = box.getCenter(new THREE.Vector3());
+    assert.ok(Math.abs(box.min.z) < 1e-4, `${cueId} tip must start at z=0 (got ${box.min.z})`);
+    assert.ok(Math.abs(box.max.z - 1.47) < 0.005, `${cueId} butt must reach ~1.47m (got ${box.max.z})`);
+    assert.ok(Math.abs(center.x) < 0.002 && Math.abs(center.y) < 0.002, `${cueId} shaft must be centered on +Z axis`);
+  }
+}
+
+// 5. Admin identity recognition for "Cần Thơ"
 assert.equal(isAdminAccount('Cần Thơ'), true);
 assert.equal(isAdminAccount('  cần   thơ '), true);
 assert.equal(isAdminAccount('Cơ thủ', 'cantho'), true);
 assert.equal(isAdminAccount('Người Chơi Thường', 'player01'), false);
 
-console.log('Passed pool group, free-for-all, seat rotation, carom cue, 3D jump-off-table, anti-deadlock & Admin identity tests.');
+// 6. Discord Webhook Security, Zero-Ping Sanitization & Same-Room Anti-Spam Deduplication
+{
+  assert.equal(parseDiscordWebhookUrl('https://evil.example.com/api/webhooks/123456789012345678/abcdef'), null);
+  const mockUrl = 'https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyzABCDEF123456';
+  const parsed = parseDiscordWebhookUrl(mockUrl);
+  assert.ok(parsed && parsed.tokenHint === '...3456');
+
+  const safePayload = buildDiscordInvitePayload({
+    code: 'AB12CD',
+    hostName: '@everyone Hacker [click](https://phish.test)',
+    roomName: '@here Free Nitro https://evil.test discord.gg/spam',
+    gameMode: 'pool8',
+    mapId: 'club',
+    players: 1,
+    maxPlayers: 2,
+    hasPassword: false,
+    siteUrl: 'https://gitro.gitrohub.workers.dev',
+  });
+  assert.deepEqual(safePayload.allowed_mentions, { parse: [] });
+  const embedStr = JSON.stringify(safePayload.embeds);
+  assert.ok(!embedStr.includes('@everyone') && !embedStr.includes('@here') && !embedStr.includes('phish.test') && !embedStr.includes('evil.test'));
+  assert.ok(embedStr.includes('https://gitro.gitrohub.workers.dev/?room=AB12CD'));
+
+  const calls = [];
+  const mockFetch = async (url, init) => {
+    calls.push({ url, method: init.method });
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: async () => ({ id: 'msg_987654321' }),
+    };
+  };
+
+  const disp = new DiscordInviteDispatcher();
+  // Disabled toggle must block immediately
+  const resDisabled = await disp.dispatchInvite(
+    { webhookUrl: mockUrl, enabled: false, uid: 'u1', ipHash: 'ip1', code: 'RM0001', isDuo: false },
+    mockFetch
+  );
+  assert.equal(resDisabled.ok, false);
+  assert.equal(resDisabled.reason, 'disabled');
+  assert.equal(calls.length, 0);
+
+  // 1st valid invite for RM0001 -> POST ?wait=true
+  const res1 = await disp.dispatchInvite(
+    { webhookUrl: mockUrl, enabled: true, uid: 'u1', ipHash: 'ip1', code: 'RM0001', isDuo: false },
+    mockFetch
+  );
+  assert.equal(res1.ok, true);
+  assert.equal(res1.edited, false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, 'POST');
+
+  // Immediate repeat on same room (even from another uid/ip) -> blocked by 90s room_cooldown
+  const resRepeat = await disp.dispatchInvite(
+    { webhookUrl: mockUrl, enabled: true, uid: 'u2', ipHash: 'ip2', code: 'RM0001', isDuo: false },
+    mockFetch
+  );
+  assert.equal(resRepeat.ok, false);
+  assert.equal(resRepeat.reason, 'room_cooldown');
+  assert.equal(calls.length, 1);
+
+  // Same user creating a brand-new room RM0002 5s later -> blocked by 45s user_cooldown
+  const resSameUser = await disp.dispatchInvite(
+    { webhookUrl: mockUrl, enabled: true, uid: 'u1', ipHash: 'ip1', code: 'RM0002', isDuo: false },
+    mockFetch
+  );
+  assert.equal(resSameUser.ok, false);
+  assert.equal(resSameUser.reason, 'user_cooldown');
+
+  // Fast-forward timestamps >90s for RM0001 -> 2nd invite PATCHes existing messageId instead of posting duplicate!
+  disp.byRoom.get('room:RM0001').lastSentAt -= DISCORD_ROOM_COOLDOWN_MS + 1000;
+  disp.byUser.set('u1', Date.now() - DISCORD_ROOM_COOLDOWN_MS);
+  disp.byIp.set('ip1', Date.now() - DISCORD_ROOM_COOLDOWN_MS);
+  disp.lastGlobalAt = 0;
+  const resPatch = await disp.dispatchInvite(
+    { webhookUrl: mockUrl, enabled: true, uid: 'u1', ipHash: 'ip1', code: 'RM0001', isDuo: false },
+    mockFetch
+  );
+  assert.equal(resPatch.ok, true);
+  assert.equal(resPatch.edited, true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].method, 'PATCH');
+  assert.ok(calls[1].url.endsWith('/messages/msg_987654321'));
+
+  // 3rd invite on same room RM0001 -> permanently capped at 2 touches (room_max_touches)
+  disp.byRoom.get('room:RM0001').lastSentAt -= DISCORD_ROOM_COOLDOWN_MS + 1000;
+  disp.byUser.set('u1', Date.now() - DISCORD_ROOM_COOLDOWN_MS);
+  disp.byIp.set('ip1', Date.now() - DISCORD_ROOM_COOLDOWN_MS);
+  disp.lastGlobalAt = 0;
+  const resCap = await disp.dispatchInvite(
+    { webhookUrl: mockUrl, enabled: true, uid: 'u1', ipHash: 'ip1', code: 'RM0001', isDuo: false },
+    mockFetch
+  );
+  assert.equal(resCap.ok, false);
+  assert.equal(resCap.reason, 'room_max_touches');
+}
+
+// 6. SoundEngine AudioContext Background-Resume & Interrupted Recovery
+{
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevNav = globalThis.navigator;
+  const prevAudio = globalThis.Audio;
+
+  const createdContexts = [];
+  class MockAudioContext {
+    constructor() {
+      this.state = 'suspended';
+      this.currentTime = 0;
+      this.sampleRate = 48000;
+      this.destination = { id: 'dest' };
+      this.listeners = new Map();
+      this.resumes = 0;
+      this.closed = false;
+      this.oscStarted = 0;
+      createdContexts.push(this);
+    }
+    addEventListener(evt, fn) {
+      if (!this.listeners.has(evt)) this.listeners.set(evt, []);
+      this.listeners.get(evt).push(fn);
+    }
+    emitState(nextState) {
+      this.state = nextState;
+      for (const fn of this.listeners.get('statechange') || []) fn();
+    }
+    resume() {
+      this.resumes += 1;
+      if (this.state !== 'closed' && !this.blockResume) {
+        this.state = 'running';
+      }
+      return Promise.resolve();
+    }
+    close() {
+      this.closed = true;
+      this.state = 'closed';
+      return Promise.resolve();
+    }
+    createGain() {
+      const ctx = this;
+      return {
+        context: ctx,
+        gain: {
+          value: 1,
+          setValueAtTime() {},
+          cancelScheduledValues() {},
+          setTargetAtTime() {},
+          linearRampToValueAtTime() {},
+          exponentialRampToValueAtTime() {},
+        },
+        connect() {
+          return this;
+        },
+        disconnect() {},
+      };
+    }
+    createBiquadFilter() {
+      return {
+        type: 'lowpass',
+        frequency: { value: 1000 },
+        Q: { value: 1 },
+        connect(n) {
+          return n;
+        },
+      };
+    }
+    createOscillator() {
+      const ctx = this;
+      return {
+        type: 'sine',
+        frequency: { setValueAtTime() {}, exponentialRampToValueAtTime() {} },
+        connect(n) {
+          return n;
+        },
+        start() {
+          ctx.oscStarted += 1;
+        },
+        stop() {},
+      };
+    }
+    createBuffer(ch, len, sr) {
+      return {
+        duration: len / sr,
+        getChannelData: () => new Float32Array(len),
+      };
+    }
+    createBufferSource() {
+      return {
+        buffer: null,
+        connect(n) {
+          return n;
+        },
+        start() {},
+        stop() {},
+      };
+    }
+  }
+
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const mockAudioSession = { type: 'ambient' };
+  let docHidden = false;
+  globalThis.window = {
+    AudioContext: MockAudioContext,
+    addEventListener(e, fn) {
+      if (!winListeners.has(e)) winListeners.set(e, []);
+      winListeners.get(e).push(fn);
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+  };
+  globalThis.document = {
+    get hidden() {
+      return docHidden;
+    },
+    addEventListener(e, fn) {
+      if (!docListeners.has(e)) docListeners.set(e, []);
+      docListeners.get(e).push(fn);
+    },
+  };
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { audioSession: mockAudioSession },
+    configurable: true,
+  });
+  globalThis.Audio = class MockHtmlAudio {
+    constructor() {
+      this._vol = 1;
+    }
+    get volume() {
+      return this._vol;
+    }
+    set volume(v) {
+      this._vol = v;
+    }
+    setAttribute() {}
+    addEventListener() {}
+    removeAttribute() {}
+    pause() {}
+    play() {
+      return Promise.resolve();
+    }
+  };
+
+  try {
+    const sound = new SoundEngine();
+    sound.setBgmVolume(0); // BGM muted: visibilitychange MUST still recover AudioContext!
+    sound.unlock();
+    assert.equal(mockAudioSession.type, 'playback', 'Must select playback AudioSession on iOS Safari');
+    assert.equal(createdContexts.length, 1);
+    const ctx1 = createdContexts[0];
+    ctx1.currentTime = 95.0;
+    sound.playUiClick('tap');
+    assert.equal(ctx1.oscStarted, 1);
+
+    // Simulate switching away to another app -> iOS enters 'interrupted' state
+    docHidden = true;
+    for (const fn of docListeners.get('visibilitychange') || []) fn();
+    ctx1.blockResume = true;
+    ctx1.emitState('interrupted');
+
+    // Simulate returning from other app without BGM active -> handleAppResume fires
+    docHidden = false;
+    for (const fn of docListeners.get('visibilitychange') || []) fn();
+    assert.ok(ctx1.resumes >= 2, 'App resume must attempt AudioContext.resume() even when BGM is off');
+
+    // Next user gesture while wedged in interrupted state must close old AudioContext, rebuild new one, & reset click/clack cooldowns
+    sound.unlock();
+    assert.equal(ctx1.closed, true, 'Wedged AudioContext must be closed on rebuild');
+    assert.equal(createdContexts.length, 2, 'Fresh AudioContext must be built cleanly on user gesture');
+    const ctx2 = createdContexts[1];
+    ctx2.currentTime = 0.05; // Clock resets to 0 on fresh AudioContext!
+    sound.playUiClick('confirm');
+    assert.ok(ctx2.oscStarted >= 1, 'SFX cooldowns must reset cleanly so new AudioContext plays immediately');
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    Object.defineProperty(globalThis, 'navigator', { value: prevNav, configurable: true });
+    globalThis.Audio = prevAudio;
+  }
+}
+
+// 9. Chalk Mechanism (Ranked forced ON, Casual toggleable, AI/Practice forced OFF, pocket-safe rail spots, 3 safe charges & miscue physics)
+{
+  assert.equal(INITIAL_CHALK_CHARGES, 3);
+  assert.equal(MAX_CHALK_CHARGES, 3);
+  assert.equal(isChalkMechanismEnabled({ matchMode: 'online', isRanked: true, autoChalk: true }), true, 'Ranked must force chalk ON');
+  assert.equal(isChalkMechanismEnabled({ matchMode: 'online', isRanked: false, autoChalk: false }), true, 'Casual default chalk ON');
+  assert.equal(isChalkMechanismEnabled({ matchMode: 'online', isRanked: false, autoChalk: true }), false, 'Casual host can toggle chalk OFF');
+  assert.equal(isChalkMechanismEnabled({ matchMode: 'ai', isRanked: false, autoChalk: false }), false, 'AI must force chalk OFF');
+  assert.equal(isChalkMechanismEnabled({ matchMode: 'practice', isRanked: false, autoChalk: false }), false, 'Practice must force chalk OFF');
+
+  const poolSpec = createTableSpec('pool8');
+  let prevSpot = null;
+  for (let i = 0; i < 200; i++) {
+    const spot = pickRandomChalkRailSpot('pool8', prevSpot);
+    for (const p of poolSpec.pockets) {
+      const px = p.pos ? p.pos.x : p.x;
+      const pz = p.pos ? p.pos.z : p.z;
+      const dist = Math.hypot(spot.x - px, spot.z - pz);
+      assert.ok(dist >= 0.20, `Chalk spot (${spot.x.toFixed(3)}, ${spot.z.toFixed(3)}) too close to pocket (${dist.toFixed(3)}m < 0.20m)`);
+    }
+    if (prevSpot) {
+      const hop = Math.hypot(spot.x - prevSpot.x, spot.z - prevSpot.z);
+      assert.ok(hop >= 0.55, `Relocated chalk must move >= 0.55m away from previous spot (got ${hop.toFixed(3)}m)`);
+    }
+    prevSpot = spot;
+  }
+  const caromSpot = pickRandomChalkRailSpot('carom3c');
+  assert.ok(Math.abs(caromSpot.x) <= 1.59 && Math.abs(caromSpot.z) <= 0.80, 'Carom chalk spot must stay on wooden rails');
+
+  assert.equal(computeMiscueChance(3, 0, 0.7, 0.7), 0, 'Safe charges > 0 must give 0% miscue');
+  assert.equal(computeMiscueChance(1, 2, 0.7, 0.7), 0, 'Even last safe charge must give 0% miscue');
+  const c0 = computeMiscueChance(0, 0, 0, 0);
+  const c1 = computeMiscueChance(0, 1, 0, 0);
+  const c2 = computeMiscueChance(0, 2, 0, 0);
+  const c3 = computeMiscueChance(0, 3, 0, 0);
+  assert.ok(c0 >= 0.27 && c1 > c0 && c2 > c1 && c3 > c2, `Miscue chance must escalate with consecutive unchalked shots: ${c0}, ${c1}, ${c2}, ${c3}`);
+
+  const rankedCfg = {
+    gameMode: 'pool8',
+    matchMode: 'online',
+    isRanked: true,
+    p1Champion: 'braum',
+    p2Champion: 'ekko',
+    p1Name: 'A',
+    p2Name: 'B',
+    assistLevel: 'short',
+    targetScore: 15,
+    aiDifficulty: 'medium',
+    strokeStyle: 'pullRelease',
+    autoChalk: true, // Even if autoChalk=true passed, Ranked forces chalk ON
+  };
+  const ms = createInitialMatchState(rankedCfg);
+  assert.equal(ms.players[0].chalkCharges, 3);
+  assert.equal(ms.players[1].chalkCharges, 3);
+  assert.ok(ms.chalkSpot, 'Ranked match must spawn initial chalkSpot');
+
+  const testBalls = createInitialBalls('pool8', poolSpec);
+  const shootLegalP0 = (potId) => {
+    const before = cloneBalls(testBalls);
+    testBalls.find((b) => b.id === potId).pocketed = true;
+    evaluateShotRules(
+      ms,
+      testBalls,
+      {
+        firstHitBallId: potId,
+        pottedBallIds: [potId],
+        hitOrder: [potId],
+        cushionsBeforeSecondBall: 0,
+        cueScratched: false,
+        anyRailAfterContact: true,
+      },
+      poolSpec,
+      before
+    );
+  };
+  // 3 consecutive legal pots by Player 0 drain charges 3 -> 2 -> 1 -> 0, then 4th shot increments noChalkStreak to 1
+  shootLegalP0(1);
+  assert.equal(ms.players[0].chalkCharges, 2);
+  assert.equal(ms.players[0].noChalkStreak, 0);
+  shootLegalP0(2);
+  assert.equal(ms.players[0].chalkCharges, 1);
+  shootLegalP0(3);
+  assert.equal(ms.players[0].chalkCharges, 0);
+  assert.equal(ms.players[0].noChalkStreak, 0);
+  shootLegalP0(4);
+  assert.equal(ms.players[0].chalkCharges, 0);
+  assert.equal(ms.players[0].noChalkStreak, 1);
+
+  // Forced miscue roll & physics deflection check
+  const roll = rollShotChalkMiscue(ms, 0, 0.4, 0.3, () => 0.01);
+  assert.equal(roll.miscued, true);
+  assert.ok(roll.miscuePowerScale >= 0.22 && roll.miscuePowerScale <= 0.44);
+  assert.ok(Math.abs(roll.miscueYawDelta) > 0.14);
+
+  const baseShot = {
+    cueBallId: 0,
+    aimAngle: 0,
+    elevationDeg: 5,
+    tipOffsetX: 0.4,
+    tipOffsetY: 0.3,
+    power: 0.8,
+    chalked: true,
+    autoChalk: false,
+  };
+  const normalBalls = createInitialBalls('pool8', poolSpec);
+  const miscueBalls = createInitialBalls('pool8', poolSpec);
+  applyCueStrike(normalBalls, poolSpec, baseShot);
+  applyCueStrike(miscueBalls, poolSpec, { ...baseShot, ...roll });
+  const vNorm = Math.hypot(normalBalls[0].vel.x, normalBalls[0].vel.z);
+  const vMisc = Math.hypot(miscueBalls[0].vel.x, miscueBalls[0].vel.z);
+  assert.ok(vMisc < vNorm * 0.5, `Miscue speed (${vMisc.toFixed(2)}) must drop below 50% of normal speed (${vNorm.toFixed(2)})`);
+  assert.ok(Math.abs(miscueBalls[0].vel.z) > 0.05, 'Miscue yaw deflection must push cue ball off-line (vel.z != 0)');
+}
+
+console.log('Passed pool group, free-for-all, seat rotation, carom cue, 3D jump-off-table, anti-deadlock, chalk mechanism & Admin identity tests.');

@@ -49,7 +49,7 @@ export interface MapDefinition {
   subtitle: string;
   isOutdoor: boolean;
   skyStyle: 'none' | 'daylight' | 'twilight';
-  /** Relative GLB path under public/, or null for the built-in classic Billiards Room.dae */
+  /** Relative GLB path under public/, or null for the procedural Gitro Gallery */
   modelUrl: string | null;
   scale: [number, number, number];
   offset: [number, number, number];
@@ -88,8 +88,8 @@ function makeFrontFacingSofa(x: number, z: number, backWallZ: number): MapSofaSp
 export const MAP_DEFINITIONS: Record<MapId, MapDefinition> = {
   club: {
     id: 'club',
-    name: 'CLB Cổ điển',
-    subtitle: 'Phòng bida gỗ ấm cổ điển',
+    name: 'Gitro Gallery',
+    subtitle: 'Phòng tranh bida, đèn đồng và gỗ óc chó',
     isOutdoor: false,
     skyStyle: 'none',
     modelUrl: null,
@@ -100,7 +100,7 @@ export const MAP_DEFINITIONS: Record<MapId, MapDefinition> = {
     cameraClampX: 4.72,
     cameraClampZ: 3.45,
     cameraFar: 45,
-    showOverheadLamp: true,
+    showOverheadLamp: false,
     sofa: makeFrontFacingSofa(0, -3.02, -3.55),
     lighting: {
       bgColor: '#0c0f1a',

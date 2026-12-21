@@ -1,3 +1,9 @@
 node_modules/
 .wrangler/
 data/
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+/.local-assets/table_hitman/
+/.local-assets/Billiards Room/

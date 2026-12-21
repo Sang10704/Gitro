@@ -107,7 +107,7 @@ export function isAllowedHttpOrigin(originHeader, requestOrigin, extraAllowedEnv
 
 export const FREE_CHAMPIONS = ['braum', 'ekko'];
 
-export const CHAMPION_SALE_DISCOUNT_PCT = 80;
+export const CHAMPION_SALE_DISCOUNT_PCT = 0;
 
 export const CHAMPION_ORIGINAL_PRICES = {
   braum: 0,
@@ -118,12 +118,156 @@ export const CHAMPION_ORIGINAL_PRICES = {
   spiderman: 1000,
 };
 
-export const CHAMPION_PRICES = Object.fromEntries(
-  Object.entries(CHAMPION_ORIGINAL_PRICES).map(([id, orig]) => [
-    id,
-    orig > 0 ? Math.max(1, Math.round((orig * (100 - CHAMPION_SALE_DISCOUNT_PCT)) / 100)) : 0,
-  ])
-);
+export const CHAMPION_PRICES = { ...CHAMPION_ORIGINAL_PRICES };
+
+export const FREE_CUES = ['classic'];
+
+export const RANK_REWARD_CUES = {
+  silverbolt: { minRankPoints: 100, tierId: 'silver', tierName: 'Bạc' },
+  goldpearl: { minRankPoints: 250, tierId: 'gold', tierName: 'Vàng' },
+  platcrystal: { minRankPoints: 450, tierId: 'platinum', tierName: 'Bạch Kim' },
+  diamondice: { minRankPoints: 700, tierId: 'diamond', tierName: 'Kim Cương' },
+  mastercrimson: { minRankPoints: 1000, tierId: 'master', tierName: 'Cao Thủ' },
+};
+
+export function getCueRankRequirement(id) {
+  const key = String(id ?? '').trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(RANK_REWARD_CUES, key) ? RANK_REWARD_CUES[key] : null;
+}
+
+export const CUE_ORIGINAL_PRICES = {
+  classic: 0,
+  pvc: 250,
+  bamboo: 350,
+  tube: 380,
+  ruler: 420,
+  mop: 450,
+  katana: 750,
+  carbon: 900,
+  silverbolt: 0,
+  goldpearl: 0,
+  platcrystal: 0,
+  diamondice: 0,
+  mastercrimson: 0,
+};
+
+export const CUE_PRICES = { ...CUE_ORIGINAL_PRICES };
+
+export const FREE_CLOTHS = ['navy'];
+
+export const CLOTH_ORIGINAL_PRICES = {
+  navy: 0,
+  emerald: 220,
+  slate: 280,
+  burgundy: 340,
+  camel: 360,
+  charcoal: 420,
+  royalpurple: 460,
+  gitro_navy: 580,
+  gitro_wine: 680,
+  gitro_obsidian: 850,
+};
+
+export const CLOTH_PRICES = { ...CLOTH_ORIGINAL_PRICES };
+
+export function computeFinalShopPrice(basePrice, discountPct) {
+  const base = Math.max(0, Math.min(500_000, Math.round(Number(basePrice) || 0)));
+  if (base <= 0) return 0;
+  const pct = Math.max(0, Math.min(100, Math.round(Number(discountPct) || 0)));
+  return Math.max(0, Math.round((base * (100 - pct)) / 100));
+}
+
+export function buildDefaultShopCatalog() {
+  const champions = {};
+  for (const [id, base] of Object.entries(CHAMPION_ORIGINAL_PRICES)) {
+    champions[id] = { basePrice: base, discountPct: 0, finalPrice: base };
+  }
+  const cues = {};
+  for (const [id, base] of Object.entries(CUE_ORIGINAL_PRICES)) {
+    cues[id] = { basePrice: base, discountPct: 0, finalPrice: base };
+  }
+  const cloths = {};
+  for (const [id, base] of Object.entries(CLOTH_ORIGINAL_PRICES)) {
+    cloths[id] = { basePrice: base, discountPct: 0, finalPrice: base };
+  }
+  return { champions, cues, cloths, updatedAt: 0 };
+}
+
+export function normalizeShopCatalog(raw) {
+  const fallback = buildDefaultShopCatalog();
+  if (!raw || typeof raw !== 'object') return fallback;
+  const rawChamps = raw.champions && typeof raw.champions === 'object' ? raw.champions : {};
+  const rawCues = raw.cues && typeof raw.cues === 'object' ? raw.cues : {};
+  const rawCloths = raw.cloths && typeof raw.cloths === 'object' ? raw.cloths : {};
+
+  for (const [id, orig] of Object.entries(CHAMPION_ORIGINAL_PRICES)) {
+    if (FREE_CHAMPIONS.includes(id)) {
+      fallback.champions[id] = { basePrice: 0, discountPct: 0, finalPrice: 0 };
+      continue;
+    }
+    const entry = rawChamps[id];
+    const base =
+      entry && Number.isFinite(Number(entry.basePrice))
+        ? Math.max(0, Math.min(500_000, Math.round(Number(entry.basePrice))))
+        : orig;
+    const discountPct =
+      entry && Number.isFinite(Number(entry.discountPct))
+        ? Math.max(0, Math.min(100, Math.round(Number(entry.discountPct))))
+        : 0;
+    fallback.champions[id] = {
+      basePrice: base,
+      discountPct,
+      finalPrice: computeFinalShopPrice(base, discountPct),
+    };
+  }
+
+  for (const [id, orig] of Object.entries(CUE_ORIGINAL_PRICES)) {
+    if (FREE_CUES.includes(id) || getCueRankRequirement(id)) {
+      fallback.cues[id] = { basePrice: 0, discountPct: 0, finalPrice: 0 };
+      continue;
+    }
+    const entry = rawCues[id];
+    const base =
+      entry && Number.isFinite(Number(entry.basePrice))
+        ? Math.max(0, Math.min(500_000, Math.round(Number(entry.basePrice))))
+        : orig;
+    const discountPct =
+      entry && Number.isFinite(Number(entry.discountPct))
+        ? Math.max(0, Math.min(100, Math.round(Number(entry.discountPct))))
+        : 0;
+    fallback.cues[id] = {
+      basePrice: base,
+      discountPct,
+      finalPrice: computeFinalShopPrice(base, discountPct),
+    };
+  }
+
+  for (const [id, orig] of Object.entries(CLOTH_ORIGINAL_PRICES)) {
+    if (FREE_CLOTHS.includes(id)) {
+      fallback.cloths[id] = { basePrice: 0, discountPct: 0, finalPrice: 0 };
+      continue;
+    }
+    const entry = rawCloths[id];
+    const base =
+      entry && Number.isFinite(Number(entry.basePrice))
+        ? Math.max(0, Math.min(500_000, Math.round(Number(entry.basePrice))))
+        : orig;
+    const discountPct =
+      entry && Number.isFinite(Number(entry.discountPct))
+        ? Math.max(0, Math.min(100, Math.round(Number(entry.discountPct))))
+        : 0;
+    fallback.cloths[id] = {
+      basePrice: base,
+      discountPct,
+      finalPrice: computeFinalShopPrice(base, discountPct),
+    };
+  }
+
+  fallback.updatedAt = Number.isFinite(Number(raw.updatedAt))
+    ? Math.max(0, Math.floor(Number(raw.updatedAt)))
+    : 0;
+  return fallback;
+}
 
 export const INITIAL_COINS = 100;
 export const AI_DAILY_REWARD_CAP = 10;
@@ -138,8 +282,8 @@ export const RANK_SAME_IP_MAX_REWARDS = 1;
 export const RANK_FEEDER_MAX_AGE_MS = 12 * 60 * 60_000;
 export const RANK_FEEDER_MAX_MATCHES = 2;
 export const RANK_FEEDER_DAILY_CAP = 2;
-export const MAX_CONCURRENT_ACCOUNTS_PER_IP = 2;
-export const MAX_CONCURRENT_SOCKETS_PER_IP = 4;
+export const MAX_CONCURRENT_ACCOUNTS_PER_IP = 6;
+export const MAX_CONCURRENT_SOCKETS_PER_IP = 10;
 
 export function isLoopbackIp(rawIp) {
   const s = String(rawIp ?? '').trim().toLowerCase();
@@ -288,4 +432,184 @@ export function sanitizeUnlockedChampions(raw, selectedChampion = 'braum') {
   const sel = String(selectedChampion || '').trim().toLowerCase();
   if (validAll.includes(sel)) out.add(sel);
   return Array.from(out);
+}
+
+export function sanitizeCue(raw, fallback = 'classic') {
+  const id = String(raw ?? '').trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(CUE_PRICES, id) ? id : fallback;
+}
+
+export function sanitizeUnlockedCues(raw, selectedCue = 'classic', rankPoints = 0) {
+  const out = new Set(FREE_CUES);
+  const validAll = Object.keys(CUE_PRICES);
+  const rp = Math.max(0, Math.floor(Number(rankPoints) || 0));
+  for (const [rewardCueId, rule] of Object.entries(RANK_REWARD_CUES)) {
+    if (validAll.includes(rewardCueId) && rp >= rule.minRankPoints) {
+      out.add(rewardCueId);
+    }
+  }
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const id = String(item || '').trim().toLowerCase();
+      if (validAll.includes(id)) out.add(id);
+    }
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const id = String(item || '').trim().toLowerCase();
+          if (validAll.includes(id)) out.add(id);
+        }
+      }
+    } catch {
+      // ignore malformed json
+    }
+  }
+  const sel = String(selectedCue || '').trim().toLowerCase();
+  if (validAll.includes(sel)) out.add(sel);
+  return Array.from(out);
+}
+
+export function sanitizeCloth(raw, fallback = 'navy') {
+  const id = String(raw ?? '').trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(CLOTH_PRICES, id) ? id : fallback;
+}
+
+export function sanitizeUnlockedCloths(raw, selectedCloth = 'navy') {
+  const out = new Set(FREE_CLOTHS);
+  const validAll = Object.keys(CLOTH_PRICES);
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const id = String(item || '').trim().toLowerCase();
+      if (validAll.includes(id)) out.add(id);
+    }
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const id = String(item || '').trim().toLowerCase();
+          if (validAll.includes(id)) out.add(id);
+        }
+      }
+    } catch {
+      // ignore malformed json
+    }
+  }
+  const sel = String(selectedCloth || '').trim().toLowerCase();
+  if (validAll.includes(sel)) out.add(sel);
+  return Array.from(out);
+}
+
+export const MAX_FRIENDS_PER_USER = 100;
+export const MAX_PENDING_FRIEND_REQUESTS = 20;
+export const MAX_RECENT_MATCHES = 10;
+
+export function sanitizeBio(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\r\n\t<>]/g, ' ')
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/\b(?:www\.|discord\.gg\/)\S+/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, 60);
+}
+
+export function normalizeModeStats(raw) {
+  let src = raw;
+  if (typeof src === 'string' && src.trim()) {
+    try {
+      src = JSON.parse(src);
+    } catch {
+      src = null;
+    }
+  }
+  const obj = src && typeof src === 'object' ? src : {};
+  const p = obj.pool && typeof obj.pool === 'object' ? obj.pool : {};
+  const c = obj.carom && typeof obj.carom === 'object' ? obj.carom : {};
+  const clampInt = (v, cap = 999_999) =>
+    Number.isFinite(Number(v)) ? Math.max(0, Math.min(cap, Math.floor(Number(v)))) : 0;
+  const poolMatches = clampInt(p.matches);
+  const poolWins = Math.min(poolMatches, clampInt(p.wins));
+  const caromMatches = clampInt(c.matches);
+  const caromWins = Math.min(caromMatches, clampInt(c.wins));
+  return {
+    pool: {
+      matches: poolMatches,
+      wins: poolWins,
+      highRun: clampInt(p.highRun, 999),
+    },
+    carom: {
+      matches: caromMatches,
+      wins: caromWins,
+      highRun: clampInt(c.highRun, 999),
+    },
+  };
+}
+
+export function appendModeStatOutcome(rawStats, gameMode, won, highRun = 0) {
+  const next = normalizeModeStats(rawStats);
+  const isCarom = gameMode === 'carom3c' || gameMode === 'libre';
+  const bucket = isCarom ? next.carom : next.pool;
+  const run = Number.isFinite(Number(highRun)) ? Math.max(0, Math.min(999, Math.floor(Number(highRun)))) : 0;
+  bucket.matches += 1;
+  if (won) bucket.wins += 1;
+  if (run > bucket.highRun) bucket.highRun = run;
+  return next;
+}
+
+export function normalizeRecentMatches(raw) {
+  let list = raw;
+  if (typeof list === 'string' && list.trim()) {
+    try {
+      list = JSON.parse(list);
+    } catch {
+      list = [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const validModes = new Set(['pool8', 'pool9', 'carom3c', 'libre']);
+  const validChamps = new Set(Object.keys(CHAMPION_PRICES));
+  const out = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const mode = validModes.has(item.mode) ? item.mode : 'pool8';
+    const oppChampion = validChamps.has(item.oppChampion) ? item.oppChampion : 'braum';
+    out.push({
+      mode,
+      isRanked: Boolean(item.isRanked),
+      won: Boolean(item.won),
+      oppUid: typeof item.oppUid === 'string' ? item.oppUid.slice(0, 48) : '',
+      oppName: sanitizeDisplayName(item.oppName, 'Đối thủ'),
+      oppChampion,
+      highRun: Number.isFinite(Number(item.highRun))
+        ? Math.max(0, Math.min(999, Math.floor(Number(item.highRun))))
+        : 0,
+      rpDelta: Number.isFinite(Number(item.rpDelta))
+        ? Math.max(-500, Math.min(500, Math.trunc(Number(item.rpDelta))))
+        : 0,
+      coinsDelta: Number.isFinite(Number(item.coinsDelta))
+        ? Math.max(-99999, Math.min(99999, Math.trunc(Number(item.coinsDelta))))
+        : 0,
+      ts: Number.isFinite(Number(item.ts)) ? Math.max(0, Math.floor(Number(item.ts))) : 0,
+    });
+    if (out.length >= MAX_RECENT_MATCHES) break;
+  }
+  return out;
+}
+
+export function prependRecentMatch(rawList, entry) {
+  const prev = normalizeRecentMatches(rawList);
+  return normalizeRecentMatches([entry, ...prev]).slice(0, MAX_RECENT_MATCHES);
+}
+
+export function canonicalFriendPair(uid1, uid2) {
+  const a = String(uid1 || '').trim();
+  const b = String(uid2 || '').trim();
+  if (!a || !b || a === b) return null;
+  return a < b
+    ? { userA: a, userB: b, callerIsA: true }
+    : { userA: b, userB: a, callerIsA: false };
 }

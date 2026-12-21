@@ -1,4 +1,6 @@
-import { RANK_TIERS, getRankTier, type RankTierDef, type RankTierId } from '../types/rank';
+import { getCueCardThumbnailDataUrl } from '../assets/ProceduralCueAndBalls';
+import { CUES, type CueId } from '../types/game';
+import { RANK_REWARD_CUES, RANK_TIERS, getRankTier, type RankTierDef, type RankTierId } from '../types/rank';
 
 interface TierPalette {
   ballHi: string;
@@ -229,20 +231,24 @@ export function renderRankPill(points: number, compact = false): string {
 
 export function renderRankShowcaseHTML(currentPoints: number): string {
   const curr = getRankTier(currentPoints);
+  const cueByTier = new Map<RankTierId, CueId>();
+  for (const [cid, req] of Object.entries(RANK_REWARD_CUES) as Array<[CueId, { tierId: RankTierId }]>) {
+    if (req) cueByTier.set(req.tierId, cid);
+  }
   return `
-    <div class="rank-tiers-grid">
-      ${RANK_TIERS.map((t) => {
-        const active = t.id === curr.id;
-        const rangeLabel = Number.isFinite(t.max) ? `${t.min} – ${t.max} RP` : `${t.min}+ RP`;
-        return `
-          <div class="rank-tier-card is-${t.id} ${active ? 'is-current' : ''}">
-            ${renderRankBadgeSVG(t, { size: 54 })}
-            <strong>${t.name}</strong>
-            <span class="rank-tier-range">${rangeLabel}</span>
-            <small>Thắng <b>+${t.win}</b> · Thua <b>${t.loss > 0 ? `-${t.loss}` : '0'}</b></small>
-          </div>
-        `;
-      }).join('')}
-    </div>
-  `;
+    <div class="tier-list" tabindex="0" aria-label="Điểm và phần thưởng theo bậc">
+      <table class="club-table tier-table">
+        <thead><tr><th>Bậc</th><th>Điểm RP</th><th>Thắng</th><th>Thua</th><th>Cơ thưởng</th></tr></thead>
+        <tbody>${RANK_TIERS.map(t => {
+          const active = t.id === curr.id;
+          const range = Number.isFinite(t.max) ? `${t.min} – ${t.max}` : `${t.min}+`;
+          const id = cueByTier.get(t.id);
+          return `<tr ${active ? 'class="is-me" aria-current="true"' : ''}>
+            <th scope="row"><div class="tier-name">${renderRankBadgeSVG(t, { size: 38, animated: false })}<span>${t.name}${active ? `<small>${currentPoints} RP</small>` : ''}</span></div></th>
+            <td>${range}</td><td class="tier-gain">+${t.win}</td><td>${t.loss ? `−${t.loss}` : '0'}</td>
+            <td>${id ? `<div class="tier-reward"><img alt="" src="${getCueCardThumbnailDataUrl(id)}"><span>${CUES[id].shortName}</span></div>` : '—'}</td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table>
+    </div>`;
 }

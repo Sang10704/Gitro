@@ -2,15 +2,22 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getDiscordWebhookStatus } from './discordInvite.mjs';
 import {
   AI_DAILY_REWARD_CAP,
   AI_DAILY_STATS_CAP,
   AI_MAX_HIGHRUN_CLAIM,
   AI_MIN_MATCH_INTERVAL_MS,
   CHAMPION_PRICES,
+  CLOTH_PRICES,
   COIN_REWARDS,
+  CUE_PRICES,
   FREE_CHAMPIONS,
+  FREE_CLOTHS,
+  FREE_CUES,
   INITIAL_COINS,
+  MAX_FRIENDS_PER_USER,
+  MAX_PENDING_FRIEND_REQUESTS,
   RANK_FEEDER_DAILY_CAP,
   RANK_FEEDER_MAX_AGE_MS,
   RANK_FEEDER_MAX_MATCHES,
@@ -18,7 +25,11 @@ import {
   RANK_PAIR_WINDOW_MS,
   RANK_SAME_IP_MAX_REWARDS,
   SOLE_ADMIN_USERNAME as SHARED_SOLE_ADMIN_USERNAME,
+  appendModeStatOutcome,
+  buildDefaultShopCatalog,
   calcRankDelta,
+  canonicalFriendPair,
+  getCueRankRequirement,
   isAllowedHttpOrigin,
   isLoopbackIp,
   isReservedAdminDisplayName as sharedIsReservedAdminDisplayName,
@@ -27,11 +38,20 @@ import {
   maskClientIpHint,
   normalizeClientIpKey,
   normalizeClientSubnetKey,
+  normalizeModeStats,
   normalizePairKey,
+  normalizeRecentMatches,
+  normalizeShopCatalog,
+  prependRecentMatch,
+  sanitizeBio,
+  sanitizeCloth,
   sanitizeCoins,
+  sanitizeCue,
   sanitizeDisplayName as sharedSanitizeDisplayName,
   sanitizeRankPoints,
   sanitizeUnlockedChampions,
+  sanitizeUnlockedCloths,
+  sanitizeUnlockedCues,
 } from './rankRules.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -40,6 +60,7 @@ const DATA_DIR = process.env.GITRO_DATA_DIR
   : path.resolve(__dirname, '..', 'data');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const SECRET_FILE = path.join(DATA_DIR, '.auth_secret');
+const DISCORD_WEBHOOK_FILE = path.join(DATA_DIR, '.discord_webhook');
 
 const SESSION_COOKIE_NAME = 'bida3d_session';
 const SESSION_TTL_SEC = 30 * 24 * 3600;
@@ -88,6 +109,8 @@ const ipPairWinHistory = new Map();
 const feederWinHistory = new Map();
 /** @type {Map<string, { tag: string; kind: 'ip' | 'subnet'; hint: string; reason: string; bannedAt: number; expiresAt: number | null; bannedBy: string }>} */
 const bannedNetworks = new Map();
+/** @type {Map<string, { userA: string; userB: string; status: string; updatedAt: number; createdAt: number }>} */
+const friendshipsByKey = new Map();
 /** @type {Map<string, number>} */
 const usedRegNonces = new Map();
 /** @type {Map<string, number[]>} */
@@ -106,6 +129,26 @@ function recordAuditLog(actor, action, targetId, detail) {
 }
 /** @type {Record<string, unknown>} */
 let storeMigrations = {};
+let shopCatalogState = buildDefaultShopCatalog();
+let discordWebhookEnabled = true;
+
+export function getResolvedDiscordWebhookUrl() {
+  const envUrl = String(process.env.DISCORD_WEBHOOK_URL || '').trim();
+  if (envUrl) return envUrl;
+  try {
+    if (fs.existsSync(DISCORD_WEBHOOK_FILE)) {
+      return fs.readFileSync(DISCORD_WEBHOOK_FILE, 'utf8').trim();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+export function isDiscordInviteEnabled() {
+  ensureDataLoaded();
+  return discordWebhookEnabled;
+}
 
 function ensureDataLoaded() {
   if (loaded) return;
@@ -117,6 +160,12 @@ function ensureDataLoaded() {
       const raw = JSON.parse(fs.readFileSync(USERS_FILE, 'utf8'));
       const list = Array.isArray(raw?.users) ? raw.users : [];
       storeMigrations = raw && typeof raw._migrations === 'object' && raw._migrations ? { ...raw._migrations } : {};
+      if (raw && raw.shopCatalog && typeof raw.shopCatalog === 'object') {
+        shopCatalogState = normalizeShopCatalog(raw.shopCatalog);
+      }
+      if (raw && typeof raw.discordWebhookEnabled === 'boolean') {
+        discordWebhookEnabled = raw.discordWebhookEnabled;
+      }
       for (const u of list) {
         if (u && typeof u.id === 'string') {
           usersById.set(u.id, u);
@@ -133,6 +182,19 @@ function ensureDataLoaded() {
               hint: String(bn.hint || 'net').slice(0, 32),
               reason: String(bn.reason || '').slice(0, 120),
               createdAt: Number(bn.createdAt) || Date.now(),
+            });
+          }
+        }
+      }
+      if (Array.isArray(raw?.friendships)) {
+        for (const f of raw.friendships) {
+          if (f && typeof f.userA === 'string' && typeof f.userB === 'string' && typeof f.status === 'string') {
+            friendshipsByKey.set(`${f.userA}:${f.userB}`, {
+              userA: f.userA,
+              userB: f.userB,
+              status: f.status,
+              updatedAt: Number(f.updatedAt) || Date.now(),
+              createdAt: Number(f.createdAt) || Date.now(),
             });
           }
         }
@@ -159,8 +221,11 @@ function flushUsersToDisk() {
       JSON.stringify(
         {
           _migrations: storeMigrations,
+          shopCatalog: shopCatalogState,
+          discordWebhookEnabled,
           users: [...usersById.values()],
           bannedNetworks: [...bannedNetworks.values()],
+          friendships: [...friendshipsByKey.values()],
         },
         null,
         2
@@ -594,22 +659,37 @@ function toDTO(u) {
       : 'guest';
   const selectedChampion = sanitizeChampion(u.selectedChampion, 'braum');
   const unlockedChampions = sanitizeUnlockedChampions(u.unlockedChampions, selectedChampion);
+  const selectedCue = sanitizeCue(u.selectedCue, 'classic');
+  const unlockedCues = sanitizeUnlockedCues(u.unlockedCues, selectedCue, sanitizeRankPoints(u.rankPoints));
+  const selectedCloth = sanitizeCloth(u.selectedCloth, 'navy');
+  const unlockedCloths = sanitizeUnlockedCloths(u.unlockedCloths, selectedCloth);
+  const rp = sanitizeRankPoints(u.rankPoints);
+  const peakRankPoints = Math.max(rp, sanitizeRankPoints(u.peakRankPoints));
   return {
     id: u.id,
     username: u.username || '',
     email: u.email || '',
     displayName: u.displayName || 'Cơ thủ',
+    bio: sanitizeBio(u.bio || ''),
     avatarUrl: u.avatarUrl || '',
     selectedChampion,
+    selectedCue,
+    selectedCloth,
     authProvider: provider,
     matchesPlayed: Number(u.matchesPlayed) || 0,
     wins: Number(u.wins) || 0,
     highRun: Number(u.highRun) || 0,
     coins: u.coins === undefined || u.coins === null ? INITIAL_COINS : sanitizeCoins(u.coins),
-    rankPoints: sanitizeRankPoints(u.rankPoints),
+    rankPoints: rp,
+    peakRankPoints,
     rankWins: Math.max(0, Number(u.rankWins) || 0),
     rankLosses: Math.max(0, Number(u.rankLosses) || 0),
+    modeStats: normalizeModeStats(u.modeStats),
+    recentMatches: normalizeRecentMatches(u.recentMatches),
     unlockedChampions,
+    unlockedCues,
+    unlockedCloths,
+    discordRewardClaimed: Number(u.discordRewardClaimedAt) > 0,
     isAdmin: isStrictAdminUser(u),
     isBanned: Boolean(u.isBanned),
     banReason: String(u.banReason || ''),
@@ -631,6 +711,7 @@ export function getUserSummaryForQueue(userId) {
     id: dto.id,
     displayName: dto.displayName,
     selectedChampion: dto.selectedChampion,
+    selectedCue: dto.selectedCue,
     rankPoints: dto.rankPoints,
     coins: dto.coins,
     isAdmin: dto.isAdmin,
@@ -659,7 +740,41 @@ export function resolveWsAuthUser(req) {
   return toDTO(user);
 }
 
-export function settleRankedMatch({ matchKey, earlyAborted = false, outcomes }) {
+export function getFriendRelation(viewerUid, targetUid) {
+  ensureDataLoaded();
+  if (!targetUid) return 'none';
+  if (viewerUid && viewerUid === targetUid) return 'self';
+  const pair = canonicalFriendPair(viewerUid, targetUid);
+  if (!pair) return 'none';
+  const rec = friendshipsByKey.get(`${pair.userA}:${pair.userB}`);
+  if (!rec) return 'none';
+  const st = rec.status;
+  if (st === 'accepted') return 'friends';
+  if (st === 'pending_a_to_b') return pair.callerIsA ? 'outgoing_pending' : 'incoming_pending';
+  if (st === 'pending_b_to_a') return pair.callerIsA ? 'incoming_pending' : 'outgoing_pending';
+  if (st === 'blocked_by_a') return pair.callerIsA ? 'blocked' : 'blocked_by';
+  if (st === 'blocked_by_b') return pair.callerIsA ? 'blocked_by' : 'blocked';
+  return 'none';
+}
+
+export function areUsersBlocked(uid1, uid2) {
+  const rel = getFriendRelation(uid1, uid2);
+  return rel === 'blocked' || rel === 'blocked_by';
+}
+
+export function getIncomingFriendCount(uid) {
+  ensureDataLoaded();
+  if (!uid) return 0;
+  let cnt = 0;
+  for (const r of friendshipsByKey.values()) {
+    if ((r.userA === uid && r.status === 'pending_b_to_a') || (r.userB === uid && r.status === 'pending_a_to_b')) {
+      cnt += 1;
+    }
+  }
+  return cnt;
+}
+
+export function settleRankedMatch({ matchKey, gameMode = 'pool8', earlyAborted = false, outcomes }) {
   ensureDataLoaded();
   const cleanKey = String(matchKey || '').replace(/[^A-Za-z0-9_:-]/g, '').slice(0, 64);
   if (!cleanKey) return { ok: false, results: [] };
@@ -826,14 +941,33 @@ export function settleRankedMatch({ matchKey, earlyAborted = false, outcomes }) 
     const newCoins = sanitizeCoins(oldCoins + coinsDelta);
 
     if (countMatch || rankDelta !== 0 || countRankLoss) {
+      const modeKey = ['pool8', 'pool9', 'carom3c', 'libre'].includes(String(gameMode)) ? String(gameMode) : 'pool8';
       u.coins = newCoins;
       u.rankPoints = newRp;
+      u.peakRankPoints = Math.max(sanitizeRankPoints(u.peakRankPoints), oldRp, newRp);
+      u.unlockedCues = sanitizeUnlockedCues(u.unlockedCues, sanitizeCue(u.selectedCue, 'classic'), newRp);
       u.rankWins = (Number(u.rankWins) || 0) + (countRankWin ? 1 : 0);
       u.rankLosses = (Number(u.rankLosses) || 0) + (countRankLoss ? 1 : 0);
       if (countMatch) {
         u.matchesPlayed = (Number(u.matchesPlayed) || 0) + 1;
         u.wins = (Number(u.wins) || 0) + (countWin ? 1 : 0);
         u.highRun = Math.max(Number(u.highRun) || 0, o.highRun);
+        u.modeStats = appendModeStatOutcome(u.modeStats, modeKey, countWin, o.highRun);
+        const oppOutcome =
+          validOutcomes.find((other) => other.u.id !== u.id && other.won !== o.won) ||
+          validOutcomes.find((other) => other.u.id !== u.id);
+        u.recentMatches = prependRecentMatch(u.recentMatches, {
+          mode: modeKey,
+          isRanked: true,
+          won,
+          oppUid: oppOutcome ? oppOutcome.u.id : '',
+          oppName: oppOutcome ? oppOutcome.u.displayName : 'Đối thủ',
+          oppChampion: oppOutcome ? sanitizeChampion(oppOutcome.u.selectedChampion) : 'braum',
+          highRun: o.highRun,
+          rpDelta: rankDelta,
+          coinsDelta,
+          ts: now,
+        });
         u.lastRankedAt = now;
       }
       u.updatedAt = now;
@@ -858,7 +992,7 @@ export function settleRankedMatch({ matchKey, earlyAborted = false, outcomes }) 
   return { ok: true, earlyAborted: isEarlyAborted, pairCapped, results };
 }
 
-export function settleCasualMatch({ matchKey, durationMs, outcomes }) {
+export function settleCasualMatch({ matchKey, gameMode = 'pool8', durationMs, outcomes }) {
   ensureDataLoaded();
   const rawKey = String(matchKey || '').replace(/[^A-Za-z0-9_:-]/g, '').slice(0, 56);
   if (!rawKey) return { ok: false, results: [] };
@@ -929,10 +1063,27 @@ export function settleCasualMatch({ matchKey, durationMs, outcomes }) {
     const coinsDelta = pairCapped ? 0 : o.won ? COIN_REWARDS.online.win : COIN_REWARDS.online.loss;
     const newCoins = sanitizeCoins(oldCoins + coinsDelta);
     if (!pairCapped) {
+      const modeKey = ['pool8', 'pool9', 'carom3c', 'libre'].includes(String(gameMode)) ? String(gameMode) : 'pool8';
       u.coins = newCoins;
       u.matchesPlayed = (Number(u.matchesPlayed) || 0) + 1;
       u.wins = (Number(u.wins) || 0) + (o.won ? 1 : 0);
       u.highRun = Math.max(Number(u.highRun) || 0, o.highRun);
+      u.modeStats = appendModeStatOutcome(u.modeStats, modeKey, o.won, o.highRun);
+      const oppOutcome =
+        validOutcomes.find((other) => other.u.id !== u.id && other.won !== o.won) ||
+        validOutcomes.find((other) => other.u.id !== u.id);
+      u.recentMatches = prependRecentMatch(u.recentMatches, {
+        mode: modeKey,
+        isRanked: false,
+        won: o.won,
+        oppUid: oppOutcome ? oppOutcome.u.id : '',
+        oppName: oppOutcome ? oppOutcome.u.displayName : 'Đối thủ',
+        oppChampion: oppOutcome ? sanitizeChampion(oppOutcome.u.selectedChampion) : 'braum',
+        highRun: o.highRun,
+        rpDelta: 0,
+        coinsDelta,
+        ts: now,
+      });
       u.updatedAt = now;
     }
     results.push({
@@ -1026,6 +1177,8 @@ function sendAuthJSON(req, res, status, payload, setSessionToken = undefined) {
 function isAdminApiRoute(pathname) {
   return (
     pathname === '/api/admin/overview' ||
+    pathname === '/api/admin/shop' ||
+    pathname === '/api/admin/discord' ||
     pathname === '/api/admin/purge-suspects' ||
     pathname === '/api/admin/ips/ban' ||
     pathname.startsWith('/api/admin/ips/') ||
@@ -1046,7 +1199,13 @@ export function isAuthOrProfileRoute(pathname) {
     pathname === '/api/auth/logout' ||
     pathname === '/api/profile' ||
     pathname === '/api/profile/match-result' ||
+    pathname === '/api/profile/discord-reward' ||
+    pathname.startsWith('/api/users/') ||
+    pathname === '/api/friends' ||
+    pathname === '/api/friends/search' ||
+    pathname === '/api/friends/action' ||
     pathname === '/api/leaderboard' ||
+    pathname === '/api/shop/catalog' ||
     pathname === '/api/shop/unlock' ||
     isAdminApiRoute(pathname)
   );
@@ -1174,7 +1333,40 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         rooms,
         bannedNetworks: bannedNetList,
         auditLogs: adminAuditLogs.slice(0, 30),
+        shopCatalog: shopCatalogState,
+        discordWebhook: getDiscordWebhookStatus(getResolvedDiscordWebhookUrl(), discordWebhookEnabled),
         serverTime: Date.now(),
+      });
+      return true;
+    }
+
+    if (pathname === '/api/admin/discord' && req.method === 'PUT') {
+      readBody(req).then((body) => {
+        discordWebhookEnabled = Boolean(body?.enabled);
+        flushUsersToDisk();
+        recordAuditLog(
+          caller.username || caller.id,
+          'toggle_discord',
+          'discord_webhook',
+          discordWebhookEnabled ? 'Enabled Discord room invite webhook' : 'Disabled Discord room invite webhook'
+        );
+        sendAuthJSON(req, res, 200, {
+          ok: true,
+          discordWebhook: getDiscordWebhookStatus(getResolvedDiscordWebhookUrl(), discordWebhookEnabled),
+        });
+      });
+      return true;
+    }
+
+    if (pathname === '/api/admin/shop' && req.method === 'PUT') {
+      readBody(req).then((body) => {
+        const next = normalizeShopCatalog(body?.shopCatalog ?? body);
+        next.updatedAt = Date.now();
+        shopCatalogState = next;
+        flushUsersToDisk();
+        recordAuditLog(caller.username || caller.id, 'update_shop', 'shop_catalog', 'Updated shop base prices and discounts');
+        adminHooks.onShopCatalogUpdated?.(shopCatalogState);
+        sendAuthJSON(req, res, 200, { ok: true, shopCatalog: shopCatalogState });
       });
       return true;
     }
@@ -1434,6 +1626,11 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
           target.tokenVersion = Math.max(1, Number(target.tokenVersion) || 1) + 1;
         }
         target.updatedAt = Date.now();
+        target.unlockedCues = sanitizeUnlockedCues(
+          target.unlockedCues,
+          sanitizeCue(target.selectedCue, 'classic'),
+          target.rankPoints
+        );
         recordAuditLog(
           caller.username || caller.id,
           body.resetRank === true ? 'reset_rank' : target.isBanned && !wasBanned ? 'ban_user' : !target.isBanned && wasBanned ? 'unban_user' : 'edit_user',
@@ -1487,6 +1684,7 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         authenticated: false,
         user: null,
         googleClientId,
+        shopCatalog: shopCatalogState,
       });
       return true;
     }
@@ -1533,6 +1731,7 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         authenticated: true,
         user: toDTO(existing),
         googleClientId,
+        shopCatalog: shopCatalogState,
       },
       token
     );
@@ -1847,6 +2046,36 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         }
         user.selectedChampion = requested;
       }
+      if (body.selectedCue !== undefined) {
+        const unlockedCues = sanitizeUnlockedCues(user.unlockedCues, user.selectedCue, sanitizeRankPoints(user.rankPoints));
+        const requestedCue = sanitizeCue(body.selectedCue, user.selectedCue || 'classic');
+        if (!unlockedCues.includes(requestedCue)) {
+          const rankReq = getCueRankRequirement(requestedCue);
+          sendAuthJSON(req, res, 403, {
+            ok: false,
+            error: rankReq
+              ? `Cây cơ này là phần thưởng đạt bậc Rank ${rankReq.tierName} (${rankReq.minRankPoints} RP).`
+              : 'Cây cơ này chưa được mở khóa. Hãy dùng Xu để mở khóa trong Tủ đồ.',
+          });
+          return;
+        }
+        user.selectedCue = requestedCue;
+      }
+      if (body.selectedCloth !== undefined) {
+        const unlockedCloths = sanitizeUnlockedCloths(user.unlockedCloths, user.selectedCloth);
+        const requestedCloth = sanitizeCloth(body.selectedCloth, user.selectedCloth || 'navy');
+        if (!unlockedCloths.includes(requestedCloth)) {
+          sendAuthJSON(req, res, 403, {
+            ok: false,
+            error: 'Mẫu nỉ bàn này chưa được mở khóa. Hãy dùng Xu để mở khóa trong Tủ đồ.',
+          });
+          return;
+        }
+        user.selectedCloth = requestedCloth;
+      }
+      if (body.bio !== undefined) {
+        user.bio = sanitizeBio(body.bio);
+      }
       user.lastSeenAt = Date.now();
       user.updatedAt = Date.now();
       leaderboardCache = null;
@@ -1859,6 +2088,356 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         { ok: true, authenticated: true, user: toDTO(user) },
         token
       );
+    });
+    return true;
+  }
+
+  if (pathname.startsWith('/api/users/') && req.method === 'GET') {
+    const rawRef = decodeURIComponent(pathname.slice('/api/users/'.length)).trim();
+    if (!rawRef || rawRef.length > 64) {
+      sendAuthJSON(req, res, 400, { ok: false, error: 'Định danh người chơi không hợp lệ.' });
+      return true;
+    }
+    const findByHandle = (h) => {
+      const id = userIdByUsername.get(h.toLowerCase());
+      return id ? usersById.get(id) || null : null;
+    };
+    const target = rawRef.startsWith('@')
+      ? findByHandle(rawRef.slice(1))
+      : usersById.get(rawRef) || findByHandle(rawRef);
+    if (!target || target.authProvider === 'guest' || target.isBanned) {
+      sendAuthJSON(req, res, 404, { ok: false, error: 'Không tìm thấy hồ sơ cơ thủ này.' });
+      return true;
+    }
+    const viewer = resolveAuthenticatedUser(req, secret);
+    const viewerUid = viewer && viewer.authProvider !== 'guest' ? viewer.id : '';
+    const dto = toDTO(target);
+    const relation = viewerUid ? getFriendRelation(viewerUid, dto.id) : 'none';
+    const isBlockedEither = relation === 'blocked' || relation === 'blocked_by';
+    const live = isBlockedEither
+      ? { state: 'offline' }
+      : adminHooks.resolveUserLiveStatus?.(dto.id) ?? { state: 'offline' };
+
+    sendAuthJSON(req, res, 200, {
+      ok: true,
+      profile: {
+        id: dto.id,
+        username: dto.username,
+        displayName: dto.displayName,
+        bio: dto.bio,
+        selectedChampion: dto.selectedChampion,
+        selectedCue: dto.selectedCue,
+        selectedCloth: dto.selectedCloth,
+        isAdmin: dto.isAdmin,
+        rankPoints: dto.rankPoints,
+        peakRankPoints: dto.peakRankPoints,
+        rankWins: dto.rankWins,
+        rankLosses: dto.rankLosses,
+        matchesPlayed: dto.matchesPlayed,
+        wins: dto.wins,
+        highRun: dto.highRun,
+        modeStats: dto.modeStats,
+        collection: {
+          champions: dto.unlockedChampions.length,
+          totalChampions: Object.keys(CHAMPION_PRICES).length,
+          cues: dto.unlockedCues.length,
+          totalCues: Object.keys(CUE_PRICES).length,
+          cloths: dto.unlockedCloths.length,
+          totalCloths: Object.keys(CLOTH_PRICES).length,
+        },
+        recentMatches: dto.recentMatches.slice(0, 8),
+        relation,
+        live,
+        lastSeenAt: dto.lastSeenAt,
+        createdAt: dto.createdAt,
+      },
+    });
+    return true;
+  }
+
+  if (pathname === '/api/friends' && req.method === 'GET') {
+    const caller = resolveAuthenticatedUser(req, secret);
+    if (!caller || caller.authProvider === 'guest') {
+      sendAuthJSON(req, res, 401, { ok: false, error: 'Vui lòng đăng nhập để xem bạn bè.' });
+      return true;
+    }
+    const myUid = caller.id;
+    const toFriendCard = (other, relation, updatedAt) => {
+      const dto = toDTO(other);
+      const live =
+        relation === 'friends'
+          ? adminHooks.resolveUserLiveStatus?.(dto.id) ?? { state: 'offline' }
+          : { state: 'offline' };
+      return {
+        id: dto.id,
+        username: dto.username,
+        displayName: dto.displayName,
+        selectedChampion: dto.selectedChampion,
+        selectedCue: dto.selectedCue,
+        rankPoints: dto.rankPoints,
+        isAdmin: dto.isAdmin,
+        relation,
+        live,
+        lastSeenAt: dto.lastSeenAt,
+        updatedAt,
+      };
+    };
+
+    const friends = [];
+    const incoming = [];
+    const outgoing = [];
+    const blockedSet = new Set();
+
+    for (const r of friendshipsByKey.values()) {
+      if (r.userA !== myUid && r.userB !== myUid) continue;
+      const isA = r.userA === myUid;
+      const otherUid = isA ? r.userB : r.userA;
+      if (r.status === 'blocked_by_a' || r.status === 'blocked_by_b') {
+        blockedSet.add(otherUid);
+        continue;
+      }
+      const other = usersById.get(otherUid);
+      if (!other || other.authProvider === 'guest' || other.isBanned) continue;
+      if (r.status === 'accepted') {
+        friends.push(toFriendCard(other, 'friends', r.updatedAt));
+      } else if ((r.status === 'pending_a_to_b' && !isA) || (r.status === 'pending_b_to_a' && isA)) {
+        incoming.push(toFriendCard(other, 'incoming_pending', r.updatedAt));
+      } else if ((r.status === 'pending_a_to_b' && isA) || (r.status === 'pending_b_to_a' && !isA)) {
+        outgoing.push(toFriendCard(other, 'outgoing_pending', r.updatedAt));
+      }
+    }
+
+    const liveOrder = (st) => (st === 'lobby' ? 3 : st === 'in_room' ? 2 : st === 'in_match' ? 1 : 0);
+    friends.sort((a, b) => {
+      const ld = liveOrder(b.live.state) - liveOrder(a.live.state);
+      if (ld !== 0) return ld;
+      return (b.lastSeenAt || b.updatedAt) - (a.lastSeenAt || a.updatedAt);
+    });
+
+    const seenOpp = new Set();
+    const recentOpponents = [];
+    for (const m of normalizeRecentMatches(caller.recentMatches)) {
+      if (!m.oppUid || m.oppUid === myUid || seenOpp.has(m.oppUid) || blockedSet.has(m.oppUid)) continue;
+      seenOpp.add(m.oppUid);
+      const opp = usersById.get(m.oppUid);
+      if (!opp || opp.authProvider === 'guest' || opp.isBanned) continue;
+      const oppDto = toDTO(opp);
+      recentOpponents.push({
+        id: oppDto.id,
+        username: oppDto.username,
+        displayName: oppDto.displayName,
+        selectedChampion: oppDto.selectedChampion,
+        rankPoints: oppDto.rankPoints,
+        isAdmin: oppDto.isAdmin,
+        relation: getFriendRelation(myUid, oppDto.id),
+        live: adminHooks.resolveUserLiveStatus?.(oppDto.id) ?? { state: 'offline' },
+        lastMode: m.mode,
+        lastWon: m.won,
+        lastTs: m.ts,
+      });
+    }
+
+    sendAuthJSON(req, res, 200, { ok: true, friends, incoming, outgoing, recentOpponents });
+    return true;
+  }
+
+  if (pathname === '/api/friends/search' && req.method === 'GET') {
+    const caller = resolveAuthenticatedUser(req, secret);
+    if (!caller || caller.authProvider === 'guest') {
+      sendAuthJSON(req, res, 401, { ok: false, error: 'Vui lòng đăng nhập để tìm bạn.' });
+      return true;
+    }
+    const rawQ = String(urlObj.searchParams.get('q') || '').trim();
+    const cleanQ = (rawQ.startsWith('@') ? rawQ.slice(1) : rawQ).trim().toLowerCase();
+    if (cleanQ.length < 2) {
+      sendAuthJSON(req, res, 200, { ok: true, results: [] });
+      return true;
+    }
+    const candidates = [];
+    for (const u of usersById.values()) {
+      if (!u || u.authProvider === 'guest' || u.isBanned || u.id === caller.id) continue;
+      const uname = String(u.username || '').toLowerCase();
+      const dname = String(u.displayName || '').toLowerCase();
+      if (!uname.includes(cleanQ) && !dname.includes(cleanQ)) continue;
+      const rel = getFriendRelation(caller.id, u.id);
+      if (rel === 'blocked_by') continue;
+      const dto = toDTO(u);
+      candidates.push({
+        rankOrder: uname === cleanQ ? 0 : uname.startsWith(cleanQ) ? 1 : 2,
+        item: {
+          id: dto.id,
+          username: dto.username,
+          displayName: dto.displayName,
+          selectedChampion: dto.selectedChampion,
+          rankPoints: dto.rankPoints,
+          isAdmin: dto.isAdmin,
+          relation: rel,
+          live: rel === 'friends' ? adminHooks.resolveUserLiveStatus?.(dto.id) ?? { state: 'offline' } : { state: 'offline' },
+        },
+      });
+    }
+    candidates.sort((a, b) => a.rankOrder - b.rankOrder || b.item.rankPoints - a.item.rankPoints);
+    sendAuthJSON(req, res, 200, { ok: true, results: candidates.slice(0, 10).map((c) => c.item) });
+    return true;
+  }
+
+  if (pathname === '/api/friends/action' && req.method === 'POST') {
+    readBody(req).then((body) => {
+      const caller = resolveAuthenticatedUser(req, secret);
+      if (!caller || caller.authProvider === 'guest') {
+        sendAuthJSON(req, res, 401, { ok: false, error: 'Vui lòng đăng nhập để thao tác bạn bè.' });
+        return;
+      }
+      const targetUid = String(body.targetUid || '').trim();
+      const act = String(body.action || '').trim();
+      const pair = canonicalFriendPair(caller.id, targetUid);
+      if (!pair) {
+        sendAuthJSON(req, res, 400, { ok: false, error: 'Tài khoản đích không hợp lệ.' });
+        return;
+      }
+      const target = usersById.get(targetUid);
+      if (!target || target.authProvider === 'guest' || target.isBanned) {
+        sendAuthJSON(req, res, 404, { ok: false, error: 'Không tìm thấy người chơi này.' });
+        return;
+      }
+      const rateKey = `friend_act:${caller.id}`;
+      if (!checkRateLimit(rateKey, 25)) {
+        sendAuthJSON(req, res, 429, { ok: false, error: 'Thao tác quá nhanh, vui lòng chờ ít giây.' });
+        return;
+      }
+      recordFailure(rateKey, 30_000);
+
+      const mapKey = `${pair.userA}:${pair.userB}`;
+      const curRel = getFriendRelation(caller.id, targetUid);
+      const now = Date.now();
+      let nextRel = curRel;
+
+      if (act === 'request') {
+        if (curRel === 'blocked_by') {
+          sendAuthJSON(req, res, 403, { ok: false, error: 'Không thể gửi lời mời kết bạn tới người này.' });
+          return;
+        }
+        if (curRel === 'friends') {
+          sendAuthJSON(req, res, 200, { ok: true, relation: 'friends', pendingCount: getIncomingFriendCount(caller.id) });
+          return;
+        }
+        let myFriendCnt = 0;
+        for (const r of friendshipsByKey.values()) {
+          if ((r.userA === caller.id || r.userB === caller.id) && r.status === 'accepted') myFriendCnt += 1;
+        }
+        if (myFriendCnt >= MAX_FRIENDS_PER_USER) {
+          sendAuthJSON(req, res, 400, { ok: false, error: `Danh sách bạn bè đã đầy (${MAX_FRIENDS_PER_USER} người).` });
+          return;
+        }
+        if (curRel === 'incoming_pending') {
+          const prev = friendshipsByKey.get(mapKey);
+          friendshipsByKey.set(mapKey, {
+            userA: pair.userA,
+            userB: pair.userB,
+            status: 'accepted',
+            updatedAt: now,
+            createdAt: prev?.createdAt || now,
+          });
+          nextRel = 'friends';
+          flushUsersToDisk();
+          adminHooks.onFriendEvent?.({
+            kind: 'accepted',
+            fromUid: caller.id,
+            fromName: caller.displayName,
+            targetUid,
+            targetPendingCount: getIncomingFriendCount(targetUid),
+          });
+        } else if (curRel !== 'outgoing_pending') {
+          let outCnt = 0;
+          for (const r of friendshipsByKey.values()) {
+            if ((r.userA === caller.id && r.status === 'pending_a_to_b') || (r.userB === caller.id && r.status === 'pending_b_to_a')) {
+              outCnt += 1;
+            }
+          }
+          if (outCnt >= MAX_PENDING_FRIEND_REQUESTS) {
+            sendAuthJSON(req, res, 400, { ok: false, error: `Bạn đang gửi tối đa ${MAX_PENDING_FRIEND_REQUESTS} lời mời chờ phản hồi.` });
+            return;
+          }
+          const st = pair.callerIsA ? 'pending_a_to_b' : 'pending_b_to_a';
+          friendshipsByKey.set(mapKey, {
+            userA: pair.userA,
+            userB: pair.userB,
+            status: st,
+            updatedAt: now,
+            createdAt: now,
+          });
+          nextRel = 'outgoing_pending';
+          flushUsersToDisk();
+          adminHooks.onFriendEvent?.({
+            kind: 'request',
+            fromUid: caller.id,
+            fromName: caller.displayName,
+            targetUid,
+            targetPendingCount: getIncomingFriendCount(targetUid),
+          });
+        }
+      } else if (act === 'accept') {
+        if (curRel !== 'incoming_pending') {
+          sendAuthJSON(req, res, 400, { ok: false, error: 'Lời mời kết bạn không còn tồn tại.' });
+          return;
+        }
+        const prev = friendshipsByKey.get(mapKey);
+        friendshipsByKey.set(mapKey, {
+          userA: pair.userA,
+          userB: pair.userB,
+          status: 'accepted',
+          updatedAt: now,
+          createdAt: prev?.createdAt || now,
+        });
+        nextRel = 'friends';
+        flushUsersToDisk();
+        adminHooks.onFriendEvent?.({
+          kind: 'accepted',
+          fromUid: caller.id,
+          fromName: caller.displayName,
+          targetUid,
+          targetPendingCount: getIncomingFriendCount(targetUid),
+        });
+      } else if (act === 'remove') {
+        if (curRel !== 'blocked_by') {
+          friendshipsByKey.delete(mapKey);
+          nextRel = 'none';
+          flushUsersToDisk();
+          adminHooks.onFriendEvent?.({
+            kind: 'removed',
+            fromUid: caller.id,
+            fromName: caller.displayName,
+            targetUid,
+            targetPendingCount: getIncomingFriendCount(targetUid),
+          });
+        }
+      } else if (act === 'block') {
+        const st = pair.callerIsA ? 'blocked_by_a' : 'blocked_by_b';
+        friendshipsByKey.set(mapKey, {
+          userA: pair.userA,
+          userB: pair.userB,
+          status: st,
+          updatedAt: now,
+          createdAt: now,
+        });
+        nextRel = 'blocked';
+        flushUsersToDisk();
+      } else if (act === 'unblock') {
+        if (curRel === 'blocked') {
+          friendshipsByKey.delete(mapKey);
+          nextRel = 'none';
+          flushUsersToDisk();
+        }
+      } else {
+        sendAuthJSON(req, res, 400, { ok: false, error: 'Hành động không hợp lệ.' });
+        return;
+      }
+
+      sendAuthJSON(req, res, 200, {
+        ok: true,
+        relation: nextRel,
+        pendingCount: getIncomingFriendCount(caller.id),
+      });
     });
     return true;
   }
@@ -1937,11 +2516,100 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
     return true;
   }
 
+  if (pathname === '/api/shop/catalog' && req.method === 'GET') {
+    sendAuthJSON(req, res, 200, { ok: true, shopCatalog: shopCatalogState });
+    return true;
+  }
+
   if (pathname === '/api/shop/unlock' && req.method === 'POST') {
     readBody(req).then((body) => {
       const user = resolveAuthenticatedUser(req, secret);
       if (!user || user.authProvider === 'guest') {
-        sendAuthJSON(req, res, 401, { ok: false, error: 'Vui lòng đăng nhập để mở khóa nhân vật.' });
+        sendAuthJSON(req, res, 401, { ok: false, error: 'Vui lòng đăng nhập để mở khóa vật phẩm.' });
+        return;
+      }
+      const rawClothId = String(body.clothId ?? '').trim().toLowerCase();
+      if (rawClothId) {
+        if (!(rawClothId in CLOTH_PRICES)) {
+          sendAuthJSON(req, res, 400, { ok: false, error: 'Mẫu nỉ bàn không hợp lệ.' });
+          return;
+        }
+        const price = shopCatalogState.cloths[rawClothId]?.finalPrice ?? CLOTH_PRICES[rawClothId];
+        const unlockedCloths = sanitizeUnlockedCloths(user.unlockedCloths, user.selectedCloth);
+        if (unlockedCloths.includes(rawClothId)) {
+          sendAuthJSON(req, res, 400, { ok: false, error: 'Bạn đã sở hữu mẫu nỉ bàn này rồi.' });
+          return;
+        }
+        const curCoins = user.coins === undefined || user.coins === null ? INITIAL_COINS : sanitizeCoins(user.coins);
+        if (curCoins < price) {
+          sendAuthJSON(req, res, 400, {
+            ok: false,
+            error: `Cần ${price} Xu để mở khóa nỉ bàn (bạn hiện có ${curCoins} Xu).`,
+          });
+          return;
+        }
+        user.coins = sanitizeCoins(curCoins - price);
+        user.unlockedCloths = [...unlockedCloths, rawClothId];
+        if (body.equip !== false) {
+          user.selectedCloth = rawClothId;
+        }
+        user.lastSeenAt = Date.now();
+        user.updatedAt = Date.now();
+        flushUsersToDisk();
+        const token = issueSessionToken(user.id, secret, Number(user.tokenVersion) || 1);
+        sendAuthJSON(
+          req,
+          res,
+          200,
+          { ok: true, authenticated: true, user: toDTO(user) },
+          token
+        );
+        return;
+      }
+      const rawCueId = String(body.cueId ?? '').trim().toLowerCase();
+      if (rawCueId) {
+        if (!(rawCueId in CUE_PRICES)) {
+          sendAuthJSON(req, res, 400, { ok: false, error: 'Cây cơ không hợp lệ.' });
+          return;
+        }
+        const rankReq = getCueRankRequirement(rawCueId);
+        if (rankReq) {
+          sendAuthJSON(req, res, 400, {
+            ok: false,
+            error: `Cây cơ này là phần thưởng đạt bậc Rank ${rankReq.tierName} (${rankReq.minRankPoints} RP), không mở khóa bằng Xu.`,
+          });
+          return;
+        }
+        const price = shopCatalogState.cues[rawCueId]?.finalPrice ?? CUE_PRICES[rawCueId];
+        const unlockedCues = sanitizeUnlockedCues(user.unlockedCues, user.selectedCue, sanitizeRankPoints(user.rankPoints));
+        if (unlockedCues.includes(rawCueId)) {
+          sendAuthJSON(req, res, 400, { ok: false, error: 'Bạn đã sở hữu cây cơ này rồi.' });
+          return;
+        }
+        const curCoins = user.coins === undefined || user.coins === null ? INITIAL_COINS : sanitizeCoins(user.coins);
+        if (curCoins < price) {
+          sendAuthJSON(req, res, 400, {
+            ok: false,
+            error: `Cần ${price} Xu để mở khóa cơ (bạn hiện có ${curCoins} Xu).`,
+          });
+          return;
+        }
+        user.coins = sanitizeCoins(curCoins - price);
+        user.unlockedCues = [...unlockedCues, rawCueId];
+        if (body.equip !== false) {
+          user.selectedCue = rawCueId;
+        }
+        user.lastSeenAt = Date.now();
+        user.updatedAt = Date.now();
+        flushUsersToDisk();
+        const token = issueSessionToken(user.id, secret, Number(user.tokenVersion) || 1);
+        sendAuthJSON(
+          req,
+          res,
+          200,
+          { ok: true, authenticated: true, user: toDTO(user) },
+          token
+        );
         return;
       }
       const rawId = String(body.championId ?? '').trim().toLowerCase();
@@ -1949,7 +2617,7 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         sendAuthJSON(req, res, 400, { ok: false, error: 'Nhân vật không hợp lệ.' });
         return;
       }
-      const price = CHAMPION_PRICES[rawId];
+      const price = shopCatalogState.champions[rawId]?.finalPrice ?? CHAMPION_PRICES[rawId];
       const unlocked = sanitizeUnlockedChampions(user.unlockedChampions, user.selectedChampion);
       if (unlocked.includes(rawId)) {
         sendAuthJSON(req, res, 400, { ok: false, error: 'Bạn đã sở hữu nhân vật này rồi.' });
@@ -1978,6 +2646,57 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         res,
         200,
         { ok: true, authenticated: true, user: toDTO(user) },
+        token
+      );
+    });
+    return true;
+  }
+
+  if (pathname === '/api/profile/discord-reward' && req.method === 'POST') {
+    readBody(req).then(() => {
+      const user = resolveAuthenticatedUser(req, secret);
+      if (!user || user.authProvider === 'guest') {
+        sendAuthJSON(req, res, 401, {
+          ok: false,
+          error: 'Vui lòng đăng nhập tài khoản để nhận thưởng Discord.',
+        });
+        return;
+      }
+      if (user.isBanned) {
+        sendAuthJSON(req, res, 403, { ok: false, error: 'Tài khoản đã bị khóa.' });
+        return;
+      }
+      if (Number(user.discordRewardClaimedAt) > 0) {
+        sendAuthJSON(req, res, 200, {
+          ok: true,
+          alreadyClaimed: true,
+          coinsAdded: 0,
+          authenticated: true,
+          user: toDTO(user),
+        });
+        return;
+      }
+      const rewardCoins = 500;
+      const curCoins =
+        user.coins === undefined || user.coins === null ? INITIAL_COINS : sanitizeCoins(user.coins);
+      const now = Date.now();
+      user.coins = sanitizeCoins(curCoins + rewardCoins);
+      user.discordRewardClaimedAt = now;
+      user.lastSeenAt = now;
+      user.updatedAt = now;
+      flushUsersToDisk();
+      const token = issueSessionToken(user.id, secret, Number(user.tokenVersion) || 1);
+      sendAuthJSON(
+        req,
+        res,
+        200,
+        {
+          ok: true,
+          alreadyClaimed: false,
+          coinsAdded: rewardCoins,
+          authenticated: true,
+          user: toDTO(user),
+        },
         token
       );
     });
@@ -2058,9 +2777,25 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
       const oldCoins = user.coins === undefined || user.coins === null ? INITIAL_COINS : sanitizeCoins(user.coins);
       user.coins = sanitizeCoins(oldCoins + coinsDelta);
       if (withinStatsCap) {
+        const aiMode = ['pool8', 'pool9', 'carom3c', 'libre'].includes(String(body.gameMode))
+          ? String(body.gameMode)
+          : 'pool8';
         user.matchesPlayed = (Number(user.matchesPlayed) || 0) + 1;
         user.wins = (Number(user.wins) || 0) + (won ? 1 : 0);
         user.highRun = Math.max(Number(user.highRun) || 0, rawRun);
+        user.modeStats = appendModeStatOutcome(user.modeStats, aiMode, won, rawRun);
+        user.recentMatches = prependRecentMatch(user.recentMatches, {
+          mode: aiMode,
+          isRanked: false,
+          won,
+          oppUid: '',
+          oppName: sanitizeDisplayName(body.oppName, 'AI'),
+          oppChampion: sanitizeChampion(body.oppChampion, 'ekko'),
+          highRun: rawRun,
+          rpDelta: 0,
+          coinsDelta,
+          ts: now,
+        });
         leaderboardCache = null;
       }
       user.lastSeenAt = now;

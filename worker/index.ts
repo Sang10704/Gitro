@@ -1,4 +1,5 @@
 import * as table from '../server/table.mjs';
+import { DiscordInviteDispatcher } from '../server/discordInvite.mjs';
 import {
   MAX_CONCURRENT_ACCOUNTS_PER_IP,
   MAX_CONCURRENT_SOCKETS_PER_IP,
@@ -12,6 +13,7 @@ import {
   ProfileAuthStore,
   type OnlinePresenceSnapshot,
   type OnlineUserPresence,
+  type PublicLiveStatusDTO,
   type UserProfileDTO,
 } from './profileAuth';
 
@@ -25,6 +27,8 @@ export interface Env {
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
   ALLOW_SAME_IP_RANK?: string;
+  DISCORD_WEBHOOK_URL?: string;
+  PUBLIC_SITE_URL?: string;
 }
 
 export interface PublicRoomListing {
@@ -36,8 +40,10 @@ export interface PublicRoomListing {
   guestChampion?: string;
   gameMode: string;
   mapId?: string;
+  clothId?: string;
   assistLevel: string;
   targetScore: number;
+  chalkEnabled?: boolean;
   isPublic: boolean;
   hasPassword: boolean;
   status: 'waiting' | 'playing';
@@ -46,6 +52,7 @@ export interface PublicRoomListing {
   spectators?: number;
   isRanked?: boolean;
   teamSize?: 1 | 2;
+  memberUids?: string[];
   createdAt: number;
   updatedAt: number;
 }
@@ -57,6 +64,7 @@ interface RoomSeatRecord {
   isAdmin?: boolean;
   name: string;
   champion: string;
+  cue?: string;
   ready: boolean;
   left?: boolean;
   rankPoints?: number;
@@ -66,6 +74,7 @@ interface RoomSeatRecord {
 interface RoomStateRecord {
   maxPlayers: number;
   admissions?: Record<string,number>;
+  invitedUids?: Record<string, number>;
   verifyFailures?: Record<string, { count: number; resetAt: number }>;
   seatDisconnects?: Record<string, number>;
   liveMatch?: {
@@ -89,6 +98,7 @@ interface RoomStateRecord {
   name: string;
   hostName: string;
   hostChampion: string;
+  hostCue?: string;
   hostUserId?: string;
   hostIsAdmin?: boolean;
   hostRankPoints?: number;
@@ -100,8 +110,10 @@ interface RoomStateRecord {
   guestDisconnectedAt: number | null;
   gameMode: string;
   mapId?: string;
+  clothId?: string;
   assistLevel: string;
   targetScore: number;
+  chalkEnabled?: boolean;
   isPublic: boolean;
   password: string;
   status: 'waiting' | 'playing';
@@ -135,6 +147,7 @@ interface WorldChatEntry {
   id: string;
   kind: 'chat' | 'invite' | 'megaphone';
   sender: string;
+  senderUid?: string;
   text: string;
   ts: number;
   isAdmin?: boolean;
@@ -151,6 +164,7 @@ interface WorldChatEntry {
 }
 
 interface RankQueueMember {
+  idleSinceMs?: number;
   ws: WebSocket;
   uid: string;
   cid: string;
@@ -432,6 +446,8 @@ export default {
       pathname.startsWith('/api/') &&
       !pathname.startsWith('/api/auth/') &&
       !pathname.startsWith('/api/profile') &&
+      !pathname.startsWith('/api/users/') &&
+      !pathname.startsWith('/api/friends') &&
       !pathname.startsWith('/api/leaderboard') &&
       !pathname.startsWith('/api/shop/') &&
       !pathname.startsWith('/api/admin/')
@@ -447,8 +463,11 @@ export default {
         pathname.startsWith('/api/auth/') ||
         pathname === '/api/profile' ||
         pathname.startsWith('/api/profile/') ||
+        pathname.startsWith('/api/users/') ||
+        pathname === '/api/friends' ||
+        pathname.startsWith('/api/friends/') ||
         pathname === '/api/leaderboard' ||
-        pathname === '/api/shop/unlock' ||
+        pathname.startsWith('/api/shop/') ||
         pathname.startsWith('/api/admin/') ||
         pathname === '/api/world-chat' ||
         (pathname === '/api/rooms' && request.method === 'GET')
@@ -485,6 +504,12 @@ export default {
           : sanitizeStr(body.hostName, 22, 'Chủ bàn');
         const safeHostName =
           !verified?.isAdmin && isReservedAdminDisplayName(rawHostName) ? 'Chủ bàn' : rawHostName;
+        const reqCloth = table.validCloth(body.hostCloth ?? body.clothId ?? verified?.selectedCloth);
+        const verifiedCloth = verified
+          ? (Array.isArray(verified.unlockedCloths) && verified.unlockedCloths.includes(reqCloth as never)
+              ? reqCloth
+              : table.validCloth(verified.selectedCloth))
+          : 'navy';
         const safePayload = {
           ...body,
           code,
@@ -495,6 +520,7 @@ export default {
           hostUserId: verified ? verified.id : '',
           hostIsAdmin: Boolean(verified?.isAdmin),
           hostRankPoints: verified ? verified.rankPoints : undefined,
+          clothId: verifiedCloth,
         };
         return await roomStub.fetch(
           new Request(`https://room.internal/api/rooms/${code}/public-upsert`, {
@@ -524,7 +550,12 @@ export default {
         const roomStub = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(code), {
           locationHint: resolveDoLocationHint(request),
         });
-        return await roomStub.fetch(buildSanitizedForwardRequest(request, null));
+        let verifiedUser: UserProfileDTO | null = null;
+        if (roomMatch[2] === 'verify' && request.headers.get('X-Invite-Claim') === '1') {
+          const caller = await verifyCallerSessionAtEdge(env, request);
+          verifiedUser = caller.user;
+        }
+        return await roomStub.fetch(buildSanitizedForwardRequest(request, verifiedUser));
       }
 
       // 4. Per-room high-frequency WebSocket relay -> verify caller session before forwarding upgrade to GameRoom DO
@@ -570,6 +601,7 @@ export class LobbyHub extends DurableObject<Env> {
   private oldestWorldSeq: number | null = null;
   private chatRateByKey = new Map<string, number>();
   private inviteRateByKey = new Map<string, number>();
+  private friendInviteRateByKey = new Map<string, number>();
   private megaphoneRateByKey = new Map<string, number>();
   private worldMsgSeq = 0;
   private rankQueues: {
@@ -578,6 +610,7 @@ export class LobbyHub extends DurableObject<Env> {
   } = { '1v1': [], '2v2': [] };
   private rankParties = new Map<string, RankParty>();
   private lobbyRateWindows = new WeakMap<WebSocket, { count: number; windowStart: number }>();
+  private discordInvites = new DiscordInviteDispatcher();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -617,6 +650,7 @@ export class LobbyHub extends DurableObject<Env> {
           id TEXT NOT NULL UNIQUE,
           kind TEXT NOT NULL DEFAULT 'chat',
           sender TEXT NOT NULL,
+          sender_uid TEXT NOT NULL DEFAULT '',
           text TEXT NOT NULL,
           rank_points INTEGER NOT NULL DEFAULT 0,
           is_admin INTEGER NOT NULL DEFAULT 0,
@@ -624,18 +658,28 @@ export class LobbyHub extends DurableObject<Env> {
         );
         CREATE INDEX IF NOT EXISTS idx_world_chat_ts ON world_chat_messages(ts);
       `);
+      const wcCols = new Set(
+        this.ctx.storage.sql
+          .exec<{ name: string }>('PRAGMA table_info(world_chat_messages)')
+          .toArray()
+          .map((c) => c.name)
+      );
+      if (!wcCols.has('sender_uid')) {
+        this.ctx.storage.sql.exec("ALTER TABLE world_chat_messages ADD COLUMN sender_uid TEXT NOT NULL DEFAULT ''");
+      }
       const worldRows = this.ctx.storage.sql
         .exec<{
           seq: number;
           id: string;
           kind: string;
           sender: string;
+          sender_uid: string;
           text: string;
           rank_points: number;
           is_admin: number;
           ts: number;
         }>(
-          `SELECT seq, id, kind, sender, text, rank_points, is_admin, ts
+          `SELECT seq, id, kind, sender, COALESCE(sender_uid, '') AS sender_uid, text, rank_points, is_admin, ts
            FROM world_chat_messages
            ORDER BY seq DESC
            LIMIT ?`,
@@ -648,6 +692,7 @@ export class LobbyHub extends DurableObject<Env> {
         id: row.id,
         kind: row.kind === 'megaphone' ? 'megaphone' : 'chat',
         sender: row.sender,
+        ...(row.sender_uid ? { senderUid: row.sender_uid } : {}),
         text: row.text,
         ts: row.ts,
         ...(row.kind === 'megaphone' ? { rankPoints: row.rank_points } : {}),
@@ -663,11 +708,12 @@ export class LobbyHub extends DurableObject<Env> {
   private persistWorldChatEntry(entry: WorldChatEntry) {
     if (entry.kind !== 'chat' && entry.kind !== 'megaphone') return;
     this.ctx.storage.sql.exec(
-      `INSERT OR IGNORE INTO world_chat_messages (id, kind, sender, text, rank_points, is_admin, ts)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO world_chat_messages (id, kind, sender, sender_uid, text, rank_points, is_admin, ts)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       entry.id,
       entry.kind,
       entry.sender,
+      entry.senderUid || '',
       entry.text,
       entry.rankPoints ?? 0,
       entry.isAdmin ? 1 : 0,
@@ -704,12 +750,13 @@ export class LobbyHub extends DurableObject<Env> {
               id: string;
               kind: string;
               sender: string;
+              sender_uid: string;
               text: string;
               rank_points: number;
               is_admin: number;
               ts: number;
             }>(
-              `SELECT seq, id, kind, sender, text, rank_points, is_admin, ts
+              `SELECT seq, id, kind, sender, COALESCE(sender_uid, '') AS sender_uid, text, rank_points, is_admin, ts
                FROM world_chat_messages
                WHERE seq < ?
                ORDER BY seq DESC
@@ -724,12 +771,13 @@ export class LobbyHub extends DurableObject<Env> {
               id: string;
               kind: string;
               sender: string;
+              sender_uid: string;
               text: string;
               rank_points: number;
               is_admin: number;
               ts: number;
             }>(
-              `SELECT seq, id, kind, sender, text, rank_points, is_admin, ts
+              `SELECT seq, id, kind, sender, COALESCE(sender_uid, '') AS sender_uid, text, rank_points, is_admin, ts
                FROM world_chat_messages
                ORDER BY seq DESC
                LIMIT ?`,
@@ -745,6 +793,7 @@ export class LobbyHub extends DurableObject<Env> {
         id: row.id,
         kind: row.kind === 'megaphone' ? 'megaphone' : 'chat',
         sender: row.sender,
+        ...(row.sender_uid ? { senderUid: row.sender_uid } : {}),
         text: row.text,
         ts: row.ts,
         ...(row.kind === 'megaphone' ? { rankPoints: row.rank_points } : {}),
@@ -790,10 +839,33 @@ export class LobbyHub extends DurableObject<Env> {
     return list;
   }
 
+  private samePublicRoomFields(a: PublicRoomListing | undefined, b: PublicRoomListing): boolean {
+    if (!a) return false;
+    return (
+      a.name === b.name &&
+      a.hostName === b.hostName &&
+      a.hostChampion === b.hostChampion &&
+      (a.guestName ?? '') === (b.guestName ?? '') &&
+      (a.guestChampion ?? '') === (b.guestChampion ?? '') &&
+      a.gameMode === b.gameMode &&
+      (a.mapId ?? 'club') === (b.mapId ?? 'club') &&
+      (a.clothId ?? 'navy') === (b.clothId ?? 'navy') &&
+      a.assistLevel === b.assistLevel &&
+      a.targetScore === b.targetScore &&
+      (a.chalkEnabled !== false) === (b.chalkEnabled !== false) &&
+      a.isPublic === b.isPublic &&
+      a.hasPassword === b.hasPassword &&
+      a.status === b.status &&
+      a.players === b.players &&
+      a.maxPlayers === b.maxPlayers &&
+      (a.spectators ?? 0) === (b.spectators ?? 0)
+    );
+  }
+
   private broadcastLobbyEvent(payload: unknown, excludeWs?: WebSocket) {
     const text = JSON.stringify(payload);
     for (const ws of this.ctx.getWebSockets('lobby')) {
-      if (ws === excludeWs) continue;
+      if (ws === excludeWs || ws.readyState !== 1) continue;
       try {
         ws.send(text);
       } catch {
@@ -823,6 +895,7 @@ export class LobbyHub extends DurableObject<Env> {
       ...(isMega ? { megaphone: true } : {}),
     });
     for (const peer of this.ctx.getWebSockets('lobby')) {
+      if (peer.readyState !== 1) continue;
       if (peer === senderWs) {
         try {
           peer.send(selfFrame);
@@ -865,7 +938,7 @@ export class LobbyHub extends DurableObject<Env> {
     const matchKeys = new Set<string>();
     let anonIdx = 0;
     for (const ws of this.ctx.getWebSockets('lobby')) {
-      if (ws === excludeWs) continue;
+      if (ws === excludeWs || ws.readyState !== 1) continue;
       const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
       const key = meta?.uid || meta?.cid || meta?.key || `anon_${++anonIdx}`;
       onlineKeys.add(key);
@@ -1003,6 +1076,7 @@ export class LobbyHub extends DurableObject<Env> {
     let anonIdx = 0;
 
     for (const ws of this.ctx.getWebSockets('lobby')) {
+      if (ws.readyState !== 1) continue;
       const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
       const uid = meta?.uid || '';
       const key = uid || meta?.cid || meta?.key || `anon_${++anonIdx}`;
@@ -1042,6 +1116,7 @@ export class LobbyHub extends DurableObject<Env> {
     let closedAny = false;
     const notice = JSON.stringify({ __sys: 'account_revoked', reason });
     for (const ws of this.ctx.getWebSockets('lobby')) {
+      if (ws.readyState !== 1) continue;
       const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
       if (!meta || !predicate(meta)) continue;
       closedAny = true;
@@ -1072,6 +1147,65 @@ export class LobbyHub extends DurableObject<Env> {
     );
   }
 
+  private resolveUserLiveStatus(uid: string): PublicLiveStatusDTO {
+    if (!uid) return { state: 'offline' };
+    let online = false;
+    let inMatch = false;
+    for (const ws of this.ctx.getWebSockets('lobby')) {
+      if (ws.readyState !== 1) continue;
+      const m = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
+      if (m && m.authenticated && m.uid === uid) {
+        online = true;
+        if (m.inMatch) inMatch = true;
+      }
+    }
+    if (!online) return { state: 'offline' };
+    for (const r of this.roomsCache.values()) {
+      if (!r.memberUids?.includes(uid)) continue;
+      if (r.isPublic && !r.hasPassword && !r.isRanked) {
+        return {
+          state: r.status === 'playing' || inMatch ? 'in_match' : 'in_room',
+          room: {
+            code: r.code,
+            name: r.name,
+            gameMode: r.gameMode,
+            players: r.players,
+            maxPlayers: r.maxPlayers,
+            status: r.status,
+          },
+        };
+      }
+      return {
+        state: r.status === 'playing' || inMatch ? 'in_match' : 'in_room',
+        privateRoom: true,
+      };
+    }
+    return inMatch ? { state: 'in_match', privateRoom: true } : { state: 'lobby' };
+  }
+
+  private pushToUserLobbySockets(
+    targetUid: string,
+    payload: Record<string, unknown>,
+    skipInMatch = false
+  ): number {
+    if (!targetUid) return 0;
+    let sent = 0;
+    const raw = JSON.stringify(payload);
+    for (const ws of this.ctx.getWebSockets('lobby')) {
+      if (ws.readyState !== 1) continue;
+      const m = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
+      if (!m || !m.authenticated || m.uid !== targetUid) continue;
+      if (skipInMatch && m.inMatch) continue;
+      try {
+        ws.send(raw);
+        sent += 1;
+      } catch {
+        // ignore
+      }
+    }
+    return sent;
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
@@ -1084,10 +1218,23 @@ export class LobbyHub extends DurableObject<Env> {
         turnstileSecretKey: this.env.TURNSTILE_SECRET_KEY,
         getOnlineSnapshot: () => this.buildOnlinePresenceSnapshot(),
         getActiveRooms: () => this.getSortedPublicRooms(),
+        resolveUserLiveStatus: (uid) => this.resolveUserLiveStatus(uid),
+        onFriendEvent: (ev) => {
+          this.pushToUserLobbySockets(ev.targetUid, {
+            __sys: 'friend_event',
+            kind: ev.kind,
+            fromUid: ev.fromUid,
+            fromName: ev.fromName,
+            pendingCount: ev.targetPendingCount,
+          });
+        },
         disconnectUserSockets: (userId, reason) => this.disconnectUserSockets(userId, reason),
         disconnectNetworkSockets: (netTag, reason) => this.disconnectNetworkSockets(netTag, reason),
         forceCloseRoom: (code, reason) => this.forceCloseRoom(code, reason),
         sweepStaleRooms: () => this.sweepStaleRooms(),
+        onShopCatalogUpdated: (shopCatalog) =>
+          this.broadcastLobbyEvent({ __sys: 'shop_catalog', shopCatalog }),
+        discordWebhookUrl: this.env.DISCORD_WEBHOOK_URL,
       });
     }
 
@@ -1112,14 +1259,24 @@ export class LobbyHub extends DurableObject<Env> {
         }
         return jsonResponse({ ok: true });
       }
+      const prev = this.roomsCache.get(room.code);
+      const changed = !this.samePublicRoomFields(prev, room);
       this.roomsCache.set(room.code, room);
-      this.ctx.storage.sql.exec(
-        'INSERT OR REPLACE INTO lobby_listings (code, payload, updated_at) VALUES (?, ?, ?)',
-        room.code,
-        JSON.stringify(room),
-        now
-      );
-      this.broadcastLobbyEvent({ __sys: 'lobby_upsert', room, serverTime: now });
+      if (changed) {
+        this.ctx.storage.sql.exec(
+          'INSERT OR REPLACE INTO lobby_listings (code, payload, updated_at) VALUES (?, ?, ?)',
+          room.code,
+          JSON.stringify(room),
+          now
+        );
+        this.broadcastLobbyEvent({ __sys: 'lobby_upsert', room, serverTime: now });
+      } else {
+        this.ctx.storage.sql.exec(
+          'UPDATE lobby_listings SET updated_at = ? WHERE code = ?',
+          now,
+          room.code
+        );
+      }
       await this.ensureZombieSweepAlarm();
       return jsonResponse({ ok: true });
     }
@@ -1138,11 +1295,13 @@ export class LobbyHub extends DurableObject<Env> {
     if (url.pathname === '/internal/rank-settle' && request.method === 'POST') {
       const body = (await request.json().catch(() => ({}))) as {
         matchKey?: string;
+        gameMode?: string;
         earlyAborted?: boolean;
         outcomes?: Array<{ userId: string; seat: number; won: boolean; forfeit?: boolean; highRun?: number; ipHash?: string }>;
       };
       const settled = this.profileStore.settleRankedMatch({
         matchKey: String(body.matchKey || ''),
+        gameMode: typeof body.gameMode === 'string' ? body.gameMode : 'pool8',
         earlyAborted: Boolean(body.earlyAborted),
         outcomes: Array.isArray(body.outcomes) ? body.outcomes : [],
       });
@@ -1152,11 +1311,13 @@ export class LobbyHub extends DurableObject<Env> {
     if (url.pathname === '/internal/casual-settle' && request.method === 'POST') {
       const body = (await request.json().catch(() => ({}))) as {
         matchKey?: string;
+        gameMode?: string;
         durationMs?: number;
         outcomes?: Array<{ userId: string; seat: number; won: boolean; highRun?: number }>;
       };
       const settled = this.profileStore.settleCasualMatch({
         matchKey: String(body.matchKey || ''),
+        gameMode: typeof body.gameMode === 'string' ? body.gameMode : 'pool8',
         durationMs: typeof body.durationMs === 'number' ? body.durationMs : undefined,
         outcomes: Array.isArray(body.outcomes) ? body.outcomes : [],
       });
@@ -1201,10 +1362,26 @@ export class LobbyHub extends DurableObject<Env> {
         return new Response(null, { status: 101, webSocket: client });
       }
 
+      const replacedSockets = new Set<WebSocket>();
+      if (cid) {
+        for (const w of this.ctx.getWebSockets('lobby')) {
+          const m = (w.deserializeAttachment() as LobbyWsMeta | null) || null;
+          if (m && m.cid === cid) {
+            replacedSockets.add(w);
+            try {
+              w.close(1000, 'replaced');
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+
       if (!net.isLoopback) {
         let sameNetSockets = 0;
         const sameNetUids = new Set<string>();
         for (const w of this.ctx.getWebSockets('lobby')) {
+          if (replacedSockets.has(w) || w.readyState !== 1) continue;
           const m = (w.deserializeAttachment() as LobbyWsMeta | null) || null;
           if (!m || m.ipHash !== net.netTag) continue;
           sameNetSockets += 1;
@@ -1215,11 +1392,11 @@ export class LobbyHub extends DurableObject<Env> {
           try {
             server.send(
               JSON.stringify({
-                __sys: 'account_revoked',
-                reason: 'Quá nhiều kết nối đồng thời từ mạng IP này.',
+                __sys: 'world_notice',
+                error: 'Quá nhiều tab/kết nối đồng thời từ mạng Wi-Fi này.',
               })
             );
-            server.close(4003, 'too_many_connections');
+            server.close(4008, 'too_many_connections');
           } catch {
             // ignore
           }
@@ -1230,11 +1407,11 @@ export class LobbyHub extends DurableObject<Env> {
           try {
             server.send(
               JSON.stringify({
-                __sys: 'account_revoked',
-                reason: `Mỗi mạng IP chỉ được trực tuyến tối đa ${MAX_CONCURRENT_ACCOUNTS_PER_IP} tài khoản cùng lúc.`,
+                __sys: 'world_notice',
+                error: `Mỗi mạng IP chỉ được trực tuyến tối đa ${MAX_CONCURRENT_ACCOUNTS_PER_IP} tài khoản cùng lúc.`,
               })
             );
-            server.close(4003, 'too_many_accounts');
+            server.close(4008, 'too_many_accounts');
           } catch {
             // ignore
           }
@@ -1259,6 +1436,7 @@ export class LobbyHub extends DurableObject<Env> {
         connectedAt: Date.now(),
       } satisfies LobbyWsMeta);
       const stats = this.computePresenceStats();
+      const pendingFriendCount = uid ? this.profileStore.getIncomingFriendCount(uid) : 0;
       try {
         server.send(
           JSON.stringify({
@@ -1266,6 +1444,7 @@ export class LobbyHub extends DurableObject<Env> {
             rooms: this.getSortedPublicRooms(),
             worldChat: inMatch ? [] : this.worldChatHistory,
             hasMoreWorldChat: inMatch ? false : this.hasOlderWorldChat(),
+            pendingFriendCount,
             online: stats.online,
             inMatch: stats.inMatch,
             serverTime: Date.now(),
@@ -1284,7 +1463,7 @@ export class LobbyHub extends DurableObject<Env> {
         ok: true,
         arch: 'sharded-do-v5',
         rooms: this.roomsCache.size,
-        lobbyWatchers: this.ctx.getWebSockets('lobby').length,
+        lobbyWatchers: this.ctx.getWebSockets('lobby').filter((w) => w.readyState === 1).length,
         online: stats.online,
         inMatch: stats.inMatch,
       });
@@ -1431,6 +1610,7 @@ export class LobbyHub extends DurableObject<Env> {
           id: `wc_${now.toString(36)}_${(++this.worldMsgSeq).toString(36)}`,
           kind: 'chat',
           sender,
+          ...(summary?.id ? { senderUid: summary.id } : {}),
           text: textClean,
           ts: now,
           ...(isAdmin ? { isAdmin: true } : {}),
@@ -1471,6 +1651,7 @@ export class LobbyHub extends DurableObject<Env> {
           id: `wm_${now.toString(36)}_${(++this.worldMsgSeq).toString(36)}`,
           kind: 'megaphone',
           sender,
+          ...(summary?.id ? { senderUid: summary.id } : {}),
           text: textClean,
           ts: now,
           rankPoints,
@@ -1623,8 +1804,9 @@ export class LobbyHub extends DurableObject<Env> {
         const slot = party.members.findIndex((m) => m.ws === ws || (meta?.uid && m.uid === meta.uid));
         const emote = sanitizeStr(parsed.emote, 24, '');
         if (slot < 0 || !emote) return;
+        const idleSinceMs = party.members[slot].idleSinceMs = Date.now() + 5000;
         for (const m of party.members) {
-          this.sendJsonSafe(m.ws, { __sys: 'rank_party_emote', slot, emote });
+          this.sendJsonSafe(m.ws, { __sys: 'rank_party_emote', slot, emote, idleSinceMs });
         }
         return;
       }
@@ -1816,6 +1998,7 @@ export class LobbyHub extends DurableObject<Env> {
           id: `wi_${now.toString(36)}_${(++this.worldMsgSeq).toString(36)}`,
           kind: 'invite',
           sender: hostName,
+          ...(summary?.id ? { senderUid: summary.id } : {}),
           text: isDuo ? 'mời tổ đội Rank 2v2' : `mời vào bàn ${roomName}`,
           ts: now,
           ...(isAdmin ? { isAdmin: true } : {}),
@@ -1830,10 +2013,266 @@ export class LobbyHub extends DurableObject<Env> {
           },
         };
         this.pushWorldEntryToMenuClients(entry, ws);
+        if (meta?.authenticated && meta.uid) {
+          this.ctx.waitUntil(
+            this.forwardVerifiedWorldInviteToDiscord({
+              uid: meta.uid,
+              cid: meta.cid,
+              ipHash: meta.ipHash || '',
+              code,
+              isDuo,
+              hostName,
+            })
+          );
+        }
+        return;
+      }
+
+      if (parsed.__sys === 'friend_invite_send') {
+        const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
+        const fromUid = meta?.authenticated ? meta.uid : '';
+        const targetUid = sanitizeStr(parsed.targetUid, 48, '');
+        const code = sanitizeCode(parsed.code);
+        const isDuo = parsed.kind === 'duo';
+        if (!fromUid || !targetUid || fromUid === targetUid || !code) return;
+        const now = Date.now();
+        if (this.friendInviteRateByKey.size > 256) {
+          for (const [k, ts] of this.friendInviteRateByKey) {
+            if (now - ts > 30_000) this.friendInviteRateByKey.delete(k);
+          }
+        }
+        const pairKey = `${fromUid}->${targetUid}`;
+        const lastPair = this.friendInviteRateByKey.get(pairKey) || 0;
+        if (now - lastPair < 10_000) {
+          this.sendJsonSafe(ws, {
+            __sys: 'friend_invite_ack',
+            ok: false,
+            error: `Vui lòng chờ ${Math.max(1, Math.ceil((10_000 - (now - lastPair)) / 1000))}s trước khi mời lại người này.`,
+          });
+          return;
+        }
+        if (this.profileStore.areUsersBlocked(fromUid, targetUid)) {
+          this.sendJsonSafe(ws, {
+            __sys: 'friend_invite_ack',
+            ok: false,
+            error: 'Không thể gửi lời mời tới người chơi này.',
+          });
+          return;
+        }
+        const senderSummary = this.profileStore.getUserSummaryForQueue(fromUid);
+        if (!senderSummary) return;
+
+        if (isDuo) {
+          const party = this.rankParties.get(code);
+          if (!party || party.members.length >= 2 || !party.members.some((m) => m.uid === fromUid)) {
+            this.sendJsonSafe(ws, {
+              __sys: 'friend_invite_ack',
+              ok: false,
+              error: 'Tổ đội 2v2 không tồn tại hoặc đã đủ người.',
+            });
+            return;
+          }
+          this.friendInviteRateByKey.set(pairKey, now);
+          const delivered = this.pushToUserLobbySockets(
+            targetUid,
+            {
+              __sys: 'friend_invite',
+              kind: 'duo',
+              code,
+              roomName: 'Tổ đội Đấu Rank 2v2',
+              gameMode: 'pool8',
+              fromUid,
+              fromName: senderSummary.displayName,
+              fromChampion: senderSummary.selectedChampion,
+              inviteGrant: false,
+            },
+            true
+          );
+          this.sendJsonSafe(ws, {
+            __sys: 'friend_invite_ack',
+            ok: delivered > 0,
+            targetUid,
+            error: delivered > 0 ? undefined : 'Người chơi đang trong trận hoặc ngoại tuyến.',
+          });
+          return;
+        }
+
+        // Fast O(1) path for public passwordless rooms already in roomsCache
+        const cached = this.roomsCache.get(code);
+        if (cached && !cached.hasPassword && !cached.isRanked && cached.memberUids?.includes(fromUid)) {
+          this.friendInviteRateByKey.set(pairKey, now);
+          const delivered = this.pushToUserLobbySockets(
+            targetUid,
+            {
+              __sys: 'friend_invite',
+              kind: 'room',
+              code: cached.code,
+              roomName: cached.name,
+              gameMode: cached.gameMode,
+              fromUid,
+              fromName: senderSummary.displayName,
+              fromChampion: senderSummary.selectedChampion,
+              inviteGrant: false,
+            },
+            true
+          );
+          this.sendJsonSafe(ws, {
+            __sys: 'friend_invite_ack',
+            ok: delivered > 0,
+            targetUid,
+            error: delivered > 0 ? undefined : 'Người chơi đang trong trận hoặc ngoại tuyến.',
+          });
+          return;
+        }
+
+        // Private or passworded room: verify membership & register 90s direct-admission grant on GameRoom DO
+        this.ctx.waitUntil(
+          (async () => {
+            try {
+              const roomStub = this.env.GAME_ROOM.get(this.env.GAME_ROOM.idFromName(code));
+              const checkRes = await roomStub.fetch(
+                new Request(
+                  `https://room.internal/internal/room-invite-check?fromUid=${encodeURIComponent(
+                    fromUid
+                  )}&fromCid=${encodeURIComponent(meta?.cid || '')}&grantUid=${encodeURIComponent(targetUid)}`
+                )
+              );
+              if (!checkRes.ok) {
+                this.sendJsonSafe(ws, {
+                  __sys: 'friend_invite_ack',
+                  ok: false,
+                  error: 'Bàn không tồn tại hoặc đã đóng.',
+                });
+                return;
+              }
+              const checkData = (await checkRes.json()) as {
+                ok?: boolean;
+                isMember?: boolean;
+                granted?: boolean;
+                room?: { code: string; name: string; gameMode: string; isRanked?: boolean };
+              };
+              if (!checkData.ok || !checkData.room || checkData.room.isRanked || !checkData.isMember) {
+                this.sendJsonSafe(ws, {
+                  __sys: 'friend_invite_ack',
+                  ok: false,
+                  error: 'Bạn cần ngồi trong bàn này để gửi lời mời.',
+                });
+                return;
+              }
+              this.friendInviteRateByKey.set(pairKey, Date.now());
+              const delivered = this.pushToUserLobbySockets(
+                targetUid,
+                {
+                  __sys: 'friend_invite',
+                  kind: 'room',
+                  code: checkData.room.code,
+                  roomName: checkData.room.name,
+                  gameMode: checkData.room.gameMode,
+                  fromUid,
+                  fromName: senderSummary.displayName,
+                  fromChampion: senderSummary.selectedChampion,
+                  inviteGrant: Boolean(checkData.granted),
+                },
+                true
+              );
+              this.sendJsonSafe(ws, {
+                __sys: 'friend_invite_ack',
+                ok: delivered > 0,
+                targetUid,
+                error: delivered > 0 ? undefined : 'Người chơi đang trong trận hoặc ngoại tuyến.',
+              });
+            } catch {
+              // ignore
+            }
+          })()
+        );
         return;
       }
     } catch {
       // ignore malformed control frame
+    }
+  }
+
+  private async forwardVerifiedWorldInviteToDiscord(params: {
+    uid: string;
+    cid: string;
+    ipHash: string;
+    code: string;
+    isDuo: boolean;
+    hostName: string;
+  }): Promise<void> {
+    const webhookUrl = this.env.DISCORD_WEBHOOK_URL || '';
+    if (!webhookUrl || !this.profileStore.isDiscordWebhookEnabled()) return;
+    const siteUrl = this.env.PUBLIC_SITE_URL || 'https://gitro.gitrohub.workers.dev';
+
+    if (params.isDuo) {
+      const party = this.rankParties.get(params.code);
+      if (!party || party.members.length === 0 || party.members.length >= 2) return;
+      if (party.members[0].uid !== params.uid) return;
+      await this.discordInvites.dispatchInvite({
+        webhookUrl,
+        enabled: true,
+        uid: params.uid,
+        ipHash: params.ipHash,
+        code: params.code,
+        isDuo: true,
+        hostName: party.members[0].displayName || params.hostName,
+        roomName: 'Tổ đội Đấu Rank 2v2',
+        gameMode: 'pool8',
+        players: party.members.length,
+        maxPlayers: 2,
+        hasPassword: false,
+        siteUrl,
+      });
+      return;
+    }
+
+    try {
+      const roomStub = this.env.GAME_ROOM.get(this.env.GAME_ROOM.idFromName(params.code));
+      const res = await roomStub.fetch(new Request('https://room.internal/internal/room-invite-check'));
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        ok?: boolean;
+        room?: {
+          code: string;
+          name: string;
+          hostName: string;
+          hostUserId?: string;
+          hostClientId?: string;
+          gameMode: string;
+          mapId?: string;
+          status: string;
+          players: number;
+          maxPlayers: number;
+          hasPassword: boolean;
+          isRanked?: boolean;
+        };
+      };
+      const r = data?.room;
+      if (!r || r.isRanked || r.status !== 'waiting' || r.players >= r.maxPlayers) return;
+      const isHost =
+        (r.hostUserId && r.hostUserId === params.uid) ||
+        (params.cid && r.hostClientId && r.hostClientId === params.cid);
+      if (!isHost) return;
+
+      await this.discordInvites.dispatchInvite({
+        webhookUrl,
+        enabled: true,
+        uid: params.uid,
+        ipHash: params.ipHash,
+        code: r.code,
+        isDuo: false,
+        hostName: params.hostName || r.hostName,
+        roomName: r.name,
+        gameMode: r.gameMode,
+        mapId: r.mapId,
+        players: r.players,
+        maxPlayers: r.maxPlayers,
+        hasPassword: r.hasPassword,
+        siteUrl,
+      });
+    } catch {
+      // never fail lobby traffic on background webhook check
     }
   }
 
@@ -1849,6 +2288,7 @@ export class LobbyHub extends DurableObject<Env> {
     return {
       code: party.code,
       members: party.members.map((m, idx) => ({
+        idleSinceMs: m.idleSinceMs ??= Date.now(),
         uid: m.uid,
         displayName: m.displayName,
         champion: m.champion,
@@ -2044,6 +2484,7 @@ export class LobbyHub extends DurableObject<Env> {
         isAdmin: Boolean(fresh?.isAdmin),
         name: fresh?.displayName || g.displayName,
         champion: fresh?.selectedChampion || g.champion,
+        cue: fresh?.selectedCue || 'classic',
         ready: false,
         rankPoints: fresh?.rankPoints ?? g.rankPoints,
         teamIndex: teamSize === 2 ? ((idx % 2) as 0 | 1) : undefined,
@@ -2064,6 +2505,7 @@ export class LobbyHub extends DurableObject<Env> {
             name: teamSize === 2 ? `Rank 2v2 #${code}` : `Rank 1v1 #${code}`,
             hostName: preSeats[0].name,
             hostChampion: preSeats[0].champion,
+            hostCue: preSeats[0].cue || 'classic',
             hostUserId: preSeats[0].userId,
             hostIsAdmin: Boolean(preSeats[0].isAdmin),
             maxPlayers: needed,
@@ -2112,13 +2554,23 @@ export class LobbyHub extends DurableObject<Env> {
     }
   }
 
-  webSocketClose(ws: WebSocket) {
+  webSocketClose(ws: WebSocket, code?: number) {
+    try {
+      ws.close(typeof code === 'number' && code >= 1000 ? code : 1000, 'closed');
+    } catch {
+      // ignore
+    }
     this.leaveRankParty(ws);
     this.removeFromRankQueues(ws, undefined, true);
     this.schedulePresenceBroadcast(ws);
   }
 
   webSocketError(ws: WebSocket) {
+    try {
+      ws.close(1011, 'error');
+    } catch {
+      // ignore
+    }
     this.leaveRankParty(ws);
     this.removeFromRankQueues(ws, undefined, true);
     this.schedulePresenceBroadcast(ws);
@@ -2150,6 +2602,7 @@ export class GameRoom extends DurableObject<Env> {
       this.lobbyListed = Boolean(listed);
       if (this.room && this.lobbyListed) {
         this.lastLobbySyncedAt = this.room.updatedAt || Date.now();
+        this.lastLobbySig = this.lobbyListingSignature(this.toPublic(this.room));
       }
     });
   }
@@ -2162,9 +2615,9 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   private getPeerFlags(excludeWs?: WebSocket) {
-    const hostSockets = this.ctx.getWebSockets('host').filter((s) => s !== excludeWs);
-    const guestSockets = this.ctx.getWebSockets('guest').filter((s) => s !== excludeWs);
-    const spectatorSockets = this.ctx.getWebSockets('spectator').filter((s) => s !== excludeWs);
+    const hostSockets = this.ctx.getWebSockets('host').filter((s) => s !== excludeWs && s.readyState === 1);
+    const guestSockets = this.ctx.getWebSockets('guest').filter((s) => s !== excludeWs && s.readyState === 1);
+    const spectatorSockets = this.ctx.getWebSockets('spectator').filter((s) => s !== excludeWs && s.readyState === 1);
     const hasHost = hostSockets.length > 0;
     const hasGuest = guestSockets.length > 0;
     let guestClientId = '';
@@ -2172,22 +2625,37 @@ export class GameRoom extends DurableObject<Env> {
       const meta = guestSockets[0].deserializeAttachment() as WsMeta | null;
       guestClientId = meta?.clientId || '';
     }
+    const activePlayerKeys = new Set<string>();
+    for (const s of [...hostSockets, ...guestSockets]) {
+      const cid = (s.deserializeAttachment() as WsMeta | null)?.clientId;
+      if (cid) activePlayerKeys.add(cid);
+    }
+    const liveCount = activePlayerKeys.size || hostSockets.length + guestSockets.length;
     return {
       hostSockets,
       guestSockets,
       spectatorSockets,
       hasHost,
       hasGuest,
-      liveCount: hostSockets.length + guestSockets.length,
-      totalLiveCount: hostSockets.length + guestSockets.length + spectatorSockets.length,
+      liveCount,
+      totalLiveCount: liveCount + spectatorSockets.length,
       guestClientId,
     };
   }
 
   private toPublic(r: RoomStateRecord): PublicRoomListing {
     const { liveCount } = this.getPeerFlags();
+    const activeSeatsCount = r.seats ? r.seats.filter((s) => !s.left).length : undefined;
     const effectivePlayers =
       liveCount > 0 ? Math.max(liveCount, r.guestDisconnectedAt ? 2 : 1) : r.players;
+    const memberUids = Array.from(
+      new Set(
+        [
+          r.hostUserId || '',
+          ...(r.seats || []).filter((s) => !s.left && s.userId).map((s) => s.userId!),
+        ].filter(Boolean)
+      )
+    );
     return {
       code: r.code,
       name: r.name,
@@ -2197,16 +2665,19 @@ export class GameRoom extends DurableObject<Env> {
       guestChampion: r.guestChampion || undefined,
       gameMode: r.gameMode,
       mapId: table.validMap(r.mapId),
+      clothId: r.isRanked ? 'navy' : table.validCloth(r.clothId),
       assistLevel: r.assistLevel,
       targetScore: r.targetScore,
+      chalkEnabled: r.isRanked ? true : r.chalkEnabled !== false,
       isPublic: r.isPublic,
       hasPassword: r.password.length > 0,
       status: r.status === 'playing' ? 'playing' : 'waiting',
-      players: r.seats?.length ?? effectivePlayers,
+      players: activeSeatsCount ?? effectivePlayers,
       maxPlayers: r.maxPlayers ?? 2,
       spectators: r.spectators?.length ?? 0,
       isRanked: Boolean(r.isRanked),
       teamSize: r.teamSize === 2 ? 2 : 1,
+      ...(memberUids.length > 0 ? { memberUids } : {}),
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,
     };
@@ -2272,6 +2743,7 @@ export class GameRoom extends DurableObject<Env> {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           matchKey: `${this.room.code}_r${this.room.matchNum || 1}`,
+          gameMode: this.room.gameMode || 'pool8',
           earlyAborted,
           outcomes,
         }),
@@ -2343,6 +2815,7 @@ export class GameRoom extends DurableObject<Env> {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           matchKey: `${this.room.code}_c${this.room.matchNum || 1}`,
+          gameMode: this.room.gameMode || 'pool8',
           durationMs,
           outcomes,
         }),
@@ -2383,6 +2856,7 @@ export class GameRoom extends DurableObject<Env> {
       pub.guestName ?? '',
       pub.guestChampion ?? '',
       pub.gameMode,
+      pub.mapId ?? 'club',
       pub.assistLevel,
       pub.targetScore,
       pub.isPublic,
@@ -2399,12 +2873,14 @@ export class GameRoom extends DurableObject<Env> {
     const stub = this.env.LOBBY_HUB.get(this.env.LOBBY_HUB.idFromName('global-lobby'));
     const now = Date.now();
     const { hasHost, totalLiveCount } = this.getPeerFlags(excludeWs);
+    const hostNeverConnected = (this.room.lastHostAliveAt || 0) <= this.room.createdAt;
+    const initialGracePassed = now - this.room.createdAt > (hostNeverConnected ? 10_000 : 4_000);
     const soloHostGone =
       !hasHost &&
       this.room.status === 'waiting' &&
       totalLiveCount === 0 &&
       this.room.hostDisconnectedAt !== null &&
-      (Boolean(excludeWs) || now - this.room.createdAt > 4_000);
+      (Boolean(excludeWs) || !hostNeverConnected || initialGracePassed);
     const hostGoneTooLong =
       soloHostGone ||
       (this.room.hostDisconnectedAt !== null &&
@@ -2607,6 +3083,11 @@ export class GameRoom extends DurableObject<Env> {
       if (seatIdx < 0) return;
 
       if (this.room.status === 'waiting') {
+        if (this.room.isRanked) {
+          const departedName = this.room.seats?.[seatIdx]?.name || 'Người chơi';
+          await this.closeRoomAndDestroy('guest', `${departedName} đã rời khỏi phòng chờ Rank.`);
+          return;
+        }
         table.depart(this.room, clientId);
         this.room.players = this.room.seats?.length ?? 1;
         table.publish(this.room, this.toPublic(this.room), this.endpoints());
@@ -2684,7 +3165,9 @@ export class GameRoom extends DurableObject<Env> {
         await this.closeRoomAndDestroy('host', 'Chủ phòng mất kết nối quá thời gian chờ.');
         return false;
       }
-      const soloExpiredVisibility = isWaiting && totalLiveCount === 0 && now - this.room.createdAt > 4_000;
+      const hostNeverConnected = (this.room.lastHostAliveAt || 0) <= this.room.createdAt;
+      const soloExpiredVisibility =
+        isWaiting && totalLiveCount === 0 && now - this.room.createdAt > (hostNeverConnected ? 10_000 : 4_000);
       if (
         (soloExpiredVisibility || now - this.room.hostDisconnectedAt >= LOBBY_HIDE_DISCONNECTED_HOST_MS) &&
         this.lobbyListed
@@ -2730,6 +3213,7 @@ export class GameRoom extends DurableObject<Env> {
     const liveGuestIds = new Set(
       this.ctx
         .getWebSockets('guest')
+        .filter((ws) => ws.readyState === 1)
         .map((ws) => (ws.deserializeAttachment() as WsMeta | null)?.clientId || '')
         .filter(Boolean)
     );
@@ -2788,6 +3272,10 @@ export class GameRoom extends DurableObject<Env> {
             await this.syncLobbyDirectory();
           }
         } else {
+          if (this.room.isRanked) {
+            await this.closeRoomAndDestroy('guest', 'Người chơi mất kết nối trước khi vào trận Rank.');
+            return false;
+          }
           table.depart(this.room, cid);
           this.room.guestDisconnectedAt = null;
           this.room.players = this.room.seats?.length ?? 1;
@@ -2898,6 +3386,7 @@ export class GameRoom extends DurableObject<Env> {
               isAdmin: Boolean(s.isAdmin),
               name: sanitizeStr(s.name, 22, `Cơ thủ ${idx + 1}`),
               champion: sanitizeStr(s.champion, 16, 'braum'),
+              cue: sanitizeStr(s.cue, 16, 'classic'),
               ready: Boolean(s.ready),
               rankPoints: Number.isFinite(Number(s.rankPoints)) ? Math.max(0, Math.floor(Number(s.rankPoints))) : 0,
               teamIndex: body.teamSize === 2 ? (((idx % 2) as 0 | 1)) : undefined,
@@ -2914,6 +3403,7 @@ export class GameRoom extends DurableObject<Env> {
         name: sanitizeStr(body.name, 42, prev?.name || `Bàn #${code}`),
         hostName: safeHostName,
         hostChampion: sanitizeStr(body.hostChampion, 16, prev?.hostChampion || 'ekko'),
+        hostCue: sanitizeStr(body.hostCue, 16, prev?.hostCue || 'classic'),
         hostUserId: sanitizeStr(body.hostUserId, 48, prev?.hostUserId || ''),
         hostIsAdmin,
         hostRankPoints:
@@ -2940,8 +3430,16 @@ export class GameRoom extends DurableObject<Env> {
         guestDisconnectedAt: prev?.guestDisconnectedAt ?? null,
         gameMode: validMode(body.gameMode, prev?.gameMode || 'pool8'),
         mapId: table.validMap(body.mapId ?? prev?.mapId),
+        clothId: isInternalRankedUpsert && body.isRanked === true
+          ? 'navy'
+          : table.validCloth(body.clothId ?? prev?.clothId),
         assistLevel: validAssist(body.assistLevel, prev?.assistLevel || 'short'),
         targetScore: Math.max(5, Math.min(50, Number(body.targetScore) || prev?.targetScore || 12)),
+        chalkEnabled: isInternalRankedUpsert && body.isRanked === true
+          ? true
+          : typeof body.chalkEnabled === 'boolean'
+          ? body.chalkEnabled
+          : prev?.chalkEnabled !== false,
         isPublic: isInternalRankedUpsert ? false : body.isPublic !== false,
         password: sanitizeStr(body.password, 24, prev?.password ?? ''),
         status: prev?.status === 'playing' ? 'playing' : 'waiting',
@@ -3127,6 +3625,51 @@ export class GameRoom extends DurableObject<Env> {
     }
 
     // 3. Per-room REST endpoints (`/api/rooms/:code[/action]`)
+    if (url.pathname === '/internal/room-invite-check' && request.method === 'GET') {
+      if (!this.room || this.destroyed) {
+        return jsonResponse({ ok: false }, 404);
+      }
+      const pub = this.toPublic(this.room);
+      const fromUid = sanitizeStr(url.searchParams.get('fromUid'), 48, '');
+      const fromCid = sanitizeStr(url.searchParams.get('fromCid'), 48, '');
+      const grantUid = sanitizeStr(url.searchParams.get('grantUid'), 48, '');
+      const isMember = Boolean(
+        (fromUid && (this.room.hostUserId === fromUid || this.room.seats?.some((s) => !s.left && s.userId === fromUid))) ||
+          (fromCid && (this.room.hostClientId === fromCid || this.room.seats?.some((s) => !s.left && s.id === fromCid)))
+      );
+      let granted = false;
+      if (isMember && grantUid && this.room.password) {
+        const now = Date.now();
+        const nextInv: Record<string, number> = {};
+        for (const [k, exp] of Object.entries(this.room.invitedUids || {})) {
+          if (exp > now) nextInv[k] = exp;
+        }
+        nextInv[grantUid] = now + 90_000;
+        this.room.invitedUids = nextInv;
+        granted = true;
+        await this.persistRoom(true);
+      }
+      return jsonResponse({
+        ok: true,
+        isMember,
+        granted,
+        room: {
+          code: pub.code,
+          name: pub.name,
+          hostName: pub.hostName,
+          hostUserId: this.room.hostUserId || '',
+          hostClientId: this.room.hostClientId || '',
+          gameMode: pub.gameMode,
+          mapId: pub.mapId || 'club',
+          status: pub.status,
+          players: pub.players,
+          maxPlayers: pub.maxPlayers,
+          hasPassword: pub.hasPassword,
+          isRanked: Boolean(this.room.isRanked),
+        },
+      });
+    }
+
     const m = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9]+)(?:\/(heartbeat|verify|close|leave))?$/);
     if (m) {
       const reqCode = sanitizeCode(m[1]);
@@ -3203,7 +3746,15 @@ export class GameRoom extends DurableObject<Env> {
             409
           );
         }
-        if (this.room.password && String(body.password ?? '').trim() !== this.room.password) {
+        const verifiedInviteUid = sanitizeStr(request.headers.get('X-Verified-Uid'), 48, '');
+        const hasValidInviteGrant =
+          Boolean(verifiedInviteUid) &&
+          (this.room.invitedUids?.[verifiedInviteUid] ?? 0) > now;
+        if (
+          this.room.password &&
+          !hasValidInviteGrant &&
+          String(body.password ?? '').trim() !== this.room.password
+        ) {
           const prevCount = failRec && failRec.resetAt > now ? failRec.count : 0;
           this.room.verifyFailures = {
             ...this.room.verifyFailures,
@@ -3211,6 +3762,9 @@ export class GameRoom extends DurableObject<Env> {
           };
           await this.persistRoom(true);
           return jsonResponse({ ok: false, error: 'Mật khẩu phòng không chính xác.' }, 403);
+        }
+        if (hasValidInviteGrant && this.room.invitedUids) {
+          delete this.room.invitedUids[verifiedInviteUid];
         }
         if (this.room.verifyFailures?.[throttleKey]) {
           delete this.room.verifyFailures[throttleKey];
@@ -3437,7 +3991,7 @@ export class GameRoom extends DurableObject<Env> {
       return;
     }
 
-    if (meta.role === 'guest' && this.room.status === 'waiting') {
+    if (meta.role === 'guest' && this.room.status === 'waiting' && !this.room.isRanked) {
       table.depart(this.room, meta.clientId);
       table.publish(this.room, this.toPublic(this.room), this.endpoints(ws));
       await this.persistRoom(true);
@@ -3450,16 +4004,20 @@ export class GameRoom extends DurableObject<Env> {
         ? this.room.status === 'playing'
           ? HOST_PLAYING_GRACE_MS
           : HOST_WAITING_GRACE_MS
-        : GUEST_PLAYING_GRACE_MS;
+        : this.room.status === 'playing'
+        ? GUEST_PLAYING_GRACE_MS
+        : GUEST_WAITING_GRACE_MS;
     const noticeMsg = JSON.stringify({ __sys: 'peer_reconnecting', role: meta.role, graceMs });
     const recipients =
       meta.role === 'host'
-        ? [...this.ctx.getWebSockets('guest'), ...this.ctx.getWebSockets('spectator')].filter((s) => s !== ws)
+        ? [...this.ctx.getWebSockets('guest'), ...this.ctx.getWebSockets('spectator')].filter(
+            (s) => s !== ws && s.readyState === 1
+          )
         : [
             ...this.ctx.getWebSockets('host'),
             ...this.ctx.getWebSockets('guest'),
             ...this.ctx.getWebSockets('spectator'),
-          ].filter((s) => s !== ws);
+          ].filter((s) => s !== ws && s.readyState === 1);
     for (const peer of recipients) {
       try {
         peer.send(noticeMsg);
@@ -3474,13 +4032,13 @@ export class GameRoom extends DurableObject<Env> {
     } else {
       this.room.guestDisconnectedAt = now;
       this.room.seatDisconnects = { ...(this.room.seatDisconnects || {}), [meta.clientId]: now };
-      if (this.room.status !== 'playing') {
-        this.room.players = 1;
+      if (this.room.status !== 'playing' && !this.room.isRanked) {
+        this.room.players = this.room.seats?.filter((s) => !s.left).length ?? 1;
       }
     }
 
     await this.persistRoom(true);
-    const otherPeersLeft = this.ctx.getWebSockets().filter((s) => s !== ws).length;
+    const otherPeersLeft = this.ctx.getWebSockets().filter((s) => s !== ws && s.readyState === 1).length;
     if (
       (meta.role === 'guest' && this.room.status !== 'playing') ||
       (meta.role === 'host' && this.room.status !== 'playing' && otherPeersLeft === 0)
@@ -3490,11 +4048,21 @@ export class GameRoom extends DurableObject<Env> {
     await this.scheduleNextAlarm(ws);
   }
 
-  webSocketClose(ws: WebSocket) {
+  webSocketClose(ws: WebSocket, code?: number) {
+    try {
+      ws.close(typeof code === 'number' && code >= 1000 ? code : 1000, 'closed');
+    } catch {
+      // ignore
+    }
     return this.handleWsLeave(ws);
   }
 
   webSocketError(ws: WebSocket) {
+    try {
+      ws.close(1011, 'error');
+    } catch {
+      // ignore
+    }
     return this.handleWsLeave(ws);
   }
 }

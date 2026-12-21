@@ -1,30 +1,66 @@
 import './menu.css';
-import { ArrowLeft, ArrowUpRight, Award, Ban, Check, ChevronDown, ChevronUp, Coins, Copy, Crown, Eye, Globe, KeyRound, Lock, LogOut, Megaphone, MessageCircle, Mic, MicOff, Music, Pencil, Plus, RefreshCw, Send, Settings, Shield, Smile, Trash2, Trophy, Unlock, User, Users, Volume2, VolumeX, X, createIcons } from 'lucide';
+import { ArrowLeft, ArrowUpRight, Award, Ban, Check, ChevronDown, ChevronUp, Coins, Copy, Crown, Eye, Globe, KeyRound, Lock, LogOut, Megaphone, MessageCircle, Mic, MicOff, Music, Pencil, Plus, RefreshCw, Search, Send, Settings, Shield, Smile, Trash2, Trophy, Unlock, User, UserCheck, UserMinus, UserPlus, Users, Volume2, VolumeX, X, createElement, type IconNode } from 'lucide';
 import type { LoadedGameAssets } from '../assets/AssetLoader';
 import type { UiClickVariant } from '../audio/SoundEngine';
-import type { RankMatchFoundPayload, RankPartyStatePayload, RankQueueStatePayload, WorldChatMessage } from '../network/MultiplayerManager';
+import type {
+  FriendDirectInvitePayload,
+  FriendEventPayload,
+  RankMatchFoundPayload,
+  RankPartyStatePayload,
+  RankQueueStatePayload,
+  WorldChatMessage,
+} from '../network/MultiplayerManager';
 import type { VoiceSnapshot } from '../network/VoiceManager';
-import type { AdminOverviewData, AdminUserRecord, ProfileManager, UserProfile } from '../network/ProfileManager';
-import { CHAMPIONS, EMOTES, MAP_LABELS, normalizeMapId, type EmoteId, type ChampionId, type GameMode, type MapId, type MatchConfig, type NetPacket,
+import type {
+  AdminOverviewData,
+  AdminUserRecord,
+  FriendCardItem,
+  FriendsOverviewData,
+  ProfileManager,
+  PublicLiveStatus,
+  PublicPlayerProfile,
+  UserProfile,
+} from '../network/ProfileManager';
+import { CHAMPIONS, CLOTHS, CLOTH_IDS, CUES, CUE_IDS, DEFAULT_CLOTH_ID, EMOTES, MAP_LABELS, normalizeClothId, normalizeCueId, normalizeMapId, type EmoteId, type ChampionId, type ClothId, type CueId, type GameMode, type MapId, type MatchConfig, type NetPacket,
   type RoomCreateOptions, type RoomListing, type Seat, type SpectatorProfile, type TableState } from '../types/game';
 import {
   CHAMPION_ORIGINAL_PRICES,
   CHAMPION_PRICES,
-  CHAMPION_SALE_DISCOUNT_PCT,
+  CLOTH_ORIGINAL_PRICES,
+  CLOTH_PRICES,
+  CUE_ORIGINAL_PRICES,
+  CUE_PRICES,
+  FREE_CHAMPIONS,
+  FREE_CLOTHS,
+  FREE_CUES,
+  buildDefaultShopCatalog,
+  computeFinalShopPrice,
+  getCueRankRequirement,
   getRankTier,
   getTierProgress,
+  normalizeShopCatalog,
   type LeaderboardEntry,
+  type ShopCatalogConfig,
 } from '../types/rank';
+import { getClothCardThumbnailDataUrl } from '../assets/GitroTables';
+import { getCueCardThumbnailDataUrl } from '../assets/ProceduralCueAndBalls';
 import { renderRankBadgeSVG, renderRankPill, renderRankShowcaseHTML } from './RankBadges';
 import { ChampionPreview3D } from './ChampionPreview3D';
 
 interface MenuCallbacks {
+  serverNow: () => number;
   onStartMatch: (config:MatchConfig) => Promise<void>;
   onPreviewMap?: (mapId: MapId) => void;
+  onPreviewCloth?: (clothId: ClothId) => void;
   onFetchPublicRooms: (filter:string) => Promise<{rooms:RoomListing[]; backendOnline:boolean}>;
   onFetchRoomInfo?: (code:string) => Promise<RoomListing | null>;
   onCreateOnlineRoom: (opts:RoomCreateOptions) => Promise<RoomListing>;
-  onJoinOnlineRoom: (code:string,password?:string,spectate?:boolean) => Promise<{ok:boolean;error?:string;room?:RoomListing;spectate?:boolean}>;
+  onJoinOnlineRoom: (code:string,password?:string,spectate?:boolean,claimInviteGrant?:boolean) => Promise<{ok:boolean;error?:string;room?:RoomListing;spectate?:boolean}>;
+  onSendFriendInvite?: (params: {
+    targetUid: string;
+    kind: 'room' | 'duo';
+    code: string;
+  }) => { ok: boolean; error?: string };
   onLeaveOnlineRoom: () => void;
   onSetLobbyWatch: (active:boolean) => void;
   isLobbyStreamLive: () => boolean;
@@ -72,7 +108,18 @@ const champions = Object.keys(CHAMPIONS) as ChampionId[];
 const carom = (mode:GameMode) => mode === 'libre' || mode === 'carom3c';
 const esc = (s:string) => s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const icon = (name:string) => `<i data-lucide="${name}" aria-hidden="true"></i>`;
-const icons = () => createIcons({icons:{ArrowLeft,ArrowUpRight,Award,Ban,Check,ChevronDown,ChevronUp,Coins,Copy,Crown,Eye,Globe,KeyRound,Lock,LogOut,Megaphone,MessageCircle,Mic,MicOff,Music,Pencil,Plus,RefreshCw,Send,Settings,Shield,Smile,Trash2,Trophy,Unlock,User,Users,Volume2,VolumeX,X}});
+const LUCIDE_ICONS: Record<string, IconNode> = {ArrowLeft,ArrowUpRight,Award,Ban,Check,ChevronDown,ChevronUp,Coins,Copy,Crown,Eye,Globe,KeyRound,Lock,LogOut,Megaphone,MessageCircle,Mic,MicOff,Music,Pencil,Plus,RefreshCw,Search,Send,Settings,Shield,Smile,Trash2,Trophy,Unlock,User,UserCheck,UserMinus,UserPlus,Users,Volume2,VolumeX,X};
+const icons = (root: ParentNode = document) => {
+  root.querySelectorAll<HTMLElement>('i[data-lucide]').forEach((el) => {
+    const name = el.getAttribute('data-lucide');
+    if (!name) return;
+    const key = name.replace(/(^|[-_])(\w)/g, (_, __, c: string) => c.toUpperCase());
+    const node = LUCIDE_ICONS[key];
+    if (!node) return;
+    const cls = ['lucide', `lucide-${name}`, el.getAttribute('class') || ''].filter(Boolean).join(' ');
+    el.replaceWith(createElement(node, { class: cls, 'aria-hidden': 'true' }));
+  });
+};
 const options = (items:Record<string,string>, value:string) => Object.entries(items).map(([key,label])=>
   `<option value="${key}" ${key===value?'selected':''}>${label}</option>`).join('');
 function get(key:string) { try { return localStorage.getItem('bida3d_'+key) || ''; } catch { return ''; } }
@@ -81,6 +128,7 @@ function save(key:string,value:string) { try { localStorage.setItem('bida3d_'+ke
 export class MenuOverlay {
   private page: Page = 'home';
   private preview: ChampionPreview3D;
+  private cast: HTMLCanvasElement;
   private pane: HTMLElement;
   private dialog: HTMLDialogElement;
   private toast: HTMLElement;
@@ -92,6 +140,11 @@ export class MenuOverlay {
   private lastVoiceErr = '';
   private equipped = champions.find(c=>c===get('champ')) ?? 'braum';
   private selected = this.equipped;
+  private equippedCue: CueId = normalizeCueId(get('cue'));
+  private selectedCue: CueId = this.equippedCue;
+  private equippedCloth: ClothId = normalizeClothId(get('cloth'));
+  private selectedCloth: ClothId = this.equippedCloth;
+  private wardrobeTab: 'champion' | 'cue' | 'cloth' = 'champion';
   private nick = get('nick') || 'Cơ thủ';
   private reduced = get('motion') ? get('motion') === 'off' : matchMedia('(prefers-reduced-motion: reduce)').matches;
   private rooms:RoomListing[] = [];
@@ -134,12 +187,17 @@ export class MenuOverlay {
   private roomUnread = 0;
   private worldHintTimer = 0;
   private inviteToastTimer = 0;
+  private homeRailIdleTimer = 0;
+  private discordVerifyPending = false;
+  private discordVerifyTimer = 0;
   private adminOverview: AdminOverviewData | null = null;
   private adminLoading = false;
   private adminError = '';
   private adminSearch = '';
-  private adminPurgePrefix = '';
   private adminFilter: 'all' | 'online' | 'inMatch' | 'banned' = 'all';
+  private adminTab: 'users' | 'shop' | 'rooms' = 'users';
+  private adminShopDraft: ShopCatalogConfig | null = null;
+  private adminShopDirty = false;
   private rankQueueMode: '1v1' | '2v2' = '1v1';
   private rankSearching = false;
   private rankQueueCount = 0;
@@ -156,11 +214,23 @@ export class MenuOverlay {
   private winsMe: LeaderboardEntry | null = null;
   private leaderboardLoading = false;
   private leaderboardError = '';
+  private friendsOverview: FriendsOverviewData | null = null;
+  private friendsTab: 'friends' | 'requests' | 'recent' | 'search' = 'friends';
+  private friendsLoading = false;
+  private friendsSearchQuery = '';
+  private friendsSearchResults: FriendCardItem[] = [];
+  private friendsSearchLoading = false;
+  private friendsSearchTimer = 0;
+  private friendsSearchAbort: AbortController | null = null;
+  private pendingFriendCount = 0;
+  private inspectedProfile: PublicPlayerProfile | null = null;
+  private inspectBusy = false;
   seat = 0;
   spectator = false;
   config:MatchConfig = {
     gameMode:'pool8',mapId:'club',matchMode:'online',aiDifficulty:'medium',assistLevel:'short',
     strokeStyle:'pullRelease',autoChalk:false,p1Champion:this.equipped,p2Champion:'ekko',
+    p1Cue:this.equippedCue,p2Cue:'classic',
     p1Name:this.nick,p2Name:'AI',targetScore:12,
   };
 
@@ -178,6 +248,7 @@ export class MenuOverlay {
     this.worldInviteToast = root.querySelector('[data-winv-toast]')!;
     this.mountEventWidget();
     this.mountWorldChatDock();
+    this.bindHomeRailIdleFade();
     if (this.profileMgr) {
       const initial = this.profileMgr.getProfile();
       if (initial.displayName) this.nick = initial.displayName;
@@ -185,8 +256,14 @@ export class MenuOverlay {
         this.equipped = initial.selectedChampion;
         this.selected = initial.selectedChampion;
       }
+      this.equippedCue = normalizeCueId(initial.selectedCue);
+      this.selectedCue = this.equippedCue;
+      this.equippedCloth = normalizeClothId(initial.selectedCloth);
+      this.selectedCloth = this.equippedCloth;
       this.config.p1Name = this.nick;
       this.config.p1Champion = this.equipped;
+      this.config.p1Cue = this.equippedCue;
+      this.config.clothId = this.equippedCloth;
       this.profileMgr.subscribe((u, authed) => this.onProfileSynced(u, authed));
       const authedNow = this.profileMgr.isAuthenticated();
       this.cb.onPresenceStateChange?.({
@@ -197,15 +274,47 @@ export class MenuOverlay {
     } else {
       this.cb.onPresenceStateChange?.({ enabled: true, inMatch: false });
     }
-    this.preview = new ChampionPreview3D(root.querySelector('canvas')!,assets);
+    this.cast = root.querySelector('canvas')!;
+    this.preview = new ChampionPreview3D(this.cast,assets);
+    this.preview.getIdleAge = (i) => {
+      const since = this.page === 'room' ? this.seats[i]?.idleSinceMs :
+        this.page === 'ranked-stage' && this.rankQueueMode === '2v2'
+          ? this.rankParty?.members[i]?.idleSinceMs : undefined;
+      return since ? (this.cb.serverNow()-since)/1000 : undefined;
+    };
     this.preview.reduced = this.reduced;
     this.pane = root.querySelector('main')!;
     this.toast = root.querySelector('output')!;
     this.dialog = root.querySelector('dialog')!;
+    this.dialog.addEventListener('close', () => {
+      if (!this.dialog.open) this.restoreCast();
+    });
+    root.addEventListener(
+      'wheel',
+      (e) => {
+        if (!this.visible || e.defaultPrevented || Math.abs(e.deltaY) < 0.5) return;
+        if (this.dialog.open) return;
+        const target = e.target instanceof Element ? e.target : null;
+        if (target?.closest('.admin-scroll, .lb-list, .list, .kit-grid, .wchat-list, .chat-lines, .pcard-matches, .friends-list, select, textarea')) {
+          return;
+        }
+        const scroller = this.pane.querySelector<HTMLElement>('.admin-scroll, .lb-list, .list, .kit-grid');
+        if (scroller && scroller.scrollHeight > scroller.clientHeight + 1) {
+          const px =
+            e.deltaMode === 1 ? e.deltaY * 32 : e.deltaMode === 2 ? e.deltaY * scroller.clientHeight : e.deltaY;
+          scroller.scrollTop += px;
+        }
+      },
+      { passive: true }
+    );
     root.onclick = e => {
       const target = e.target as HTMLElement | null;
       if (target?.closest('a[data-discord-link]')) {
+        const rewardCard = target.closest<HTMLAnchorElement>('a[data-discord-reward-card]');
         this.cb.onUiClick?.('tap');
+        if (rewardCard) {
+          this.handleDiscordRewardClick(e);
+        }
         return;
       }
       const anyButton = target?.closest<HTMLButtonElement>('button');
@@ -266,7 +375,14 @@ export class MenuOverlay {
       }
       if (input.name==='search') { this.search=input.value; this.rows(); }
       if (input.name==='adminSearch') { this.adminSearch=input.value; this.renderAdminRows(); }
-      if (input.name==='adminPurgePrefix') { this.adminPurgePrefix=input.value; }
+      if (input.name==='friendSearch') {
+        this.scheduleFriendSearch(input.value);
+        return;
+      }
+      if (input.dataset.shopBase || input.dataset.shopDisc) {
+        this.handleAdminShopInput(input);
+        return;
+      }
       const form = input.form;
       if (form?.id === 'auth-login') {
         if (input.name === 'loginId') this.loginDraft.loginId = input.value;
@@ -329,7 +445,8 @@ export class MenuOverlay {
 
   get cameraSpeed() { return this.reduced ? 0 : (this.page==='home' || this.page==='auth') ? 1 : .25; }
   get managed() { return this.serverTable; }
-  get profile() { return {name:this.nick,champion:this.equipped,rankPoints:this.profileMgr?.getProfile().rankPoints ?? 0}; }
+  get roomAutoChalk() { return !this.room?.isRanked && this.room?.chalkEnabled === false; }
+  get profile() { return {name:this.nick,champion:this.equipped,cue:this.equippedCue,rankPoints:this.profileMgr?.getProfile().rankPoints ?? 0}; }
   show() {
     this.visible = true;
     this.root.hidden = false;
@@ -360,25 +477,135 @@ export class MenuOverlay {
         : '';
     return `${crown}${esc(name)}`;
   }
+  private renderInspectablePlayer(
+    name: string,
+    uidOrHandle?: string,
+    verifiedAdmin?: boolean,
+    extraCls = ''
+  ): string {
+    const inner = this.renderNameWithCrown(name, verifiedAdmin);
+    const ref = (uidOrHandle || '').trim();
+    if (!ref) return inner;
+    const cls = extraCls ? `player-link ${extraCls}` : 'player-link';
+    return `<button type="button" class="${cls}" data-do="inspect-player" data-id="${esc(ref)}" title="Xem hồ sơ ${esc(name)}">${inner}</button>`;
+  }
   private isDockExpanded(): boolean {
     if (this.page === 'home') return true;
     return (this.page === 'room' || this.page === 'ranked-stage') ? this.roomChatOpen : !this.worldChatCollapsed;
   }
+  private bindHomeRailIdleFade() {
+    const clubEl = this.root.firstElementChild as HTMLElement | null;
+    if (!clubEl) return;
+    const scheduleIdle = () => {
+      window.clearTimeout(this.homeRailIdleTimer);
+      this.homeRailIdleTimer = window.setTimeout(() => {
+        const activeEl = document.activeElement;
+        if (
+          activeEl &&
+          (this.worldChatDock.contains(activeEl) || this.eventWidget.contains(activeEl))
+        ) {
+          scheduleIdle();
+          return;
+        }
+        clubEl.classList.add('is-home-rail-idle');
+      }, 2400);
+    };
+    const wake = () => {
+      clubEl.classList.remove('is-home-rail-idle');
+      scheduleIdle();
+    };
+    for (const el of [this.eventWidget, this.worldChatDock]) {
+      el.addEventListener('pointerdown', wake, { passive: true });
+      el.addEventListener('pointermove', wake, { passive: true });
+      el.addEventListener('touchstart', wake, { passive: true });
+      el.addEventListener('touchmove', wake, { passive: true });
+      el.addEventListener('wheel', wake, { passive: true });
+      el.addEventListener('focusin', wake);
+      el.addEventListener('focusout', scheduleIdle);
+      el.addEventListener('input', wake);
+    }
+    const listEl = this.worldChatDock.querySelector<HTMLElement>('[data-wchat-list]');
+    listEl?.addEventListener('scroll', wake, { passive: true });
+    clubEl.classList.add('is-home-rail-idle');
+  }
+
   private mountEventWidget() {
+    this.renderEventWidget();
+    this.syncEventWidgetVisibility();
+  }
+
+  private renderEventWidget() {
+    if (!this.eventWidget) return;
+    const claimed = Boolean(this.profileMgr?.hasClaimedDiscordReward());
+    const pending = !claimed && this.discordVerifyPending;
+    const ctaHtml = claimed
+      ? `<b class="is-claimed">${icon('check')} Đã nhận</b>`
+      : pending
+      ? `<b class="is-verifying">Đang xác nhận...</b>`
+      : `<b>Tham gia ${icon('arrow-up-right')}</b>`;
+    const ribbonHtml = claimed
+      ? `<span class="event-corner-ribbon is-claimed" aria-hidden="true">ĐÃ NHẬN</span>`
+      : `<span class="event-corner-ribbon" aria-hidden="true">+ 500 XU</span>`;
+
     this.eventWidget.innerHTML = `
-      <a class="event-slide-link" href="${DISCORD_INVITE_URL}" target="_blank" rel="noopener noreferrer" data-discord-link
-         aria-label="Sự kiện cộng đồng Discord: Gia nhập Máy chủ Discord">
+      <a class="event-slide-link ${claimed ? 'is-claimed' : pending ? 'is-verifying' : ''}" href="${DISCORD_INVITE_URL}" target="_blank" rel="noopener noreferrer" data-discord-link data-discord-reward-card
+         aria-label="Sự kiện cộng đồng Discord: Tham gia Discord nhận 500 Xu">
         <img src="./assets/events/event-club.jpg" width="1024" height="687"
-             style="object-position:center 24%" alt="Braum, Spider-Man và Master Yi bên bàn bida CLB Cổ điển" decoding="async">
+             style="object-position:center 24%" alt="Braum, Spider-Man và Master Yi bên bàn bida Gitro" decoding="async">
         <span class="event-scrim" aria-hidden="true"></span>
         <span class="event-badge">${this.discordMarkSvg()}<span>SỰ KIỆN · DISCORD</span></span>
+        ${ribbonHtml}
         <span class="event-caption">
           <strong>Gia nhập Máy chủ Discord</strong>
-          <small><span>Tìm kèo · Giao lưu · Giải đấu</span><b>Tham gia ${icon('arrow-up-right')}</b></small>
+          <small><span>Tìm kèo · Giao lưu</span>${ctaHtml}</small>
         </span>
       </a>
     `;
-    this.syncEventWidgetVisibility();
+    if (!this.eventWidget.hidden) icons(this.eventWidget);
+  }
+
+  private handleDiscordRewardClick(e: MouseEvent) {
+    if (!this.profileMgr?.isAuthenticated()) {
+      this.showExitNotice('Vui lòng đăng nhập tài khoản để nhận +500 Xu Discord.');
+      return;
+    }
+    if (this.profileMgr.hasClaimedDiscordReward()) {
+      return;
+    }
+    if (this.discordVerifyPending) {
+      e.preventDefault();
+      return;
+    }
+    this.discordVerifyPending = true;
+    this.renderEventWidget();
+    if (this.discordVerifyTimer) {
+      window.clearTimeout(this.discordVerifyTimer);
+    }
+    this.discordVerifyTimer = window.setTimeout(() => {
+      this.discordVerifyTimer = 0;
+      void this.profileMgr
+        ?.claimDiscordReward()
+        .then((res) => {
+          this.discordVerifyPending = false;
+          this.renderEventWidget();
+          if (this.page === 'home') {
+            const foot = this.pane.querySelector<HTMLElement>('[data-front-foot]');
+            if (foot) {
+              foot.outerHTML = this.frontFooter();
+              icons();
+            }
+          }
+          if (!res?.ok) {
+            this.showExitNotice(res?.error || 'Không thể nhận thưởng Discord.');
+          } else if (!res.alreadyClaimed && (res.coinsAdded ?? 0) > 0) {
+            this.showExitNotice(`Đã xác nhận tham gia Discord · +${res.coinsAdded} Xu`);
+          }
+        })
+        .catch(() => {
+          this.discordVerifyPending = false;
+          this.renderEventWidget();
+        });
+    }, 3800);
   }
 
   private syncEventWidgetVisibility() {
@@ -836,7 +1063,9 @@ export class MenuOverlay {
       moreBtn +
       this.worldMessages
         .map((m) => {
-          const senderTag = this.renderNameWithCrown(m.sender, m.isAdmin);
+          const senderTag = m.senderUid
+            ? this.renderInspectablePlayer(m.sender, m.senderUid, m.isAdmin)
+            : this.renderNameWithCrown(m.sender, m.isAdmin);
           if (m.kind === 'invite' && m.invite) {
             const inv = m.invite;
             if (inv.isDuo) {
@@ -949,8 +1178,94 @@ export class MenuOverlay {
     clearInterval(this.polling);
     this.cb.onSetLobbyWatch(active);
     if (active) {
-      void this.refreshRooms();
-      this.polling = window.setInterval(()=>{if (!this.cb.isLobbyStreamLive()) void this.refreshRooms();},5000);
+      if (!this.cb.isLobbyStreamLive()) {
+        void this.refreshRooms();
+      }
+      this.polling = window.setInterval(()=>{
+        if (!this.cb.isLobbyStreamLive() && !document.hidden && navigator.onLine !== false) {
+          void this.refreshRooms();
+        }
+      }, 15000);
+    }
+  }
+  setPendingFriendCount(count: number) {
+    this.pendingFriendCount = Math.max(0, Math.trunc(Number(count) || 0));
+    this.syncFriendsFooterBadge();
+  }
+  private syncFriendsFooterBadge() {
+    this.pane?.querySelectorAll<HTMLElement>('[data-friends-badge]').forEach((el) => {
+      if (this.pendingFriendCount > 0) {
+        el.textContent = this.pendingFriendCount > 9 ? '9+' : String(this.pendingFriendCount);
+        el.hidden = false;
+      } else {
+        el.hidden = true;
+      }
+    });
+  }
+  handleFriendEvent(ev: FriendEventPayload) {
+    this.profileMgr?.invalidateSocialAndLeaderboardCaches(ev.fromUid);
+    if (typeof ev.pendingCount === 'number') {
+      this.setPendingFriendCount(ev.pendingCount);
+    }
+    if (ev.kind === 'request') {
+      if (typeof ev.pendingCount !== 'number') {
+        this.setPendingFriendCount(this.pendingFriendCount + 1);
+      }
+      if (this.visible && this.page !== 'auth') {
+        this.showExitNotice(`${ev.fromName} đã gửi lời mời kết bạn`);
+      }
+    } else if (ev.kind === 'accepted') {
+      if (this.visible && this.page !== 'auth') {
+        this.showExitNotice(`${ev.fromName} đã chấp nhận kết bạn`);
+      }
+    }
+    if (this.dialog.open && this.dialog.querySelector('form#friends-dialog')) {
+      void this.refreshFriendsData(true);
+    }
+  }
+  handleFriendInvite(inv: FriendDirectInvitePayload) {
+    if (!this.visible || this.page === 'auth') return;
+    window.clearTimeout(this.inviteToastTimer);
+    const modeLabel = modes[inv.gameMode] || inv.gameMode;
+    this.worldInviteToast.hidden = false;
+    if (inv.kind === 'duo') {
+      this.worldInviteToast.innerHTML = `
+        <div class="winv-head">
+          <span class="winv-label">${icon('users')}<span>Bạn bè mời đấu Rank 2v2</span></span>
+          <button type="button" class="winv-close" data-do="dismiss-invite" aria-label="Đóng thông báo">${icon('x')}</button>
+        </div>
+        <p class="winv-body"><strong>${esc(inv.fromName)}</strong> mời bạn ghép đội <b>Rank 2v2</b></p>
+        <div class="winv-foot">
+          <span class="winv-meta">8 bi · Tổ đội #${esc(inv.code)}</span>
+          <button type="button" class="gold winv-cta" data-do="accept-duo-invite" data-id="${esc(inv.code)}">Vào đội</button>
+        </div>
+        <span class="winv-timer" aria-hidden="true"><i></i></span>
+      `;
+    } else {
+      this.worldInviteToast.innerHTML = `
+        <div class="winv-head">
+          <span class="winv-label">${icon('users')}<span>Lời mời trực tiếp từ bạn bè</span></span>
+          <button type="button" class="winv-close" data-do="dismiss-invite" aria-label="Đóng thông báo">${icon('x')}</button>
+        </div>
+        <p class="winv-body"><strong>${esc(inv.fromName)}</strong> mời bạn vào bàn <b>${esc(inv.roomName)}</b></p>
+        <div class="winv-foot">
+          <span class="winv-meta">${esc(modeLabel)} · Bàn #${esc(inv.code)}${inv.inviteGrant ? ' · Vào thẳng' : ''}</span>
+          <button type="button" class="gold winv-cta" data-do="accept-direct-invite" data-id="${esc(inv.code)}">Vào ngay</button>
+        </div>
+        <span class="winv-timer" aria-hidden="true"><i></i></span>
+      `;
+    }
+    icons();
+    this.inviteToastTimer = window.setTimeout(() => {
+      this.dismissWorldInvite();
+    }, 9000);
+  }
+  handleFriendInviteAck(res: { ok: boolean; targetUid?: string; error?: string }) {
+    if (!this.visible) return;
+    if (res.ok) {
+      this.showExitNotice('Đã gửi lời mời trực tiếp tới bạn bè');
+    } else if (res.error) {
+      this.showExitNotice(res.error);
     }
   }
   private go(page:Page) {
@@ -1021,15 +1336,25 @@ export class MenuOverlay {
       enabled: authed,
       userId: authed && u.authProvider !== 'guest' ? u.id : '',
     });
+    const nextCue = normalizeCueId(u.selectedCue);
+    const nextCloth = normalizeClothId(u.selectedCloth);
     const champChanged = !this.room && u.selectedChampion !== this.equipped && champions.includes(u.selectedChampion);
+    const cueChanged = !this.room && nextCue !== this.equippedCue;
+    const clothChanged = !this.room && nextCloth !== this.equippedCloth;
     if (!this.room) {
       this.nick = u.displayName || 'Cơ thủ';
       if (champions.includes(u.selectedChampion)) {
         this.equipped = u.selectedChampion;
         if (this.page !== 'wardrobe') this.selected = u.selectedChampion;
       }
+      this.equippedCue = nextCue;
+      if (this.page !== 'wardrobe') this.selectedCue = nextCue;
+      this.equippedCloth = nextCloth;
+      if (this.page !== 'wardrobe') this.selectedCloth = nextCloth;
       this.config.p1Name = this.nick;
       this.config.p1Champion = this.equipped;
+      this.config.p1Cue = this.equippedCue;
+      this.config.clothId = this.equippedCloth;
     }
     if (!this.visible) return;
     if (!authed) {
@@ -1050,18 +1375,32 @@ export class MenuOverlay {
         foot.outerHTML = this.frontFooter();
         icons();
       }
-      if (champChanged) this.refreshModels();
+      this.renderEventWidget();
+      if (champChanged || clothChanged) this.refreshModels();
     } else if (this.page === 'admin' && !this.isStrictAdmin()) {
       this.go('home');
     } else if (this.page === 'profile' || this.page === 'ranked' || this.page === 'ranked-stage' || this.page === 'wardrobe') {
       const activeInput = document.activeElement;
-      const editingNick = activeInput instanceof HTMLInputElement && activeInput.name === 'nick';
+      const editingField =
+        (activeInput instanceof HTMLInputElement && activeInput.name === 'nick') ||
+        (activeInput instanceof HTMLInputElement && activeInput.name === 'bio');
       const hasOpenError = Boolean(this.pane.querySelector('[data-form-error]:not([hidden])'));
-      if (!editingNick && !hasOpenError) {
+      if (!editingField && !hasOpenError) {
         this.pane.innerHTML = this.screen();
         icons();
+        if (this.page === 'wardrobe' && this.wardrobeTab === 'champion') {
+          this.pane.querySelectorAll<HTMLImageElement>('img[data-face]').forEach((img) => {
+            void this.preview.portrait(img.dataset.face as ChampionId, img).catch(() => {
+              img.hidden = true;
+            });
+          });
+        }
       }
-      if (champChanged) this.refreshModels();
+      if (
+        champChanged ||
+        (cueChanged && this.page === 'wardrobe' && this.wardrobeTab === 'cue') ||
+        (clothChanged && this.page === 'wardrobe' && this.wardrobeTab === 'cloth')
+      ) this.refreshModels();
     }
   }
   private mountGoogleAuthIfNeeded() {
@@ -1137,10 +1476,15 @@ export class MenuOverlay {
       ${avatar}<span class="acct-name">${this.renderNameWithCrown(this.nick, isAdmin)}</span>${renderRankPill(rp, true)}<span class="acct-coins">${icon('coins')}<b>${coins}</b></span></button>`;
   }
   private frontFooter() {
-    const adminBtn = this.isStrictAdmin()
-      ? `<button type="button" class="admin-entry-btn" data-do="admin">${icon('shield')}<span>Quản trị</span></button>`
+    const badgeAttr = this.pendingFriendCount > 0 ? '' : 'hidden';
+    const badgeText = this.pendingFriendCount > 9 ? '9+' : String(this.pendingFriendCount || 0);
+    const friendsBtn = this.profileMgr?.isAuthenticated()
+      ? `<button type="button" class="friends-entry-btn" data-do="friends" aria-label="Bạn bè">${icon('users')}<span>Bạn bè</span><b class="wchat-badge is-friend-badge" data-friends-badge ${badgeAttr}>${badgeText}</b></button>`
       : '';
-    return `<div class="front-foot" data-front-foot>${this.accountPill()}${adminBtn}</div>`;
+    const adminBtn = this.isStrictAdmin()
+      ? `<button type="button" class="admin-entry-btn" data-do="admin" aria-label="Quản trị">${icon('shield')}<span>Quản trị</span></button>`
+      : '';
+    return `<div class="front-foot" data-front-foot>${this.accountPill()}${friendsBtn}${adminBtn}</div>`;
   }
   private formatRelativeTime(ts: number): string {
     if (!ts || !Number.isFinite(ts)) return '—';
@@ -1165,44 +1509,218 @@ export class MenuOverlay {
       this.adminError = res.error || 'Không tải được dữ liệu quản trị.';
     } else {
       this.adminOverview = res.data;
+      if (!this.adminShopDirty || !this.adminShopDraft) {
+        this.adminShopDraft = normalizeShopCatalog(res.data.shopCatalog ?? this.profileMgr.getShopCatalog());
+        this.adminShopDirty = false;
+      }
     }
     if (this.page === 'admin') {
       this.renderAdminPanel();
     }
   }
+  private ensureAdminShopDraft(): ShopCatalogConfig {
+    if (!this.adminShopDraft) {
+      const src = this.adminOverview?.shopCatalog ?? this.profileMgr?.getShopCatalog() ?? buildDefaultShopCatalog();
+      this.adminShopDraft = normalizeShopCatalog(src);
+    }
+    return this.adminShopDraft;
+  }
+  private handleAdminShopInput(input: HTMLInputElement) {
+    const key = input.dataset.shopBase || input.dataset.shopDisc || '';
+    const [kind, itemId] = key.split(':');
+    if (!kind || !itemId) return;
+    const draft = this.ensureAdminShopDraft();
+    const bucket =
+      kind === 'cue'
+        ? (draft.cues as Record<string, { basePrice: number; discountPct: number; finalPrice: number }>)
+        : kind === 'cloth'
+        ? (draft.cloths as Record<string, { basePrice: number; discountPct: number; finalPrice: number }>)
+        : (draft.champions as Record<string, { basePrice: number; discountPct: number; finalPrice: number }>);
+    const entry = bucket[itemId];
+    if (!entry) return;
+    const rawNum = Number(input.value.replace(/[^\d]/g, ''));
+    if (input.dataset.shopBase) {
+      entry.basePrice = Number.isFinite(rawNum) ? Math.max(0, Math.min(500_000, Math.round(rawNum))) : 0;
+    } else {
+      entry.discountPct = Number.isFinite(rawNum) ? Math.max(0, Math.min(100, Math.round(rawNum))) : 0;
+    }
+    entry.finalPrice = computeFinalShopPrice(entry.basePrice, entry.discountPct);
+    this.adminShopDirty = true;
+
+    const finalEl = this.pane.querySelector<HTMLElement>(`[data-shop-final="${kind}:${itemId}"]`);
+    if (finalEl) {
+      finalEl.innerHTML = this.formatAdminFinalPriceHTML(entry.basePrice, entry.discountPct, entry.finalPrice);
+    }
+    const saveBtn = this.pane.querySelector<HTMLButtonElement>('[data-do="admin-shop-save"]');
+    if (saveBtn) {
+      saveBtn.textContent = 'Lưu thay đổi giá';
+    }
+  }
+  private formatAdminFinalPriceHTML(base: number, disc: number, finalP: number): string {
+    if (base <= 0 || finalP <= 0) {
+      return base > 0 ? `<del>${base}</del> <b>0 Xu</b>` : `<b>0 Xu</b>`;
+    }
+    return disc > 0 && finalP < base ? `<del>${base}</del> <b>${finalP} Xu</b>` : `<b>${finalP} Xu</b>`;
+  }
+  get activePage(): Page {
+    return this.page;
+  }
+  get needsLiveSceneBackdrop(): boolean {
+    if (this.page === 'wardrobe' && this.wardrobeTab === 'cloth') return true;
+    return !['admin', 'online', 'leaderboard', 'auth', 'wardrobe', 'ranked', 'settings', 'profile', 'setup'].includes(this.page);
+  }
   private renderAdminPanel() {
     if (this.page !== 'admin') return;
-    const kpiHost = this.pane.querySelector<HTMLElement>('[data-admin-kpis]');
     const s = this.adminOverview?.summary;
-    if (kpiHost) {
-      const anonNote =
-        s && s.anonymousOnline > 0 ? ` (+${s.anonymousOnline} khách)` : '';
-      const netCount = s?.bannedNetworksCount ?? (this.adminOverview?.bannedNetworks?.length ?? 0);
-      kpiHost.innerHTML = `
-        <div class="admin-kpi"><span>Tổng tài khoản</span><strong>${s ? s.totalUsers : '—'}</strong></div>
-        <div class="admin-kpi is-online"><span>Đang online</span><strong>${s ? s.onlineUsers : '—'}</strong>${anonNote ? `<small>${esc(anonNote)}</small>` : ''}</div>
-        <div class="admin-kpi is-match"><span>Đang đấu</span><strong>${s ? s.inMatchUsers : '—'}</strong></div>
-        <div class="admin-kpi is-banned"><span>Bị khóa / IP</span><strong>${s ? s.bannedUsers : '—'}</strong>${netCount > 0 ? `<small>${netCount} mạng chặn</small>` : ''}</div>
-        <div class="admin-kpi"><span>Bàn mở</span><strong>${s ? s.activeRooms : '—'}</strong></div>
-      `;
-    }
+    const netCount = s?.bannedNetworksCount ?? (this.adminOverview?.bannedNetworks?.length ?? 0);
+    this.pane.querySelectorAll<HTMLButtonElement>('[data-do="admin-tab"]').forEach((btn) => {
+      const tabId = btn.dataset.id;
+      btn.setAttribute('aria-selected', String(tabId === this.adminTab));
+      if (tabId === 'users') btn.textContent = s ? `Người chơi (${s.totalUsers})` : 'Người chơi';
+      if (tabId === 'shop') btn.textContent = 'Giá cửa hàng';
+      if (tabId === 'rooms') {
+        const roomTotal = (s?.activeRooms ?? 0) + netCount;
+        btn.textContent = s ? `Bàn đang mở (${roomTotal})` : 'Bàn đang mở';
+      }
+    });
+
+    const usersSec = this.pane.querySelector<HTMLElement>('[data-admin-sec="users"]');
+    const shopSec = this.pane.querySelector<HTMLElement>('[data-admin-sec="shop"]');
+    const roomsSec = this.pane.querySelector<HTMLElement>('[data-admin-sec="rooms"]');
+    if (usersSec) usersSec.hidden = this.adminTab !== 'users';
+    if (shopSec) shopSec.hidden = this.adminTab !== 'shop';
+    if (roomsSec) roomsSec.hidden = this.adminTab !== 'rooms';
+
     this.pane.querySelectorAll<HTMLButtonElement>('[data-do="admin-filter"]').forEach((btn) => {
-      btn.setAttribute('aria-pressed', String(btn.dataset.id === this.adminFilter));
+      const fid = btn.dataset.id;
+      btn.setAttribute('aria-pressed', String(fid === this.adminFilter));
+      if (s) {
+        if (fid === 'all') btn.textContent = `Tất cả (${s.totalUsers})`;
+        if (fid === 'online') btn.textContent = `Online (${s.onlineUsers})`;
+        if (fid === 'inMatch') btn.textContent = `Đang đấu (${s.inMatchUsers})`;
+        if (fid === 'banned') btn.textContent = `Bị khóa (${s.bannedUsers})`;
+      }
     });
     const refreshBtn = this.pane.querySelector<HTMLButtonElement>('[data-do="admin-refresh"]');
     if (refreshBtn) refreshBtn.disabled = this.adminLoading;
-    this.renderAdminRows();
-    this.renderAdminRooms();
-    this.renderAdminBlockedNets();
-    this.renderAdminAudit();
-    icons();
+    const discordBtn = this.pane.querySelector<HTMLButtonElement>('[data-admin-discord-btn]');
+    if (discordBtn) {
+      const dw = this.adminOverview?.discordWebhook;
+      const isOn = Boolean(dw?.configured && dw?.enabled);
+      discordBtn.setAttribute('aria-pressed', String(Boolean(dw?.enabled)));
+      discordBtn.classList.toggle('is-on', isOn);
+      discordBtn.classList.toggle('is-off', Boolean(dw && !dw.enabled));
+      discordBtn.title = !dw
+        ? 'Đang kiểm tra trạng thái Discord Webhook'
+        : !dw.configured
+        ? 'Chưa cấu hình DISCORD_WEBHOOK_URL trên máy chủ'
+        : dw.enabled
+        ? `Đang bật đẩy lời mời phòng về Discord (${dw.hint}) — bấm để tạm tắt`
+        : `Đang tạm tắt đẩy lời mời phòng về Discord (${dw.hint}) — bấm để bật lại`;
+      const lbl = discordBtn.querySelector<HTMLElement>('[data-admin-discord-lbl]');
+      if (lbl) {
+        lbl.textContent = !dw
+          ? 'Discord: …'
+          : !dw.configured
+          ? 'Discord: Chưa gắn'
+          : dw.enabled
+          ? 'Discord: Bật'
+          : 'Discord: Tắt';
+      }
+    }
+    if (this.adminTab === 'users') this.renderAdminRows();
+    if (this.adminTab === 'shop') this.renderAdminShop();
+    if (this.adminTab === 'rooms') {
+      this.renderAdminRooms();
+      this.renderAdminBlockedNets();
+    }
+    icons(this.pane);
+  }
+  private renderAdminShop() {
+    if (this.page !== 'admin') return;
+    const host = this.pane.querySelector<HTMLElement>('[data-admin-shop]');
+    if (!host) return;
+    const draft = this.ensureAdminShopDraft();
+
+    const renderEditableRow = (
+      kind: 'champ' | 'cue' | 'cloth',
+      id: string,
+      label: string,
+      item: { basePrice: number; discountPct: number; finalPrice: number }
+    ) => `<div class="admin-shop-row">
+        <div class="admin-shop-name"><strong>${esc(label)}</strong></div>
+        <label class="admin-shop-input-wrap" aria-label="Giá gốc ${esc(label)}">
+          <input type="text" inputmode="numeric" data-shop-base="${kind}:${id}" value="${item.basePrice}" maxlength="6">
+        </label>
+        <label class="admin-shop-input-wrap is-pct" aria-label="Phần trăm giảm giá ${esc(label)}">
+          <input type="text" inputmode="numeric" data-shop-disc="${kind}:${id}" value="${item.discountPct}" maxlength="3">
+        </label>
+        <span class="admin-shop-final" data-shop-final="${kind}:${id}">${this.formatAdminFinalPriceHTML(item.basePrice, item.discountPct, item.finalPrice)}</span>
+      </div>`;
+
+    const paidChamps = champions.filter((id) => !FREE_CHAMPIONS.includes(id));
+    const paidCues = CUE_IDS.filter((id) => !FREE_CUES.includes(id) && !getCueRankRequirement(id));
+    const paidCloths = CLOTH_IDS.filter((id) => !FREE_CLOTHS.includes(id));
+
+    const champRows = paidChamps
+      .map((id) => renderEditableRow('champ', id, CHAMPIONS[id].name, draft.champions[id]))
+      .join('');
+    const cueRows = paidCues
+      .map((id) => renderEditableRow('cue', id, CUES[id].name, draft.cues[id]))
+      .join('');
+    const clothRows = paidCloths
+      .map((id) => renderEditableRow('cloth', id, CLOTHS[id].name, draft.cloths[id]))
+      .join('');
+
+    host.innerHTML = `<div class="admin-shop-bar">
+      <div class="admin-shop-presets">
+        <span>Giảm nhanh:</span>
+        <button type="button" class="admin-act-btn" data-do="admin-shop-preset" data-id="0">0%</button>
+        <button type="button" class="admin-act-btn" data-do="admin-shop-preset" data-id="20">-20%</button>
+        <button type="button" class="admin-act-btn" data-do="admin-shop-preset" data-id="50">-50%</button>
+        <button type="button" class="admin-act-btn" data-do="admin-shop-preset" data-id="80">-80%</button>
+        <button type="button" class="admin-act-btn is-warn" data-do="admin-shop-reset">Về giá gốc</button>
+      </div>
+      <button type="button" class="gold admin-shop-save-btn" data-do="admin-shop-save" ${this.busy ? 'disabled' : ''}>${
+        this.adminShopDirty ? 'Lưu thay đổi giá' : 'Lưu bảng giá'
+      }</button>
+    </div>
+    <div class="admin-shop-grid">
+      <div class="admin-shop-card">
+        <div class="admin-shop-card-head">
+          <span>Nhân vật (${paidChamps.length})</span>
+          <span>Giá gốc</span>
+          <span>Giảm %</span>
+          <span>Thực thu</span>
+        </div>
+        ${champRows}
+      </div>
+      <div class="admin-shop-card">
+        <div class="admin-shop-card-head">
+          <span>Cơ bán bằng Xu (${paidCues.length})</span>
+          <span>Giá gốc</span>
+          <span>Giảm %</span>
+          <span>Thực thu</span>
+        </div>
+        ${cueRows}
+      </div>
+      <div class="admin-shop-card">
+        <div class="admin-shop-card-head">
+          <span>Nỉ bàn bán bằng Xu (${paidCloths.length})</span>
+          <span>Giá gốc</span>
+          <span>Giảm %</span>
+          <span>Thực thu</span>
+        </div>
+        ${clothRows}
+      </div>
+    </div>`;
   }
   private renderAdminRows() {
     if (this.page !== 'admin') return;
     const host = this.pane.querySelector<HTMLElement>('[data-admin-list]');
     if (!host) return;
     if (this.adminLoading && !this.adminOverview) {
-      host.innerHTML = '<p class="admin-empty">Đang tải danh sách tài khoản…</p>';
+      host.innerHTML = '<p class="admin-empty">Đang tải danh sách người chơi…</p>';
       return;
     }
     if (this.adminError && !this.adminOverview) {
@@ -1219,13 +1737,11 @@ export class MenuOverlay {
       return (
         u.displayName.toLowerCase().includes(q) ||
         u.username.toLowerCase().includes(q) ||
-        u.email.toLowerCase().includes(q) ||
-        String(u.networkTag || '').toLowerCase().includes(q) ||
-        String(u.ipHint || '').toLowerCase().includes(q)
+        u.email.toLowerCase().includes(q)
       );
     });
     if (filtered.length === 0) {
-      host.innerHTML = '<p class="admin-empty">Không có tài khoản nào khớp bộ lọc.</p>';
+      host.innerHTML = '<p class="admin-empty">Không có người chơi nào khớp tìm kiếm.</p>';
       return;
     }
     host.innerHTML = filtered
@@ -1237,67 +1753,42 @@ export class MenuOverlay {
           : u.online
           ? 'is-online'
           : 'is-offline';
-        const statusText = u.isBanned
+        const statusTitle = u.isBanned
           ? 'Đã khóa'
           : u.inMatch
-          ? 'Đang đấu'
+          ? 'Đang trong trận'
           : u.online
-          ? 'Ngoài sảnh'
-          : 'Ngoại tuyến';
-        const tabsTag = u.online && u.tabs > 1 ? ` · ${u.tabs} tab` : '';
-        const champLabel = CHAMPIONS[u.selectedChampion]?.name || u.selectedChampion;
-        const winRate =
-          u.matchesPlayed > 0 ? `${Math.round((u.wins / u.matchesPlayed) * 100)}%` : '—';
-        const hasNet = Boolean(u.networkTag && u.networkTag !== 'loopback');
-        const netLabel = hasNet ? `${u.ipHint || 'IP'} (${u.networkTag})` : '';
-        const sameNetWarn =
-          hasNet && (u.sameNetUsers || 0) >= 2
-            ? `<span class="admin-net-badge is-warn">Trùng mạng: ${u.sameNetUsers}</span>`
-            : hasNet
-            ? `<span class="admin-net-badge">${esc(netLabel)}</span>`
-            : '';
-        const subMeta = [
-          u.username ? `@${u.username}` : u.email || u.authProvider,
-          champLabel,
-          u.online ? `Online${tabsTag}` : `Hoạt động: ${this.formatRelativeTime(u.lastSeenAt || u.updatedAt)}`,
-          netLabel && (u.sameNetUsers || 0) >= 2 ? netLabel : '',
-        ]
-          .filter(Boolean)
-          .join(' · ');
+          ? 'Đang online'
+          : `Hoạt động: ${this.formatRelativeTime(u.lastSeenAt || u.updatedAt)}`;
+        const handleText = u.username ? `@${u.username}` : u.email || u.authProvider;
         const banLine =
           u.isBanned && u.banReason
-            ? `<small class="admin-ban-note">Lý do khóa: ${esc(u.banReason)}</small>`
+            ? `<small class="admin-ban-note">Khóa: ${esc(u.banReason)}</small>`
             : '';
         const actionsHtml = u.isAdmin
-          ? `<span class="admin-sole-badge">${icon('crown')} Admin duy nhất</span>
-             <button type="button" class="admin-act-btn" data-do="admin-edit" data-id="${esc(u.id)}" title="Chỉnh sửa">${icon('pencil')}<span>Sửa</span></button>`
-          : `<button type="button" class="admin-act-btn" data-do="admin-edit" data-id="${esc(u.id)}" title="Chỉnh sửa">${icon('pencil')}<span>Sửa</span></button>
-             <button type="button" class="admin-act-btn ${u.isBanned ? 'is-unban' : 'is-warn'}" data-do="admin-toggle-ban" data-id="${esc(u.id)}" title="${u.isBanned ? 'Mở khóa tài khoản' : 'Khóa tài khoản'}">${icon(u.isBanned ? 'unlock' : 'ban')}<span>${u.isBanned ? 'Mở' : 'Khóa'}</span></button>
-             ${hasNet ? `<button type="button" class="admin-act-btn is-warn" data-do="admin-ban-ip" data-id="${esc(u.id)}" title="Chặn mạng IP của tài khoản này"><span>Chặn IP</span></button>` : ''}
-             ${u.online ? `<button type="button" class="admin-act-btn" data-do="admin-kick" data-id="${esc(u.id)}" title="Đăng xuất ép">${icon('log-out')}<span>Đá</span></button>` : ''}
-             <button type="button" class="admin-act-btn is-danger" data-do="admin-delete" data-id="${esc(u.id)}" title="Xóa tài khoản">${icon('trash-2')}</button>`;
+          ? `<button type="button" class="admin-act-btn" data-do="admin-edit" data-id="${esc(u.id)}">Sửa</button>`
+          : `<button type="button" class="admin-act-btn" data-do="admin-edit" data-id="${esc(u.id)}">Sửa</button>
+             <button type="button" class="admin-act-btn ${u.isBanned ? 'is-unban' : 'is-warn'}" data-do="admin-toggle-ban" data-id="${esc(u.id)}">${u.isBanned ? 'Mở khóa' : 'Khóa'}</button>
+             <button type="button" class="admin-act-btn is-danger" data-do="admin-delete" data-id="${esc(u.id)}" title="Xóa tài khoản">Xóa</button>`;
         return `<article class="admin-row ${statusCls}">
           <div class="admin-user-main">
             <div class="admin-user-top">
-              <span class="admin-status-pill ${statusCls}"><i aria-hidden="true"></i>${statusText}</span>
+              <span class="admin-status-dot ${statusCls}" title="${esc(statusTitle)}"></span>
               <strong class="admin-user-name">${this.renderNameWithCrown(u.displayName, u.isAdmin)}</strong>
-              ${renderRankPill(u.rankPoints, true)}
-              ${sameNetWarn}
+              <span class="admin-user-handle">${esc(handleText)}</span>
             </div>
-            <small class="admin-user-meta">${esc(subMeta)}</small>
             ${banLine}
           </div>
           <div class="admin-user-stats">
-            <span><b>${u.rankPoints}</b> RP (${u.rankWins}T/${u.rankLosses}B)</span>
-            <span><b>${u.coins ?? 0}</b> Xu</span>
-            <span><b>${u.matchesPlayed}</b> ván · <b>${u.wins}</b> thắng (${winRate})</span>
-            <span>Cơ cao <b>${u.highRun}</b></span>
+            <span class="admin-stat-chip is-coins"><b>${(u.coins ?? 0).toLocaleString('vi-VN')}</b> Xu</span>
+            <span class="admin-stat-chip"><b>${u.rankPoints}</b> RP</span>
+            <span class="admin-stat-muted">${u.wins}/${u.matchesPlayed} thắng</span>
           </div>
           <div class="admin-user-actions">${actionsHtml}</div>
         </article>`;
       })
       .join('');
-    icons();
+    icons(host);
   }
   private renderAdminRooms() {
     if (this.page !== 'admin') return;
@@ -1305,23 +1796,24 @@ export class MenuOverlay {
     if (!host) return;
     const rooms = this.adminOverview?.rooms ?? [];
     host.hidden = false;
-    const gridHtml =
+    const listHtml =
       rooms.length === 0
-        ? '<small class="admin-rooms-empty">Hiện không có bàn công khai nào đang mở.</small>'
-        : `<div class="admin-rooms-grid">${rooms
+        ? '<p class="admin-empty">Hiện không có bàn công khai nào đang mở.</p>'
+        : `<div class="admin-rooms-list">${rooms
             .map(
-              (r) => `<div class="admin-room-chip">
-                <strong>#${esc(r.code)}</strong>
-                <span>${esc(r.name)}</span>
-                <small>${esc(r.hostName)} · ${modes[r.gameMode]} · ${r.players}/${r.maxPlayers}${r.spectators ? ` · ${r.spectators} xem` : ''} · ${r.status === 'playing' ? 'Đang đấu' : 'Đang chờ'}</small>
-                <button type="button" class="admin-room-close" data-do="admin-close-room" data-id="${esc(r.code)}" title="Đóng bàn này">${icon('x')}<span>Đóng</span></button>
+              (r) => `<div class="admin-room-row">
+                <div class="admin-room-info">
+                  <strong>#${esc(r.code)} · ${esc(r.name)}</strong>
+                  <small>${esc(r.hostName)} · ${modes[r.gameMode]} · ${r.players}/${r.maxPlayers}${r.spectators ? ` · ${r.spectators} xem` : ''} · ${r.status === 'playing' ? 'Đang đấu' : 'Đang chờ'}</small>
+                </div>
+                <button type="button" class="admin-act-btn is-danger" data-do="admin-close-room" data-id="${esc(r.code)}">Đóng bàn</button>
               </div>`
             )
             .join('')}</div>`;
     host.innerHTML = `<div class="admin-rooms-head">
-      <span>Bàn công khai đang mở (${rooms.length})</span>
-      <button type="button" class="admin-act-btn" data-do="admin-sweep-rooms" title="Kiểm tra & xóa các bàn treo">${icon('refresh-cw')}<span>Quét phòng treo</span></button>
-    </div>${gridHtml}`;
+      <span>Bàn công khai (${rooms.length})</span>
+      <button type="button" class="admin-act-btn" data-do="admin-sweep-rooms">Dọn bàn treo</button>
+    </div>${listHtml}`;
   }
   private renderAdminBlockedNets() {
     if (this.page !== 'admin') return;
@@ -1335,40 +1827,16 @@ export class MenuOverlay {
     }
     host.hidden = false;
     host.innerHTML = `<div class="admin-rooms-head">
-      <span>Mạng IP đang bị chặn (${nets.length})</span>
+      <span>Mạng IP đang chặn (${nets.length})</span>
     </div>
-    <div class="admin-rooms-grid">${nets
+    <div class="admin-rooms-list">${nets
       .map(
-        (n) => `<div class="admin-room-chip">
-          <strong>${esc(n.netTag)}</strong>
-          <span>${esc(n.kind === 'subnet' ? 'Dải /24' : 'IP')} · ${esc(n.hint || 'net')}</span>
-          <small>${esc(n.reason || 'Chống buff bẩn')}</small>
-          <button type="button" class="admin-act-btn is-unban" data-do="admin-unban-ip" data-id="${esc(n.netTag)}" title="Gỡ chặn mạng này"><span>Gỡ chặn</span></button>
-        </div>`
-      )
-      .join('')}</div>`;
-  }
-  private renderAdminAudit() {
-    if (this.page !== 'admin') return;
-    const host = this.pane.querySelector<HTMLElement>('[data-admin-audit]');
-    if (!host) return;
-    const logs = this.adminOverview?.auditLogs ?? [];
-    if (logs.length === 0) {
-      host.hidden = true;
-      host.innerHTML = '';
-      return;
-    }
-    host.hidden = false;
-    host.innerHTML = `<div class="admin-rooms-head">
-      <span>Nhật ký quản trị gần đây (${logs.length})</span>
-    </div>
-    <div class="admin-audit-list">${logs
-      .slice(0, 12)
-      .map(
-        (l) => `<div class="admin-audit-row">
-          <span class="admin-audit-act">${esc(l.action)}</span>
-          <span class="admin-audit-detail">${esc(l.detail || l.targetId)}</span>
-          <small>${esc(this.formatRelativeTime(l.createdAt))}</small>
+        (n) => `<div class="admin-room-row">
+          <div class="admin-room-info">
+            <strong>${esc(n.netTag)} (${esc(n.kind === 'subnet' ? 'Dải /24' : 'IP')})</strong>
+            <small>${esc(n.reason || 'Chặn truy cập')}</small>
+          </div>
+          <button type="button" class="admin-act-btn is-unban" data-do="admin-unban-ip" data-id="${esc(n.netTag)}">Gỡ chặn</button>
         </div>`
       )
       .join('')}</div>`;
@@ -1383,24 +1851,27 @@ export class MenuOverlay {
     const banControls = user.isAdmin
       ? ''
       : `<label>Khóa tài khoản<input type="checkbox" name="isBanned" ${user.isBanned ? 'checked' : ''}></label>
-         <label>Lý do khóa<input name="banReason" value="${esc(user.banReason || '')}" placeholder="Tùy chọn (tối đa 120 ký tự)" maxlength="120"></label>`;
+         <label>Lý do khóa<input name="banReason" value="${esc(user.banReason || '')}" placeholder="Tùy chọn" maxlength="120"></label>`;
     this.open(
       'admin-edit',
-      `Quản lý @${user.username || user.displayName}`,
+      `Sửa @${user.username || user.displayName}`,
       `<input type="hidden" name="userId" value="${esc(user.id)}">
        <label>Tên hiển thị<input name="displayName" value="${esc(user.displayName)}" maxlength="22"></label>
-       <label>Nhân vật<select name="selectedChampion">${champOptions}</select></label>
        <label>Số Xu<input name="coins" type="number" min="0" max="9999999" value="${user.coins}"></label>
        <label>Điểm Rank (RP)<input name="rankPoints" type="number" min="0" max="50000" value="${user.rankPoints}"></label>
-       <label>Thắng Rank<input name="rankWins" type="number" min="0" max="999999" value="${user.rankWins}"></label>
-       <label>Thua Rank<input name="rankLosses" type="number" min="0" max="999999" value="${user.rankLosses}"></label>
-       <label>Reset Rank về 0<input type="checkbox" name="resetRank"></label>
-       <label>Số ván<input name="matchesPlayed" type="number" min="0" max="999999" value="${user.matchesPlayed}"></label>
-       <label>Số trận thắng<input name="wins" type="number" min="0" max="999999" value="${user.wins}"></label>
-       <label>Cơ cao nhất<input name="highRun" type="number" min="0" max="999" value="${user.highRun}"></label>
-       <label>Đặt mật khẩu mới<input name="newPassword" type="password" placeholder="Để trống nếu giữ nguyên" maxlength="64" autocomplete="new-password"></label>
-       ${banControls}`,
-      'Lưu thay đổi'
+       <label>Mật khẩu mới<input name="newPassword" type="password" placeholder="Để trống nếu giữ nguyên" maxlength="64" autocomplete="new-password"></label>
+       <details class="admin-edit-more">
+         <summary>Chỉ số nâng cao & khóa</summary>
+         <label>Nhân vật<select name="selectedChampion">${champOptions}</select></label>
+         <label>Thắng Rank<input name="rankWins" type="number" min="0" max="999999" value="${user.rankWins}"></label>
+         <label>Thua Rank<input name="rankLosses" type="number" min="0" max="999999" value="${user.rankLosses}"></label>
+         <label>Reset Rank về 0<input type="checkbox" name="resetRank"></label>
+         <label>Tổng số ván<input name="matchesPlayed" type="number" min="0" max="999999" value="${user.matchesPlayed}"></label>
+         <label>Tổng trận thắng<input name="wins" type="number" min="0" max="999999" value="${user.wins}"></label>
+         <label>Cơ cao nhất<input name="highRun" type="number" min="0" max="999" value="${user.highRun}"></label>
+         ${banControls}
+       </details>`,
+      'Lưu'
     );
   }
   private openAdminBanDialog(user: AdminUserRecord) {
@@ -1456,8 +1927,20 @@ export class MenuOverlay {
   }
   private refreshModels() {
     const page = this.page;
+    const backdropCloth: ClothId =
+      page === 'ranked' || page === 'ranked-stage' || this.room?.isRanked
+        ? DEFAULT_CLOTH_ID
+        : page === 'room' && this.room
+        ? normalizeClothId(this.room.clothId)
+        : page === 'wardrobe' && this.wardrobeTab === 'cloth'
+        ? this.selectedCloth
+        : this.equippedCloth;
+    this.cb.onPreviewCloth?.(backdropCloth);
+    this.preview.idleSmoking = page === 'room' || page === 'ranked-stage';
     const version = ++this.modelVersion;
-    const show = ['home','wardrobe','profile','offline','online-mode','settings','setup','room','ranked-stage'].includes(page);
+    const show =
+      ['home','wardrobe','profile','offline','online-mode','settings','setup','room','ranked-stage'].includes(page) &&
+      !(page === 'wardrobe' && this.wardrobeTab === 'cloth');
     if (!show) {
       this.preview.hide();
       return;
@@ -1483,9 +1966,9 @@ export class MenuOverlay {
       ids = [page==='wardrobe'?this.selected:this.equipped];
       slots = 1;
     }
-    const btn = this.pane.querySelector<HTMLButtonElement>('[data-do="equip"]');
+    const btn = this.pane.querySelector<HTMLButtonElement>('[data-do="equip"], [data-do="equip-cue"]');
     if (btn) btn.disabled=true;
-    this.preview.show(ids, slots).then(()=>{
+    this.preview.show(ids, slots, page === 'wardrobe' ? this.selectedCue : undefined).then(()=>{
       if (version!==this.modelVersion) return;
       this.modelsReady=true;
       if (btn) btn.disabled=false;
@@ -1557,7 +2040,7 @@ export class MenuOverlay {
           ${this.presencePill()}
         </div>
         <nav><button data-do="online-mode">Online</button><button data-do="offline">Offline</button>
-        <button data-do="wardrobe">Nhân vật</button><button data-do="leaderboard">Bảng xếp hạng</button><button data-do="settings">Cài đặt</button></nav>
+        <button data-do="wardrobe">Tủ đồ</button><button data-do="leaderboard">Bảng xếp hạng</button><button data-do="settings">Cài đặt</button></nav>
         ${this.frontFooter()}
         </section>`;
       case 'profile': {
@@ -1566,11 +2049,22 @@ export class MenuOverlay {
         const wins = u?.wins ?? 0;
         const highRun = u?.highRun ?? 0;
         const rp = u?.rankPoints ?? 0;
+        const peakRp = Math.max(rp, u?.peakRankPoints ?? rp);
+        const peakTier = getRankTier(peakRp);
         const coins = u?.coins ?? 100;
+        const bio = u?.bio ?? '';
+        const handle = u?.username ? `@${u.username}` : '';
         const prog = getTierProgress(rp);
         const winRate = matches > 0 ? `${Math.round((wins / matches) * 100)}%` : '—';
         const isGoogle = u?.authProvider === 'google';
         const synced = this.profileMgr?.isServerBacked() ?? false;
+        const ownedChampCount = u?.unlockedChampions?.length ?? FREE_CHAMPIONS.length;
+        const ownedCueCount = CUE_IDS.filter((cid) => this.profileMgr?.hasUnlockedCue(cid) ?? FREE_CUES.includes(cid)).length;
+        const poolStats = u?.modeStats?.pool ?? { matches: 0, wins: 0, highRun: 0 };
+        const caromStats = u?.modeStats?.carom ?? { matches: 0, wins: 0, highRun: 0 };
+        const poolRate = poolStats.matches > 0 ? `${Math.round((poolStats.wins / poolStats.matches) * 100)}%` : '—';
+        const caromRate = caromStats.matches > 0 ? `${Math.round((caromStats.wins / caromStats.matches) * 100)}%` : '—';
+        const recent = u?.recentMatches ?? [];
 
         let authBlock = '';
         if (isGoogle && u) {
@@ -1583,11 +2077,15 @@ export class MenuOverlay {
           </div>`;
         } else if (u?.authProvider === 'local') {
           const strictAdmin = this.isStrictAdmin();
-          const adminLabel = strictAdmin ? ' · Quản trị viên duy nhất' : '';
+          const adminLabel = strictAdmin ? ' · Quản trị viên' : '';
+          const handleCopy = handle
+            ? `<button type="button" class="pcard-handle-btn" data-do="copy-my-handle" data-id="${esc(handle)}" title="Sao chép ${esc(handle)}">${strictAdmin ? `<span class="admin-crown">${icon('crown')}</span>` : ''}${esc(handle)} ${icon('copy')}</button>`
+            : `<strong>@${esc(u.displayName)}</strong>`;
           authBlock = `<div class="profile-auth">
-            <div class="auth-row">${icon('user')}<div><strong>${strictAdmin ? `<span class="admin-crown">${icon('crown')}</span>` : ''}@${esc(u.username || u.displayName)}</strong><small>${synced ? 'Tài khoản Gitro · Đã đồng bộ máy chủ' : 'Tài khoản Gitro'}${adminLabel}</small></div></div>
+            <div class="auth-row">${icon('user')}<div>${handleCopy}<small>${synced ? 'Đã đồng bộ máy chủ' : 'Tài khoản Gitro'}${adminLabel}</small></div></div>
             <div class="profile-auth-actions">
-              ${strictAdmin ? `<button type="button" class="ghost-btn is-gold" data-do="admin">${icon('shield')} Quản trị tài khoản</button>` : ''}
+              ${strictAdmin ? `<button type="button" class="ghost-btn is-gold" data-do="admin">${icon('shield')} Quản trị</button>` : ''}
+              <button type="button" class="ghost-btn" data-do="friends">${icon('users')} Bạn bè</button>
               <button type="button" class="ghost-btn" data-do="logout">${icon('log-out')} Đăng xuất</button>
             </div>
           </div>`;
@@ -1597,9 +2095,32 @@ export class MenuOverlay {
           </div>`;
         }
 
+        const recentHtml = recent.length > 0
+          ? `<div class="pcard-matches-wrap">
+              <span class="pcard-sec-label">Lịch sử gần nhất (${recent.length})</span>
+              <div class="pcard-matches">
+                ${recent.slice(0, 5).map((m) => {
+                  const mLabel = modes[m.mode] || m.mode;
+                  const deltaHtml = m.isRanked && typeof m.rpDelta === 'number'
+                    ? `<em class="${m.rpDelta >= 0 ? 'is-pos' : 'is-neg'}">${m.rpDelta >= 0 ? `+${m.rpDelta}` : m.rpDelta} RP</em>`
+                    : `<em class="is-muted">${m.isRanked ? 'Rank' : 'Thường'}</em>`;
+                  const oppHtml = m.oppUid
+                    ? this.renderInspectablePlayer(m.oppName || 'Đối thủ', m.oppUid)
+                    : esc(m.oppName || 'Đối thủ');
+                  return `<div class="pcard-match-row ${m.won ? 'is-win' : 'is-loss'}">
+                    <b class="pcard-match-res">${m.won ? 'Thắng' : 'Thua'}</b>
+                    <span class="pcard-match-opp">vs ${oppHtml}</span>
+                    <span class="pcard-match-mode">${esc(mLabel)}</span>
+                    ${deltaHtml}
+                  </div>`;
+                }).join('')}
+              </div>
+            </div>`
+          : '';
+
         return `${this.head('Hồ sơ')}<form id="profile" class="controls profile-panel" novalidate>
           <div class="profile-rank-card">
-            ${renderRankBadgeSVG(prog.tier, { size: 58 })}
+            ${renderRankBadgeSVG(prog.tier, { size: 56 })}
             <div class="profile-rank-info">
               <div class="profile-rank-top">
                 <strong>Hạng ${prog.tier.name} · ${rp} RP</strong>
@@ -1608,18 +2129,26 @@ export class MenuOverlay {
               <div class="rank-progress-track" aria-label="Tiến độ bậc Rank">
                 <div class="rank-progress-fill" style="width:${prog.pct}%;background:${prog.tier.color};"></div>
               </div>
-              <small>${prog.next ? `Còn ${prog.remaining} RP để lên ${prog.next.name}` : 'Đã đạt bậc cao nhất'} · ${u?.rankWins ?? 0}T / ${u?.rankLosses ?? 0}B (Rank)</small>
+              <small>${prog.next ? `Còn ${prog.remaining} RP lên ${prog.next.name}` : 'Bậc cao nhất'} · Đỉnh mùa: ${esc(peakTier.name)} (${peakRp} RP)</small>
             </div>
             <button type="button" class="ghost-btn is-compact" data-do="rank-tiers">${icon('award')} Bậc</button>
           </div>
           <label>Tên trong game<input name="nick" value="${esc(this.nick)}" maxlength="22"></label>
-          <div class="profile-meta"><span>Nhân vật đang chọn</span><strong>${esc(CHAMPIONS[this.equipped].name)}</strong></div>
-          <div class="profile-stats" aria-label="Thành tích cơ bản">
-            <div><strong>${matches}</strong><span>Số ván</span></div>
-            <div><strong>${wins}</strong><span>Thắng</span></div>
-            <div><strong>${winRate}</strong><span>Tỷ lệ</span></div>
-            <div><strong>${highRun}</strong><span>Cơ cao</span></div>
+          <label>Chữ ký ngắn<input name="bio" value="${esc(bio)}" placeholder="Tối đa 60 ký tự" maxlength="60"></label>
+          <div class="profile-meta"><span>Trang bị · Sưu tập</span><strong>${esc(CHAMPIONS[this.equipped].name)} · ${esc(CUES[this.equippedCue].shortName)} (${ownedChampCount}/${champions.length} NV · ${ownedCueCount}/${CUE_IDS.length} Cơ)</strong></div>
+          <div class="profile-data-sheet">
+            <div class="profile-stats" aria-label="Thành tích cơ bản">
+              <div><strong>${matches}</strong><span>Số ván</span></div>
+              <div><strong>${wins}</strong><span>Thắng</span></div>
+              <div><strong>${winRate}</strong><span>Tỷ lệ</span></div>
+              <div><strong>${highRun}</strong><span>Cơ cao</span></div>
+            </div>
+            <div class="profile-mode-split" aria-label="Thống kê theo thể thức">
+              <div><span>Bi lỗ (8/9 bi)</span><strong>${poolStats.wins}T / ${poolStats.matches} ván · ${poolRate}</strong></div>
+              <div><span>Bi phăng (Líp/3C)</span><strong>${caromStats.wins}T / ${caromStats.matches} ván · ${caromRate}</strong></div>
+            </div>
           </div>
+          ${recentHtml}
           ${authBlock}
           <p class="form-error" data-form-error role="alert" hidden></p>
           <button class="gold">Lưu hồ sơ</button></form>`;
@@ -1674,7 +2203,7 @@ export class MenuOverlay {
         if (!is2v2) {
           const f0 = this.rankSeatFrameAttrs(rp);
           const seatTag = this.rankSearching ? 'Đang tìm trận' : `${tier.name} · ${rp} RP`;
-          seatsHtml = `<div><span class="${f0.cls}" style="${f0.style}"><i class="seat-host-tag" data-rank-seat-tag>${esc(seatTag)}</i>${this.renderNameWithCrown(this.nick, this.isStrictAdmin())}</span></div>`;
+          seatsHtml = `<div><span class="${f0.cls}" style="${f0.style}"><i class="seat-host-tag" data-rank-seat-tag>${esc(seatTag)}</i><span class="seat-name" title="${esc(this.nick)}">${this.renderNameWithCrown(this.nick, this.isStrictAdmin())}</span></span></div>`;
         } else {
           const m0 = members[0];
           const t0 = getRankTier(m0.rankPoints);
@@ -1684,7 +2213,7 @@ export class MenuOverlay {
             : memberCount === 2
               ? `Trưởng nhóm · ${t0.name}`
               : `${t0.name} · ${m0.rankPoints} RP`;
-          const slot0 = `<div><span class="${f0.cls}" style="${f0.style}"><i class="seat-host-tag" data-rank-seat-tag>${esc(tag0)}</i>${this.renderNameWithCrown(m0.displayName, m0.isAdmin)}<em class="seat-voice-ind" data-voice-seat-ind="0" hidden>${icon('mic')}</em></span></div>`;
+          const slot0 = `<div><span class="${f0.cls}" style="${f0.style}"><i class="seat-host-tag" data-rank-seat-tag>${esc(tag0)}</i><span class="seat-name" title="${esc(m0.displayName)}">${this.renderInspectablePlayer(m0.displayName, m0.uid, m0.isAdmin)}</span><em class="seat-voice-ind" data-voice-seat-ind="0" hidden>${icon('mic')}</em></span></div>`;
           let slot1 = '';
           if (members[1]) {
             const m1 = members[1];
@@ -1694,7 +2223,7 @@ export class MenuOverlay {
               isLeader && !this.rankSearching
                 ? `<button type="button" class="seat-kick-btn" data-do="rank-party-kick" data-id="${esc(m1.uid)}" aria-label="Mời rời tổ đội" title="Mời rời tổ đội">${icon('x')}</button>`
                 : '';
-            slot1 = `<div><span class="${f1.cls}" style="${f1.style}"><i class="seat-host-tag">${esc(t1.name)} · ${m1.rankPoints} RP</i>${this.renderNameWithCrown(m1.displayName, m1.isAdmin)}<em class="seat-voice-ind" data-voice-seat-ind="1" hidden>${icon('mic')}</em>${kickBtn}</span></div>`;
+            slot1 = `<div><span class="${f1.cls}" style="${f1.style}"><i class="seat-host-tag">${esc(t1.name)} · ${m1.rankPoints} RP</i><span class="seat-name" title="${esc(m1.displayName)}">${this.renderInspectablePlayer(m1.displayName, m1.uid, m1.isAdmin)}</span><em class="seat-voice-ind" data-voice-seat-ind="1" hidden>${icon('mic')}</em>${kickBtn}</span></div>`;
           } else if (this.rankSearching) {
             slot1 = `<div><button type="button" class="rank-slot-searching" disabled aria-label="Đang ghép đồng đội">${icon('users')}</button><span><i class="seat-host-tag">Ngẫu nhiên</i>Đang ghép đồng đội…</span></div>`;
           } else {
@@ -1705,7 +2234,7 @@ export class MenuOverlay {
 
         const toolsHtml = is2v2
           ? `<span class="summary">8 bi · ${memberCount}/2</span>
-             ${memberCount < 2 && partyCode && !this.rankSearching ? `<button type="button" data-do="rank-invite-world">${icon('globe')} <span>Mời thế giới</span></button>` : ''}
+             ${memberCount < 2 && partyCode && !this.rankSearching ? `<button type="button" data-do="rank-invite-world" aria-label="Mời thế giới">${icon('globe')} <span>Mời thế giới</span></button>` : ''}
              ${partyCode ? `<button type="button" data-do="rank-copy-code">#${esc(partyCode)} ${icon('copy')}</button>` : ''}
              <button type="button" class="stage-rank-btn" data-do="rank-tiers" title="Xem các bậc Rank">${renderRankPill(rp, true)}</button>`
           : `<span class="summary">8 bi · Tia ngắn</span>
@@ -1742,46 +2271,16 @@ export class MenuOverlay {
           <header class="browser-head">
             <button type="button" data-do="back" aria-label="Quay lại">${icon('arrow-left')}</button>
             <h2>Bảng xếp hạng</h2>
-            <button type="button" class="ghost-btn is-compact" data-do="rank-tiers">${icon('award')} Bậc Rank</button>
+            <button type="button" class="ghost-btn is-compact" data-do="rank-tiers">${icon('award')} Các bậc hạng</button>
           </header>
           <div class="lb-tabs" role="tablist" aria-label="Chế độ bảng xếp hạng">
-            <button type="button" role="tab" class="lb-tab-btn" data-do="lb-tab" data-id="rank" aria-selected="${this.leaderboardTab === 'rank'}">${icon('award')}<span>Xếp hạng Rank</span></button>
-            <button type="button" role="tab" class="lb-tab-btn" data-do="lb-tab" data-id="wins" aria-selected="${this.leaderboardTab === 'wins'}">${icon('trophy')}<span>Thắng / Tổng trận</span></button>
+            <button type="button" role="tab" class="lb-tab-btn" data-do="lb-tab" data-id="rank" aria-selected="${this.leaderboardTab === 'rank'}">${icon('award')}<span>Điểm xếp hạng</span></button>
+            <button type="button" role="tab" class="lb-tab-btn" data-do="lb-tab" data-id="wins" aria-selected="${this.leaderboardTab === 'wins'}">${icon('trophy')}<span>Số trận thắng</span></button>
           </div>
           ${this.renderLeaderboardBody()}
         </section>`;
       }
-      case 'wardrobe': {
-        const u = this.profileMgr?.getProfile();
-        const coins = u?.coins ?? 100;
-        const unlocked = this.profileMgr ? this.profileMgr.hasUnlockedChampion(this.selected) : true;
-        const price = CHAMPION_PRICES[this.selected] ?? 0;
-        const canAfford = coins >= price;
-        const saleBanner =
-          CHAMPION_SALE_DISCOUNT_PCT > 0
-            ? `<span class="sale-pill">SALE -${CHAMPION_SALE_DISCOUNT_PCT}%</span>`
-            : '';
-        return `${this.head('Nhân vật')}<section class="choices">
-        <div class="wardrobe-wallet"><span class="wallet-chip">${icon('coins')} <b>${coins} Xu</b></span>${saleBanner}<small>Đánh trận để tích Xu mở khóa tướng</small></div>
-        <div class="faces">${champions.map(id=>{
-          const own = this.profileMgr ? this.profileMgr.hasUnlockedChampion(id) : true;
-          const p = CHAMPION_PRICES[id] ?? 0;
-          const orig = CHAMPION_ORIGINAL_PRICES[id] ?? p;
-          const hasSale = !own && p > 0 && orig > p;
-          const priceHtml = own
-            ? ''
-            : hasSale
-            ? `<small class="champ-price-tag">${icon('lock')} <del>${orig}</del> <b>${p} Xu</b></small>`
-            : `<small class="champ-price-tag">${icon('lock')} <b>${p} Xu</b></small>`;
-          return `<button data-do="try" data-id="${id}" aria-pressed="${id===this.selected}" class="${own ? '' : 'is-locked'}">
-          ${hasSale ? `<em class="champ-sale-ribbon">-${CHAMPION_SALE_DISCOUNT_PCT}%</em>` : ''}<img data-face="${id}" alt=""><span>${CHAMPIONS[id].name}</span>${priceHtml}</button>`;
-        }).join('')}</div>
-        ${
-          unlocked
-            ? `<button class="gold" data-do="equip">Chọn ${esc(CHAMPIONS[this.selected].name)}</button>`
-            : `<button class="gold" data-do="unlock-champ" ${canAfford ? '' : 'disabled'}>${this.formatUnlockButtonHTML(this.selected, coins)}</button>`
-        }</section>`;
-      }
+      case 'wardrobe': return this.wardrobeScreen();
       case 'settings': {
         const bgmPct = Math.round(this.cb.getBgmVolume() * 100);
         const sfxPct = Math.round(this.cb.getSfxVolume() * 100);
@@ -1826,37 +2325,48 @@ export class MenuOverlay {
         <button data-do="code">Nhập mã</button><button class="gold" data-do="create">${icon('plus')} Tạo bàn</button></div>
         <div class="list"></div></section>`;
       case 'admin': return `<section class="browser admin-console">
-        <header class="browser-head">
+        <header class="browser-head admin-top-head">
           <button type="button" data-do="back" aria-label="Quay lại">${icon('arrow-left')}</button>
           <h2>Quản trị</h2>
-          <span class="admin-head-badge">${icon('crown')} Cần Thơ · @sang_107</span>
-          <button type="button" class="admin-refresh-btn" data-do="admin-refresh" aria-label="Làm mới">${icon('refresh-cw')}<span>Làm mới</span></button>
+          <div class="admin-head-actions">
+            <button type="button" class="admin-discord-btn" data-do="admin-toggle-discord" data-admin-discord-btn aria-pressed="true">
+              <i class="admin-discord-dot" aria-hidden="true"></i>
+              <span data-admin-discord-lbl>Discord: …</span>
+            </button>
+            <button type="button" class="admin-refresh-btn" data-do="admin-refresh" aria-label="Làm mới" title="Làm mới dữ liệu">${icon('refresh-cw')}</button>
+          </div>
         </header>
-        <div class="admin-kpis" data-admin-kpis></div>
-        <div class="admin-toolbar">
-          <input name="adminSearch" placeholder="Tìm tên, @tài khoản, email hoặc mã IP" value="${esc(this.adminSearch)}">
-          <div class="admin-filter-pills" role="group" aria-label="Lọc tài khoản">
-            <button type="button" data-do="admin-filter" data-id="all" aria-pressed="${this.adminFilter === 'all'}">Tất cả</button>
-            <button type="button" data-do="admin-filter" data-id="online" aria-pressed="${this.adminFilter === 'online'}">Đang online</button>
-            <button type="button" data-do="admin-filter" data-id="inMatch" aria-pressed="${this.adminFilter === 'inMatch'}">Đang đấu</button>
-            <button type="button" data-do="admin-filter" data-id="banned" aria-pressed="${this.adminFilter === 'banned'}">Bị khóa</button>
+        <div class="admin-tabs" role="tablist" aria-label="Phân khu quản trị">
+          <button type="button" role="tab" class="admin-tab-btn" data-do="admin-tab" data-id="users" aria-selected="${this.adminTab === 'users'}">Người chơi</button>
+          <button type="button" role="tab" class="admin-tab-btn" data-do="admin-tab" data-id="shop" aria-selected="${this.adminTab === 'shop'}">Giá cửa hàng</button>
+          <button type="button" role="tab" class="admin-tab-btn" data-do="admin-tab" data-id="rooms" aria-selected="${this.adminTab === 'rooms'}">Bàn đang mở</button>
+        </div>
+        <div class="admin-scroll">
+          <div class="admin-sec" data-admin-sec="users" ${this.adminTab === 'users' ? '' : 'hidden'}>
+            <div class="admin-toolbar">
+              <input name="adminSearch" placeholder="Tìm tên hoặc @tài khoản…" value="${esc(this.adminSearch)}">
+              <div class="admin-filter-pills" role="group" aria-label="Lọc người chơi">
+                <button type="button" data-do="admin-filter" data-id="all" aria-pressed="${this.adminFilter === 'all'}">Tất cả</button>
+                <button type="button" data-do="admin-filter" data-id="online" aria-pressed="${this.adminFilter === 'online'}">Online</button>
+                <button type="button" data-do="admin-filter" data-id="inMatch" aria-pressed="${this.adminFilter === 'inMatch'}">Đang đấu</button>
+                <button type="button" data-do="admin-filter" data-id="banned" aria-pressed="${this.adminFilter === 'banned'}">Bị khóa</button>
+              </div>
+            </div>
+            <div class="admin-list" data-admin-list></div>
+          </div>
+          <div class="admin-sec" data-admin-sec="shop" ${this.adminTab === 'shop' ? '' : 'hidden'}>
+            <div class="admin-shop-host" data-admin-shop></div>
+          </div>
+          <div class="admin-sec" data-admin-sec="rooms" ${this.adminTab === 'rooms' ? '' : 'hidden'}>
+            <div class="admin-rooms" data-admin-rooms></div>
+            <div class="admin-rooms" data-admin-nets hidden></div>
           </div>
         </div>
-        <div class="admin-purge-bar">
-          <input name="adminPurgePrefix" placeholder="Tiền tố bot / buff (vd: rb0, rk0)" value="${esc(this.adminPurgePrefix)}" maxlength="24">
-          <button type="button" class="admin-act-btn is-danger" data-do="admin-purge-prefix-del" title="Xóa toàn bộ tài khoản có tên bắt đầu bằng tiền tố">${icon('trash-2')}<span>Xóa theo tiền tố</span></button>
-          <button type="button" class="admin-act-btn is-warn" data-do="admin-purge-prefix-reset" title="Đặt điểm Rank (RP) về 0 cho tài khoản bắt đầu bằng tiền tố">${icon('refresh-cw')}<span>Reset Rank tiền tố</span></button>
-          <button type="button" class="admin-act-btn is-warn" data-do="admin-purge-clones" title="Xóa tài khoản clone 0–1 ván, 0 thắng, 0 RP">${icon('shield')}<span>Dọn acc rác 0 thắng</span></button>
-        </div>
-        <div class="admin-list" data-admin-list></div>
-        <div class="admin-rooms" data-admin-rooms hidden></div>
-        <div class="admin-rooms" data-admin-nets hidden></div>
-        <div class="admin-audit" data-admin-audit hidden></div>
       </section>`;
       case 'room':return `<section class="stage">${this.head(esc(this.room!.name))}
         <div class="stage-tools"><span class="summary"></span>
         <select class="stage-map-select" name="roomMap" data-room-map-select aria-label="Chọn bản đồ" hidden>${options(MAP_LABELS, normalizeMapId(this.room?.mapId))}</select>
-        <button type="button" data-do="invite-world" data-world-invite-btn hidden>${icon('globe')} <span>Mời thế giới</span></button>
+        <button type="button" data-do="invite-world" aria-label="Mời thế giới" data-world-invite-btn hidden>${icon('globe')} <span>Mời thế giới</span></button>
         <button data-do="copy">#${esc(this.room!.code)} ${icon('copy')}</button>
         <button data-do="rules" aria-label="Cài đặt bàn">${icon('settings')}</button></div>
         <div class="spectator-strip" hidden></div>
@@ -1867,15 +2377,116 @@ export class MenuOverlay {
         <small></small><button class="gold" data-do="play"></button></footer></section>`;
     }
   }
-  private formatUnlockButtonHTML(id: ChampionId, coins: number): string {
-    const price = CHAMPION_PRICES[id] ?? 0;
-    const orig = CHAMPION_ORIGINAL_PRICES[id] ?? price;
-    const canAfford = coins >= price;
-    const saleSeg = orig > price ? `<del class="btn-old-price">${orig}</del> ` : '';
-    return canAfford
-      ? `Mở khóa · ${saleSeg}${price} Xu`
-      : `Cần ${saleSeg}${price} Xu (Thiếu ${price - coins})`;
+  private getChampionPriceInfo(id: ChampionId) {
+    if (this.profileMgr) return this.profileMgr.getChampionPricing(id);
+    const base = CHAMPION_ORIGINAL_PRICES[id] ?? CHAMPION_PRICES[id] ?? 0;
+    return { basePrice: base, discountPct: 0, finalPrice: base };
   }
+  private getCuePriceInfo(id: CueId) {
+    if (this.profileMgr) return this.profileMgr.getCuePricing(id);
+    const base = CUE_ORIGINAL_PRICES[id] ?? CUE_PRICES[id] ?? 0;
+    return { basePrice: base, discountPct: 0, finalPrice: base };
+  }
+  private getClothPriceInfo(id: ClothId) {
+    if (this.profileMgr) return this.profileMgr.getClothPricing(id);
+    const base = CLOTH_ORIGINAL_PRICES[id] ?? CLOTH_PRICES[id] ?? 0;
+    return { basePrice: base, discountPct: 0, finalPrice: base };
+  }
+  private wardrobeItems() {
+    if (this.wardrobeTab === 'cloth') return CLOTH_IDS.map(id => ({
+      id, name: CLOTHS[id].name, caption: CLOTHS[id].shortName, subtitle: CLOTHS[id].subtitle, price: this.getClothPriceInfo(id),
+      rankReq: null,
+      owned: this.profileMgr?.hasUnlockedCloth(id) ?? (id === DEFAULT_CLOTH_ID),
+      equipped: id === this.equippedCloth, selected: id === this.selectedCloth,
+      image: `<img src="${getClothCardThumbnailDataUrl(id)}" alt="">`,
+    }));
+    if (this.wardrobeTab === 'cue') return CUE_IDS.map(id => ({
+      id, name: CUES[id].name, caption: CUES[id].shortName, subtitle: CUES[id].subtitle, price: this.getCuePriceInfo(id),
+      rankReq: getCueRankRequirement(id),
+      owned: this.profileMgr?.hasUnlockedCue(id) ?? true,
+      equipped: id === this.equippedCue, selected: id === this.selectedCue,
+      image: `<img src="${getCueCardThumbnailDataUrl(id)}" alt="">`,
+    }));
+    return champions.map(id => ({
+      id, name: CHAMPIONS[id].name, caption: CHAMPIONS[id].name, subtitle: CHAMPIONS[id].title, price: this.getChampionPriceInfo(id),
+      rankReq: null,
+      owned: this.profileMgr?.hasUnlockedChampion(id) ?? true,
+      equipped: id === this.equipped, selected: id === this.selected,
+      image: `<img data-face="${id}" alt="">`,
+    }));
+  }
+
+  private wardrobeScreen() {
+    const cue = this.wardrobeTab === 'cue';
+    const cloth = this.wardrobeTab === 'cloth';
+    const items = this.wardrobeItems();
+    const coins = this.profileMgr?.getProfile().coins ?? 100;
+    const tryAct = cloth ? 'try-cloth' : cue ? 'try-cue' : 'try';
+    return `<header class="kit-header">
+      <button data-do="back" aria-label="Quay lại">${icon('arrow-left')}</button><h2>Tủ đồ</h2>
+      <span>${icon('coins')} ${coins.toLocaleString('vi-VN')} Xu</span>
+    </header>
+    <section class="kit-library">
+      <div class="kit-tabs" role="group" aria-label="Danh mục tủ đồ">
+        <button data-do="wardrobe-tab" data-id="champion" aria-pressed="${!cue && !cloth}">Nhân vật</button>
+        <button data-do="wardrobe-tab" data-id="cue" aria-pressed="${cue}">Cơ bida</button>
+        <button data-do="wardrobe-tab" data-id="cloth" aria-pressed="${cloth}">Nỉ bàn</button>
+        <span aria-label="Đã sở hữu">${items.filter(i => i.owned).length} / ${items.length}</span>
+      </div>
+      <div class="kit-grid ${cue || cloth ? 'kit-cues' : ''} ${cloth ? 'kit-cloths' : ''}">
+        ${items.map(({id,caption,selected,equipped,owned,price,rankReq,image}) => {
+          const sale = !owned && !rankReq && price.discountPct > 0 && price.finalPrice < price.basePrice;
+          const lockLabel = owned
+            ? ''
+            : rankReq
+            ? `<small class="kit-rank">${icon('award')} ${esc(rankReq.tierName)}</small>`
+            : `<small>${icon('coins')} ${price.finalPrice}</small>`;
+          return `<button class="kit-item" data-do="${tryAct}" data-id="${id}" aria-pressed="${selected}">
+            ${image}
+            ${equipped ? `<span class="kit-check" aria-label="Đang dùng">${icon('check')}</span>` : ''}
+            ${sale ? `<span class="kit-sale">−${price.discountPct}%</span>` : ''}
+            <span class="kit-caption">${esc(caption)}${lockLabel}</span>
+          </button>`;
+        }).join('')}
+      </div>
+    </section>
+    <section class="kit-selection" aria-live="polite">${this.wardrobeAction()}</section>`;
+  }
+
+  private wardrobeAction() {
+    const item = this.wardrobeItems().find(i => i.selected)!;
+    const cue = this.wardrobeTab === 'cue';
+    const cloth = this.wardrobeTab === 'cloth';
+    const coins = this.profileMgr?.getProfile().coins ?? 100;
+    const { finalPrice, basePrice } = item.price;
+    const action = item.owned
+      ? (cloth ? 'equip-cloth' : cue ? 'equip-cue' : 'equip')
+      : (cloth ? 'unlock-cloth' : cue ? 'unlock-cue' : 'unlock-champ');
+    const cost = basePrice > finalPrice ? `<del>${basePrice}</del> ${finalPrice}` : finalPrice;
+    const label = item.owned
+      ? 'Trang bị'
+      : item.rankReq
+      ? `Mở ở hạng ${esc(item.rankReq.tierName)} · ${item.rankReq.minRankPoints} RP`
+      : coins < finalPrice
+      ? `Thiếu ${finalPrice - coins} Xu`
+      : `Mở khóa · ${cost} Xu`;
+    const lockedDisabled = !item.owned && (Boolean(item.rankReq) || coins < finalPrice);
+    const note = cloth
+      ? `<p class="kit-cloth-note">${esc(CLOTHS[item.id as ClothId]?.tagline || '')}</p>`
+      : '';
+    return `<h3>${esc(item.name)}</h3>${note}
+      ${item.equipped ? `<span class="kit-current">${icon('check')} Đang dùng</span>` :
+        `<button class="gold" data-do="${action}" ${lockedDisabled ? 'disabled' : ''}>${label}</button>`}`;
+  }
+
+  private updateWardrobeSelection(id: string) {
+    this.pane.querySelectorAll<HTMLElement>('.kit-item').forEach(b =>
+      b.setAttribute('aria-pressed', String(b.dataset.id === id)));
+    this.pane.querySelector('.kit-selection')!.innerHTML = this.wardrobeAction();
+    icons();
+    this.refreshModels();
+  }
+
   private rankSeatFrameAttrs(rp?: number): { cls: string; style: string } {
     if (typeof rp !== 'number' || !Number.isFinite(rp)) return { cls: '', style: '' };
     const tier = getRankTier(rp);
@@ -1892,10 +2503,6 @@ export class MenuOverlay {
     const isRankTab = this.leaderboardTab === 'rank';
     const entries = isRankTab ? this.rankEntries : this.winsEntries;
     const me = isRankTab ? this.rankMe : this.winsMe;
-    const noteText = isRankTab
-      ? 'Chỉ tính điểm từ trận Ghép Rank hợp lệ — đấu AI, bạn bè hay phòng thường không cộng RP.'
-      : 'Xếp hạng theo tổng trận thắng, tổng trận đã đấu, tỷ lệ thắng và cơ cao nhất.';
-
     if (this.leaderboardLoading && entries.length === 0) {
       return '<div class="leaderboard-status">Đang tải bảng xếp hạng…</div>';
     }
@@ -1903,60 +2510,49 @@ export class MenuOverlay {
       return `<div class="leaderboard-status is-err">${esc(this.leaderboardError)}</div>`;
     }
     if (entries.length === 0) {
-      return `<p class="lb-policy-note">${noteText}</p><div class="leaderboard-status">Chưa có cơ thủ nào trên bảng xếp hạng này.</div>`;
+      return `<div class="leaderboard-status">Chưa có cơ thủ nào trên bảng xếp hạng này.</div>`;
     }
     const myId = this.profileMgr?.getProfile().id || '';
-    const renderRow = (e: LeaderboardEntry, pinnedMe = false) => {
+    const renderRow = (e: LeaderboardEntry) => {
+      const isMe = myId === e.id || me?.id === e.id;
       const tier = getRankTier(e.rankPoints);
-      const isMe = Boolean(myId && e.id === myId);
-      const champLabel = CHAMPIONS[e.selectedChampion]?.name || e.selectedChampion;
-      if (isRankTab) {
-        const rankTotal = e.rankWins + e.rankLosses;
-        const rankWr = rankTotal > 0 ? Math.round((e.rankWins / rankTotal) * 100) : 0;
-        const prog = getTierProgress(e.rankPoints);
-        const subLine =
-          rankTotal > 0
-            ? `${tier.name} · ${e.rankWins} thắng / ${e.rankLosses} thua · WR ${rankWr}%`
-            : `${tier.name} · Chưa đấu trận Rank`;
-        const rightMeta = prog.next ? `+${prog.remaining} RP → ${prog.next.name}` : 'Đỉnh Cao Thủ';
-        return `<div class="lb-row ${isMe ? 'is-me' : ''} ${pinnedMe ? 'is-pinned' : ''} ${e.rank <= 3 ? `is-top${e.rank}` : ''}">
-          <span class="lb-pos">${e.rank <= 3 ? icon('trophy') : `#${e.rank}`}</span>
-          ${renderRankBadgeSVG(tier, { size: 30, animated: e.rank <= 3 })}
-          <div class="lb-name">
-            <strong>${this.renderNameWithCrown(e.displayName, e.isAdmin)}</strong>
-            <small>${esc(subLine)}</small>
-          </div>
-          <div class="lb-rp">
-            <strong>${e.rankPoints} RP</strong>
-            <span>${esc(rightMeta)}</span>
-          </div>
-        </div>`;
-      }
-
-      const overallWr = e.matchesPlayed > 0 ? Math.round((e.wins / e.matchesPlayed) * 100) : 0;
-      const highRun = Math.max(0, Math.floor(Number(e.highRun) || 0));
-      const winSub = `${champLabel} · Tỷ lệ ${overallWr}%${highRun > 0 ? ` · Cơ cao ${highRun}` : ''}`;
-      return `<div class="lb-row is-wins-row ${isMe ? 'is-me' : ''} ${pinnedMe ? 'is-pinned' : ''} ${e.rank <= 3 ? `is-top${e.rank}` : ''}">
-        <span class="lb-pos">${e.rank <= 3 ? icon('trophy') : `#${e.rank}`}</span>
-        <span class="lb-champ-badge" title="${esc(champLabel)}">${esc(champLabel.slice(0, 2).toUpperCase())}</span>
-        <div class="lb-name">
-          <strong>${this.renderNameWithCrown(e.displayName, e.isAdmin)}</strong>
-          <small>${esc(winSub)}</small>
-        </div>
-        <div class="lb-rp is-wins-stat">
-          <strong>${e.wins} thắng</strong>
-          <span>${e.wins}/${e.matchesPlayed} trận</span>
-        </div>
-      </div>`;
+      const wins = isRankTab ? e.rankWins : e.wins;
+      const total = isRankTab ? e.rankWins + e.rankLosses : e.matchesPlayed;
+      const rate = total ? Math.round(wins / total * 100) + '%' : '—';
+      const identity = isRankTab ? tier.name : CHAMPIONS[e.selectedChampion]?.name || e.selectedChampion;
+      const progress = getTierProgress(e.rankPoints);
+      const detail = isRankTab && progress.next ? `Còn ${progress.remaining} RP để lên ${progress.next.name}` : '';
+      return `<tr class="lb-row ${isMe ? 'is-me' : ''}" ${isMe ? 'aria-current="true"' : ''} data-place="${e.rank}">
+        <td class="lb-pos">${e.rank}</td>
+        <th scope="row"><div class="lb-name">
+          ${isRankTab ? renderRankBadgeSVG(tier, { size: 32, animated: false }) : ''}
+          <span><strong title="${esc(e.displayName)}">${this.renderInspectablePlayer(e.displayName, e.id, e.isAdmin, 'lb-player-btn')}</strong><small>${esc(identity)}</small></span>
+          ${isMe ? '<em>Bạn</em>' : ''}
+        </div></th>
+        <td class="lb-detail">${esc(identity)}</td>
+        <td>${isRankTab ? wins : total}</td>
+        <td>${isRankTab ? e.rankLosses : Math.max(0, Math.floor(Number(e.highRun) || 0))}</td>
+        <td>${rate}</td>
+        <td class="lb-score" title="${detail}">${isRankTab ? e.rankPoints : wins}</td>
+      </tr>`;
     };
-    const inTop = Boolean(me && entries.some((e) => e.id === me.id));
-    return `
-      <p class="lb-policy-note">${noteText}</p>
-      <div class="lb-list">
-        ${entries.map((e) => renderRow(e, false)).join('')}
-      </div>
-      ${me && !inTop ? `<div class="lb-me-pin">${renderRow(me, true)}</div>` : ''}
-    `;
+    const pinned = me && !entries.some(e => e.id === me.id);
+    const progress = me && isRankTab ? getTierProgress(me.rankPoints) : null;
+    const note = progress?.next ? `Còn ${progress.remaining} RP để lên ${progress.next.name}` :
+      isRankTab ? 'Chỉ tính các trận đấu xếp hạng' : 'Cơ cao nhất trong một lượt đánh';
+    return `<div class="lb-list" tabindex="0" aria-label="Danh sách cơ thủ">
+      <table class="club-table lb-table">
+        <thead><tr><th scope="col">#</th><th scope="col">Cơ thủ</th>
+        <th scope="col" class="lb-detail">${isRankTab ? 'Bậc' : 'Nhân vật'}</th>
+        <th scope="col">${isRankTab ? 'Thắng' : 'Số trận'}</th>
+        <th scope="col">${isRankTab ? 'Thua' : 'Cơ cao'}</th>
+        <th scope="col">Tỉ lệ thắng</th>
+        <th scope="col">${isRankTab ? 'RP' : 'Thắng'}</th></tr></thead>
+        <tbody>${entries.map(renderRow).join('')}</tbody>
+        ${me && pinned ? `<tfoot>${renderRow(me)}</tfoot>` : ''}
+      </table>
+    </div>
+    <div class="lb-summary">${me ? `<strong>Hạng của bạn &nbsp; #${me.rank}</strong>` : ''}<span>${note}</span></div>`;
   }
 
   private async refreshLeaderboard() {
@@ -1985,7 +2581,7 @@ export class MenuOverlay {
 
   private openRankTiersDialog() {
     const rp = this.profileMgr?.getProfile().rankPoints ?? 0;
-    this.open('view', 'Hệ thống Bậc Rank', renderRankShowcaseHTML(rp), 'Đóng');
+    this.open('view', 'Các bậc hạng', renderRankShowcaseHTML(rp), '');
   }
 
   private openDuoInviteDialog() {
@@ -1997,6 +2593,7 @@ export class MenuOverlay {
              <strong>#${esc(code)}</strong>
              <button type="button" class="ghost-btn is-compact" data-do="rank-copy-code">${icon('copy')} Sao chép</button>
              <button type="button" class="ghost-btn is-compact" data-do="rank-invite-world">${icon('globe')} Mời thế giới</button>
+             <button type="button" class="ghost-btn is-compact" data-do="friends">${icon('users')} Mời bạn bè</button>
            </div>
          </div>`
       : '';
@@ -2008,6 +2605,426 @@ export class MenuOverlay {
        <input aria-label="Mã tổ đội" name="duoCode" placeholder="Nhập mã tổ đội (vd: D4A7K2)" maxlength="12">`,
       'Vào tổ đội'
     );
+  }
+
+  private formatLiveStatusBadge(live: PublicLiveStatus | undefined, lastSeenAt = 0): { html: string; canJoinCode: string; joinAsSpectator: boolean } {
+    if (!live || live.state === 'offline') {
+      return {
+        html: `<span class="live-tag is-off"><i class="live-dot"></i>Ngoại tuyến · ${esc(this.formatRelativeTime(lastSeenAt))}</span>`,
+        canJoinCode: '',
+        joinAsSpectator: false,
+      };
+    }
+    if (live.state === 'lobby') {
+      return {
+        html: `<span class="live-tag is-on"><i class="live-dot"></i>Đang ở sảnh</span>`,
+        canJoinCode: '',
+        joinAsSpectator: false,
+      };
+    }
+    if (live.room) {
+      const mLabel = modes[live.room.gameMode as GameMode] || live.room.gameMode;
+      const isPlaying = live.state === 'in_match' || live.room.status === 'playing';
+      const isFull = live.room.players >= live.room.maxPlayers;
+      return {
+        html: `<span class="live-tag ${isPlaying ? 'is-match' : 'is-room'}"><i class="live-dot"></i>${isPlaying ? 'Đang đấu' : 'Phòng chờ'} · ${esc(mLabel)} (${live.room.players}/${live.room.maxPlayers})</span>`,
+        canJoinCode: live.room.code,
+        joinAsSpectator: isPlaying || isFull,
+      };
+    }
+    return {
+      html: `<span class="live-tag ${live.state === 'in_match' ? 'is-match' : 'is-room'}"><i class="live-dot"></i>${live.state === 'in_match' ? 'Đang trong trận' : 'Đang ở bàn riêng'}</span>`,
+      canJoinCode: '',
+      joinAsSpectator: false,
+    };
+  }
+
+  async openPlayerCard(idOrHandle: string, force = false) {
+    const clean = idOrHandle.trim();
+    if (!clean || !this.profileMgr) return;
+    this.open(
+      'player-card-dialog',
+      'Hồ sơ cơ thủ',
+      `<div class="pcard-loading">Đang tải hồ sơ…</div>`,
+      ''
+    );
+    const res = await this.profileMgr.fetchPublicProfile(clean, force);
+    if (!this.dialog.open || !this.dialog.querySelector('form#player-card-dialog')) return;
+    if (!res.ok || !res.profile) {
+      this.open(
+        'player-card-dialog',
+        'Hồ sơ cơ thủ',
+        `<p class="pcard-empty">${esc(res.error || 'Không tìm thấy cơ thủ này.')}</p>`,
+        'Đóng'
+      );
+      return;
+    }
+    this.inspectedProfile = res.profile;
+    this.renderPlayerCardDialog(res.profile);
+  }
+
+  private renderPlayerCardDialog(p: PublicPlayerProfile) {
+    const tier = getRankTier(p.rankPoints);
+    const peakTier = getRankTier(Math.max(p.rankPoints, p.peakRankPoints || p.rankPoints));
+    const winRate = p.matchesPlayed > 0 ? `${Math.round((p.wins / p.matchesPlayed) * 100)}%` : '—';
+    const pool = p.modeStats?.pool ?? { matches: 0, wins: 0, highRun: 0 };
+    const caromSt = p.modeStats?.carom ?? { matches: 0, wins: 0, highRun: 0 };
+    const poolRate = pool.matches > 0 ? `${Math.round((pool.wins / pool.matches) * 100)}%` : '—';
+    const caromRate = caromSt.matches > 0 ? `${Math.round((caromSt.wins / caromSt.matches) * 100)}%` : '—';
+    const cueId = normalizeCueId(p.selectedCue);
+    const cueThumb = getCueCardThumbnailDataUrl(cueId);
+    const champInfo = CHAMPIONS[p.selectedChampion] ?? CHAMPIONS.braum;
+    const liveInfo = this.formatLiveStatusBadge(p.live, p.lastSeenAt);
+
+    let relationActions = '';
+    if (p.relation === 'self') {
+      relationActions = `<button type="button" class="ghost-btn is-compact" data-do="profile">${icon('pencil')} Sửa hồ sơ của tôi</button>`;
+    } else if (p.relation === 'blocked') {
+      relationActions = `<button type="button" class="ghost-btn is-compact" data-do="pcard-friend-act" data-id="unblock:${esc(p.id)}">${icon('unlock')} Bỏ chặn</button>`;
+    } else if (p.relation !== 'blocked_by') {
+      if (p.relation === 'friends') {
+        relationActions += `<span class="pcard-friend-chip">${icon('user-check')} Bạn bè</span>`;
+      } else if (p.relation === 'outgoing_pending') {
+        relationActions += `<button type="button" class="ghost-btn is-compact" data-do="pcard-friend-act" data-id="remove:${esc(p.id)}">Đã gửi lời mời · Hủy</button>`;
+      } else if (p.relation === 'incoming_pending') {
+        relationActions += `<button type="button" class="gold pcard-cta-btn" data-do="pcard-friend-act" data-id="accept:${esc(p.id)}">${icon('check')} Đồng ý kết bạn</button>`;
+      } else if (this.profileMgr?.isAuthenticated()) {
+        relationActions += `<button type="button" class="gold pcard-cta-btn" data-do="pcard-friend-act" data-id="request:${esc(p.id)}">${icon('user-plus')} Kết bạn</button>`;
+      }
+
+      if (this.room && !this.room.isRanked && !this.spectator && this.seats.length < this.room.maxPlayers && p.live.state !== 'offline') {
+        relationActions += `<button type="button" class="ghost-btn is-compact is-gold" data-do="pcard-invite-room" data-id="${esc(p.id)}">${icon('send')} Mời vào bàn</button>`;
+      } else if (this.page === 'ranked-stage' && this.rankQueueMode === '2v2' && this.rankParty && this.rankParty.members.length < 2 && p.live.state !== 'offline') {
+        relationActions += `<button type="button" class="ghost-btn is-compact is-gold" data-do="pcard-invite-duo" data-id="${esc(p.id)}">${icon('users')} Mời Duo 2v2</button>`;
+      } else if (liveInfo.canJoinCode && liveInfo.canJoinCode !== this.room?.code) {
+        relationActions += `<button type="button" class="ghost-btn is-compact is-gold" data-do="accept-invite" data-id="${esc(liveInfo.canJoinCode)}">${icon(liveInfo.joinAsSpectator ? 'eye' : 'arrow-up-right')} ${liveInfo.joinAsSpectator ? 'Vào xem' : 'Vào bàn'}</button>`;
+      }
+
+      if (p.relation === 'friends') {
+        relationActions += `<button type="button" class="ghost-btn is-compact" data-do="pcard-friend-act" data-id="remove:${esc(p.id)}" title="Hủy kết bạn">${icon('user-minus')}</button>`;
+      }
+      if (this.profileMgr?.isAuthenticated()) {
+        relationActions += `<button type="button" class="ghost-btn is-compact is-muted-danger" data-do="pcard-friend-act" data-id="block:${esc(p.id)}" title="Chặn người chơi">${icon('ban')}</button>`;
+      }
+    }
+
+    const recentRows = (p.recentMatches || []).slice(0, 5).map((m) => {
+      const mLabel = modes[m.mode] || m.mode;
+      const delta = m.isRanked && typeof m.rpDelta === 'number'
+        ? `<em class="${m.rpDelta >= 0 ? 'is-pos' : 'is-neg'}">${m.rpDelta >= 0 ? `+${m.rpDelta}` : m.rpDelta} RP</em>`
+        : `<em class="is-muted">${m.isRanked ? 'Rank' : 'Thường'}</em>`;
+      return `<div class="pcard-match-row ${m.won ? 'is-win' : 'is-loss'}">
+        <b class="pcard-match-res">${m.won ? 'Thắng' : 'Thua'}</b>
+        <span class="pcard-match-opp">vs ${esc(m.oppName || 'Đối thủ')}</span>
+        <span class="pcard-match-mode">${esc(mLabel)}</span>
+        ${delta}
+      </div>`;
+    }).join('');
+
+    const bodyHtml = `
+      <div class="pcard-shell">
+        <div class="pcard-hero">
+          <div class="pcard-crest">${renderRankBadgeSVG(tier, { size: 54, animated: false })}</div>
+          <div class="pcard-ident">
+            <div class="pcard-name-row">
+              <strong>${this.renderNameWithCrown(p.displayName, p.isAdmin)}</strong>
+              ${p.username ? `<button type="button" class="pcard-handle-btn" data-do="copy-pcard-handle" data-id="@${esc(p.username)}" title="Sao chép @${esc(p.username)}">@${esc(p.username)} ${icon('copy')}</button>` : ''}
+            </div>
+            ${liveInfo.html}
+            ${p.bio ? `<p class="pcard-bio">${esc(p.bio)}</p>` : ''}
+          </div>
+        </div>
+
+        <div class="pcard-loadout">
+          <div class="pcard-rank-line">
+            <span>Hạng hiện tại <b style="color:${tier.color}">${esc(tier.name)} · ${p.rankPoints} RP</b></span>
+            <small>Đỉnh mùa ${esc(peakTier.name)} (${Math.max(p.rankPoints, p.peakRankPoints || 0)} RP)</small>
+          </div>
+          <div class="pcard-kit-row">
+            <div class="pcard-kit-text">
+              <span>${esc(champInfo.name)} · <b>${esc(CUES[cueId].name)}</b></span>
+              <small>Sưu tập ${p.collection.champions}/${champions.length} nhân vật · ${p.collection.cues}/${CUE_IDS.length} cơ</small>
+            </div>
+            <img class="pcard-cue-thumb" src="${cueThumb}" alt="${esc(CUES[cueId].name)}">
+          </div>
+        </div>
+
+        <div class="profile-data-sheet">
+          <div class="profile-stats pcard-stats">
+          <div><strong>${p.matchesPlayed}</strong><span>Số ván</span></div>
+          <div><strong>${p.wins}</strong><span>Thắng</span></div>
+          <div><strong>${winRate}</strong><span>Tỷ lệ</span></div>
+          <div><strong>${p.highRun}</strong><span>Cơ cao</span></div>
+        </div>
+
+        <div class="profile-mode-split pcard-mode-split">
+          <div><span>Bi lỗ (8/9 bi)</span><strong>${pool.wins}T / ${pool.matches} ván · ${poolRate}</strong></div>
+          <div><span>Bi phăng (Líp/3C)</span><strong>${caromSt.wins}T / ${caromSt.matches} ván · ${caromRate}</strong></div>
+        </div>
+        </div>
+
+        ${recentRows ? `<div class="pcard-matches-wrap"><span class="pcard-sec-label">5 ván gần nhất</span><div class="pcard-matches">${recentRows}</div></div>` : ''}
+
+        <div class="pcard-actions">${relationActions}</div>
+      </div>
+    `;
+    this.open('player-card-dialog', 'Hồ sơ cơ thủ', bodyHtml, '');
+  }
+
+  openFriendsDialog(initialTab?: 'friends' | 'requests' | 'recent' | 'search') {
+    if (!this.profileMgr?.isAuthenticated()) {
+      this.showExitNotice('Vui lòng đăng nhập để dùng tính năng Bạn bè.');
+      return;
+    }
+    if (initialTab) {
+      this.friendsTab = initialTab;
+    } else if (this.pendingFriendCount > 0) {
+      this.friendsTab = 'requests';
+    }
+    this.renderFriendsDialog();
+    void this.refreshFriendsData(false);
+  }
+
+  private async refreshFriendsData(force = false) {
+    if (!this.profileMgr) return;
+    this.friendsLoading = true;
+    this.renderFriendsDialog();
+    const res = await this.profileMgr.fetchFriendsOverview(force);
+    this.friendsLoading = false;
+    if (res.ok && res.data) {
+      this.friendsOverview = res.data;
+      this.setPendingFriendCount(res.data.incoming.length);
+    }
+    if (this.dialog.open && this.dialog.querySelector('form#friends-dialog')) {
+      this.renderFriendsDialog();
+    }
+  }
+
+  private scheduleFriendSearch(raw: string) {
+    this.friendsSearchQuery = raw;
+    window.clearTimeout(this.friendsSearchTimer);
+    if (this.friendsSearchAbort) {
+      this.friendsSearchAbort.abort();
+      this.friendsSearchAbort = null;
+    }
+    const q = raw.trim();
+    if (q.replace(/^@/, '').length < 2) {
+      this.friendsSearchResults = [];
+      this.friendsSearchLoading = false;
+      this.renderFriendsResultsHost();
+      return;
+    }
+    this.friendsSearchLoading = true;
+    this.renderFriendsResultsHost();
+    this.friendsSearchTimer = window.setTimeout(async () => {
+      if (!this.profileMgr) return;
+      const ctrl = new AbortController();
+      this.friendsSearchAbort = ctrl;
+      const res = await this.profileMgr.searchPlayers(q, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      this.friendsSearchLoading = false;
+      if (res.ok) {
+        this.friendsSearchResults = res.results;
+      }
+      this.renderFriendsResultsHost();
+    }, 360);
+  }
+
+  private renderFriendsDialog() {
+    const ov = this.friendsOverview;
+    const fCount = ov?.friends.length ?? 0;
+    const reqCount = ov?.incoming.length ?? this.pendingFriendCount;
+    const recCount = ov?.recentOpponents.length ?? 0;
+    const myHandle = this.profileMgr?.getProfile().username
+      ? `@${this.profileMgr.getProfile().username}`
+      : '';
+
+    const activeRoomInviteBar =
+      this.room && !this.room.isRanked && !this.spectator && this.seats.length < this.room.maxPlayers
+        ? `<div class="friends-my-id">
+            <span>Bàn đang mở <strong>#${esc(this.room.code)}</strong> (${this.seats.length}/${this.room.maxPlayers})</span>
+            <button type="button" class="pcard-handle-btn" data-do="copy">${icon('copy')} Sao chép link</button>
+          </div>`
+        : myHandle
+        ? `<div class="friends-my-id">
+            <span>Định danh của bạn <strong>${esc(myHandle)}</strong></span>
+            <button type="button" class="pcard-handle-btn" data-do="copy-my-handle" data-id="${esc(myHandle)}">${icon('copy')} Sao chép</button>
+          </div>`
+        : '';
+
+    const searchInputHtml = this.friendsTab === 'search'
+      ? `<div class="friends-search-bar">
+          ${icon('search')}
+          <input name="friendSearch" value="${esc(this.friendsSearchQuery)}" placeholder="Tìm theo @ID hoặc tên cơ thủ…" maxlength="32" autocomplete="off">
+        </div>`
+      : '';
+
+    const body = `
+      <div class="friends-modal">
+        ${activeRoomInviteBar}
+        <div class="friends-tabs" role="tablist">
+          <button type="button" role="tab" data-do="friends-tab" data-id="friends" aria-selected="${this.friendsTab === 'friends'}">Bạn bè (${fCount})</button>
+          <button type="button" role="tab" data-do="friends-tab" data-id="requests" aria-selected="${this.friendsTab === 'requests'}">Lời mời${reqCount > 0 ? ` <b>(${reqCount})</b>` : ''}</button>
+          <button type="button" role="tab" data-do="friends-tab" data-id="recent" aria-selected="${this.friendsTab === 'recent'}">Gần đây (${recCount})</button>
+          <button type="button" role="tab" data-do="friends-tab" data-id="search" aria-selected="${this.friendsTab === 'search'}">Tìm ID</button>
+          <button type="button" class="friends-refresh-btn" data-do="friends-refresh" aria-label="Làm mới" title="Làm mới danh sách">${icon('refresh-cw')}</button>
+        </div>
+        ${searchInputHtml}
+        <div class="friends-list" data-friends-list>${this.buildFriendsTabListHtml()}</div>
+      </div>
+    `;
+    this.open('friends-dialog', 'Bạn bè & Kết nối', body, '');
+    if (this.friendsTab === 'search') {
+      const inp = this.dialog.querySelector<HTMLInputElement>('input[name="friendSearch"]');
+      if (inp) {
+        inp.focus();
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      }
+    }
+  }
+
+  private renderFriendsResultsHost() {
+    const host = this.dialog.querySelector<HTMLElement>('[data-friends-list]');
+    if (!host) return;
+    host.innerHTML = this.buildFriendsTabListHtml();
+    icons(host);
+  }
+
+  private buildFriendsTabListHtml(): string {
+    const ov = this.friendsOverview;
+    if (this.friendsTab === 'search') {
+      const q = this.friendsSearchQuery.trim().replace(/^@/, '');
+      if (q.length < 2) {
+        return `<p class="friends-empty">Nhập tối thiểu 2 ký tự @ID hoặc tên cơ thủ.</p>`;
+      }
+      if (this.friendsSearchLoading) {
+        return `<p class="friends-empty">Đang tìm cơ thủ…</p>`;
+      }
+      if (this.friendsSearchResults.length === 0) {
+        return `<p class="friends-empty">Không có kết quả.</p>`;
+      }
+      return this.friendsSearchResults
+        .map((r) => {
+          const tier = getRankTier(r.rankPoints);
+          let act = `<button type="button" class="gold friend-act-btn" data-do="pcard-friend-act" data-id="request:${esc(r.id)}">${icon('user-plus')} Kết bạn</button>`;
+          if (r.relation === 'friends') act = `<span class="pcard-friend-chip">Bạn bè</span>`;
+          else if (r.relation === 'outgoing_pending') act = `<button type="button" class="ghost-btn is-compact" data-do="pcard-friend-act" data-id="remove:${esc(r.id)}">Đã gửi · Hủy</button>`;
+          else if (r.relation === 'incoming_pending') act = `<button type="button" class="gold friend-act-btn" data-do="pcard-friend-act" data-id="accept:${esc(r.id)}">Đồng ý</button>`;
+          return `<div class="friend-row">
+            <div class="friend-main">
+              ${renderRankBadgeSVG(tier, { size: 30, animated: false })}
+              <div class="friend-text">
+                <strong>${this.renderInspectablePlayer(r.displayName, r.id, r.isAdmin)}</strong>
+                <small>${r.username ? `@${esc(r.username)} · ` : ''}${esc(tier.name)} (${r.rankPoints} RP)</small>
+              </div>
+            </div>
+            <div class="friend-actions">${act}</div>
+          </div>`;
+        })
+        .join('');
+    }
+
+    if (this.friendsLoading && !ov) {
+      return `<p class="friends-empty">Đang đồng bộ danh sách bạn bè…</p>`;
+    }
+
+    if (this.friendsTab === 'requests') {
+      const inc = ov?.incoming ?? [];
+      const out = ov?.outgoing ?? [];
+      if (inc.length === 0 && out.length === 0) {
+        return `<p class="friends-empty">Chưa có lời mời kết bạn.</p>`;
+      }
+      const incHtml = inc.map((f) => {
+        const tier = getRankTier(f.rankPoints);
+        return `<div class="friend-row">
+          <div class="friend-main">
+            ${renderRankBadgeSVG(tier, { size: 30, animated: false })}
+            <div class="friend-text">
+              <strong>${this.renderInspectablePlayer(f.displayName, f.id, f.isAdmin)}</strong>
+              <small>${f.username ? `@${esc(f.username)} · ` : ''}Muốn kết bạn với bạn</small>
+            </div>
+          </div>
+          <div class="friend-actions">
+            <button type="button" class="gold friend-act-btn" data-do="pcard-friend-act" data-id="accept:${esc(f.id)}">${icon('check')} Đồng ý</button>
+            <button type="button" class="ghost-btn is-compact" data-do="pcard-friend-act" data-id="remove:${esc(f.id)}">${icon('x')}</button>
+          </div>
+        </div>`;
+      }).join('');
+      const outHtml = out.length > 0
+        ? `<div class="friends-subhead">Đã gửi (${out.length})</div>` +
+          out.map((f) => {
+            const tier = getRankTier(f.rankPoints);
+            return `<div class="friend-row is-muted">
+              <div class="friend-main">
+                ${renderRankBadgeSVG(tier, { size: 28, animated: false })}
+                <div class="friend-text">
+                  <strong>${this.renderInspectablePlayer(f.displayName, f.id, f.isAdmin)}</strong>
+                  <small>${f.username ? `@${esc(f.username)} · ` : ''}Đang chờ phản hồi</small>
+                </div>
+              </div>
+              <div class="friend-actions">
+                <button type="button" class="ghost-btn is-compact" data-do="pcard-friend-act" data-id="remove:${esc(f.id)}">Thu hồi</button>
+              </div>
+            </div>`;
+          }).join('')
+        : '';
+      return incHtml + outHtml;
+    }
+
+    if (this.friendsTab === 'recent') {
+      const rec = ov?.recentOpponents ?? [];
+      if (rec.length === 0) {
+        return `<p class="friends-empty">Chưa có đối thủ online gần đây.</p>`;
+      }
+      return rec.map((r) => {
+        const tier = getRankTier(r.rankPoints);
+        const mLabel = modes[r.lastMode] || r.lastMode;
+        let act = `<button type="button" class="gold friend-act-btn" data-do="pcard-friend-act" data-id="request:${esc(r.id)}">${icon('user-plus')} Kết bạn</button>`;
+        if (r.relation === 'friends') act = `<span class="pcard-friend-chip">Bạn bè</span>`;
+        else if (r.relation === 'outgoing_pending') act = `<span class="pcard-friend-chip is-pending">Đã gửi</span>`;
+        else if (r.relation === 'incoming_pending') act = `<button type="button" class="gold friend-act-btn" data-do="pcard-friend-act" data-id="accept:${esc(r.id)}">Đồng ý</button>`;
+        return `<div class="friend-row">
+          <div class="friend-main">
+            ${renderRankBadgeSVG(tier, { size: 30, animated: false })}
+            <div class="friend-text">
+              <strong>${this.renderInspectablePlayer(r.displayName, r.id, r.isAdmin)}</strong>
+              <small>${r.lastWon ? 'Bạn thắng' : 'Bạn thua'} · ${esc(mLabel)} · ${esc(this.formatRelativeTime(r.lastTs))}</small>
+            </div>
+          </div>
+          <div class="friend-actions">${act}</div>
+        </div>`;
+      }).join('');
+    }
+
+    const list = ov?.friends ?? [];
+    if (list.length === 0) {
+      return `<p class="friends-empty">Chưa có bạn bè. Chọn tên cơ thủ bất kỳ hoặc tìm theo @ID.</p>`;
+    }
+    const canInviteRoom = Boolean(this.room && !this.room.isRanked && !this.spectator && this.seats.length < this.room.maxPlayers);
+    const canInviteDuo = Boolean(this.page === 'ranked-stage' && this.rankQueueMode === '2v2' && this.rankParty && this.rankParty.members.length < 2);
+
+    return list.map((f) => {
+      const tier = getRankTier(f.rankPoints);
+      const live = this.formatLiveStatusBadge(f.live, f.lastSeenAt ?? 0);
+      let quickBtn = `<button type="button" class="ghost-btn is-compact" data-do="inspect-player" data-id="${esc(f.id)}">Hồ sơ</button>`;
+      if (canInviteRoom && f.live.state !== 'offline') {
+        quickBtn = `<button type="button" class="gold friend-act-btn" data-do="pcard-invite-room" data-id="${esc(f.id)}">${icon('send')} Mời bàn</button>`;
+      } else if (canInviteDuo && f.live.state !== 'offline') {
+        quickBtn = `<button type="button" class="gold friend-act-btn" data-do="pcard-invite-duo" data-id="${esc(f.id)}">${icon('users')} Mời 2v2</button>`;
+      } else if (live.canJoinCode && live.canJoinCode !== this.room?.code) {
+        quickBtn = `<button type="button" class="ghost-btn is-compact is-gold" data-do="accept-invite" data-id="${esc(live.canJoinCode)}">${live.joinAsSpectator ? 'Vào xem' : 'Vào bàn'}</button>`;
+      }
+      return `<div class="friend-row ${f.live.state !== 'offline' ? 'is-online' : ''}">
+        <div class="friend-main">
+          ${renderRankBadgeSVG(tier, { size: 32, animated: false })}
+          <div class="friend-text">
+            <strong>${this.renderInspectablePlayer(f.displayName, f.id, f.isAdmin)}</strong>
+            ${live.html}
+          </div>
+        </div>
+        <div class="friend-actions">${quickBtn}</div>
+      </div>`;
+    }).join('');
   }
 
   private formatRankStageStatus(
@@ -2130,7 +3147,9 @@ export class MenuOverlay {
     }
   }
 
-  handleRankPartyEmote(slot: number, emote: string) {
+  handleRankPartyEmote(slot: number, emote: string, idleSinceMs?: number) {
+    const member = this.rankParty?.members[slot];
+    if (member && idleSinceMs) member.idleSinceMs = idleSinceMs;
     if (this.visible && this.page === 'ranked-stage' && slot >= 0) {
       this.preview.gesture(slot, emote as EmoteId);
     }
@@ -2189,17 +3208,24 @@ export class MenuOverlay {
       this.go('home');
     }
   }
+  private restoreCast() {
+    if (this.cast.parentElement === this.pane.parentElement) return;
+    this.pane.before(this.cast);
+    if (this.page === 'online') this.preview.hide();
+  }
   private open(id:string,title:string,body:string,submit:string) {
+    this.restoreCast();
     this.dialog.innerHTML=`<form id="${id}" class="controls" novalidate>
       <header><h2 id="panel-title">${title}</h2><button type="button" data-do="close" aria-label="Đóng">${icon('x')}</button></header>
       ${body}
       <p class="form-error" data-form-error role="alert" hidden></p>
-      <button class="gold">${submit}</button></form>`;
+      ${submit ? `<button class="gold">${submit}</button>` : ''}</form>`;
     icons();
     if (!this.dialog.open) this.dialog.showModal();
   }
   private settings(edit:boolean) {
     const cfg=this.room ?? this.config;
+    const chalkChecked = this.room ? this.room.chalkEnabled !== false : !this.config.autoChalk;
     this.open(edit?'edit':'create',edit?'Cài đặt bàn':'Tạo bàn',`
       ${edit?'':'<label>Tên bàn<input name="title" maxlength="42" value="Giao lưu"></label>'}
       <label>Loại bàn<select name="gameMode">${options(modes,cfg.gameMode)}</select></label>
@@ -2207,9 +3233,15 @@ export class MenuOverlay {
       <label>Số người<select name="capacity"></select></label>
       ${edit?'':'<label class="world-invite-opt"><span>Mời kênh thế giới</span><input name="inviteWorld" type="checkbox" checked></label>'}
       <details ${edit?'open':''}><summary>Tùy chỉnh</summary>${this.rules(cfg)}
+      <label>Cơ chế bôi lơ<input name="chalkEnabled" type="checkbox" ${chalkChecked?'checked':''}></label>
       ${edit?'':'<label>Phòng riêng<input name="private" type="checkbox"></label><label>Mật khẩu<input name="pass" type="password" maxlength="24" autocomplete="new-password"></label>'}
       </details>`,edit?'Lưu':'Tạo bàn');
     this.capacity(cfg.gameMode,this.room?.maxPlayers ?? 2);
+    if (!edit) {
+      this.dialog.append(this.cast);
+      this.preview.idleSmoking = true;
+      void this.preview.show([this.equipped]).catch(() => this.restoreCast());
+    }
   }
   private capacity(mode:GameMode,n:number) {
     const values=(carom(mode)?[1,2,3]:[2,3,4]).filter(i=>i>=this.seats.length);
@@ -2284,6 +3316,7 @@ export class MenuOverlay {
         maxPlayers: this.room.maxPlayers,
         assistLevel: this.room.assistLevel,
         targetScore: this.room.targetScore,
+        chalkEnabled: this.room.chalkEnabled !== false,
       });
     }
     if(input.name==='filter') {this.filter=input.value; this.rows();}
@@ -2324,6 +3357,107 @@ export class MenuOverlay {
         this.switchChatChannel(id === 'room' ? 'room' : 'world');
         break;
       case 'dismiss-invite':this.dismissWorldInvite(); break;
+      case 'accept-direct-invite':
+        this.dismissWorldInvite();
+        if (id) {
+          void this.join(id, '', undefined, false, true);
+        }
+        break;
+      case 'friends':
+        this.openFriendsDialog();
+        break;
+      case 'friends-tab':
+        if (id === 'friends' || id === 'requests' || id === 'recent' || id === 'search') {
+          this.friendsTab = id;
+          this.renderFriendsDialog();
+        }
+        break;
+      case 'friends-refresh':
+        void this.refreshFriendsData(true);
+        break;
+      case 'inspect-player':
+        if (id) void this.openPlayerCard(id);
+        break;
+      case 'copy-my-handle':
+      case 'copy-pcard-handle': {
+        if (!id) break;
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText(id).then(
+            () => this.showExitNotice(`Đã sao chép ${id}`),
+            () => this.showExitNotice(`ID: ${id}`)
+          );
+        } else {
+          this.showExitNotice(`ID: ${id}`);
+        }
+        break;
+      }
+      case 'pcard-friend-act': {
+        if (!this.profileMgr || this.inspectBusy) break;
+        const sep = id.indexOf(':');
+        if (sep <= 0) break;
+        const act = id.slice(0, sep) as 'request' | 'accept' | 'remove' | 'block' | 'unblock';
+        const targetUid = id.slice(sep + 1);
+        if (!targetUid) break;
+        this.inspectBusy = true;
+        void this.profileMgr
+          .friendAction(targetUid, act)
+          .then(async (res) => {
+            if (!res.ok) {
+              this.showExitNotice(res.error || 'Không thể thực hiện thao tác.');
+              return;
+            }
+            if (act === 'request') {
+              this.showExitNotice(res.relation === 'friends' ? 'Đã kết bạn' : 'Đã gửi lời mời kết bạn');
+            } else if (act === 'accept') {
+              this.setPendingFriendCount(Math.max(0, this.pendingFriendCount - 1));
+              this.showExitNotice('Đã chấp nhận lời mời kết bạn');
+            } else if (act === 'remove') {
+              this.showExitNotice('Đã cập nhật danh sách bạn bè');
+            } else if (act === 'block') {
+              this.showExitNotice('Đã chặn người chơi này');
+            } else if (act === 'unblock') {
+              this.showExitNotice('Đã bỏ chặn người chơi');
+            }
+            if (this.dialog.open && this.dialog.querySelector('form#player-card-dialog')) {
+              await this.openPlayerCard(targetUid, true);
+            } else if (this.dialog.open && this.dialog.querySelector('form#friends-dialog')) {
+              if (this.friendsTab === 'search' && this.friendsSearchQuery.trim().length >= 2) {
+                this.scheduleFriendSearch(this.friendsSearchQuery);
+              } else {
+                await this.refreshFriendsData(true);
+              }
+            }
+          })
+          .finally(() => {
+            this.inspectBusy = false;
+          });
+        break;
+      }
+      case 'pcard-invite-room': {
+        if (!id || !this.room || this.room.isRanked) break;
+        const res = this.cb.onSendFriendInvite?.({
+          targetUid: id,
+          kind: 'room',
+          code: this.room.code,
+        });
+        if (res && !res.ok && res.error) {
+          this.showExitNotice(res.error);
+        }
+        break;
+      }
+      case 'pcard-invite-duo': {
+        const code = this.rankParty?.code || '';
+        if (!id || !code) break;
+        const res = this.cb.onSendFriendInvite?.({
+          targetUid: id,
+          kind: 'duo',
+          code,
+        });
+        if (res && !res.ok && res.error) {
+          this.showExitNotice(res.error);
+        }
+        break;
+      }
       case 'accept-invite':
         this.dismissWorldInvite();
         if (id) {
@@ -2362,28 +3496,119 @@ export class MenuOverlay {
         }
         break;
       }
-      case 'wardrobe':this.selected=this.equipped; this.go('wardrobe'); break;
-      case 'try': {
-        this.selected=id as ChampionId;
-        this.pane.querySelectorAll<HTMLElement>('[data-do="try"]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.id===id)));
-        const choices = this.pane.querySelector('.choices');
-        const oldActionBtn = choices?.querySelector<HTMLButtonElement>(':scope > button.gold');
-        if (oldActionBtn) {
-          const unlocked = this.profileMgr ? this.profileMgr.hasUnlockedChampion(this.selected) : true;
-          const coins = this.profileMgr?.getProfile().coins ?? 100;
-          const price = CHAMPION_PRICES[this.selected] ?? 0;
-          const canAfford = coins >= price;
-          if (unlocked) {
-            oldActionBtn.dataset.do = 'equip';
-            oldActionBtn.disabled = false;
-            oldActionBtn.textContent = `Chọn ${CHAMPIONS[this.selected].name}`;
-          } else {
-            oldActionBtn.dataset.do = 'unlock-champ';
-            oldActionBtn.disabled = !canAfford;
-            oldActionBtn.innerHTML = this.formatUnlockButtonHTML(this.selected, coins);
+      case 'wardrobe':this.selected=this.equipped; this.selectedCue=this.equippedCue; this.selectedCloth=this.equippedCloth; this.go('wardrobe'); break;
+      case 'wardrobe-tab': {
+        const nextTab = id === 'cloth' ? 'cloth' : id === 'cue' ? 'cue' : 'champion';
+        if (this.wardrobeTab !== nextTab) {
+          this.wardrobeTab = nextTab;
+          if (this.page === 'wardrobe') {
+            this.pane.innerHTML = this.screen();
+            this.refreshModels();
+            icons();
           }
         }
-        this.refreshModels();
+        break;
+      }
+      case 'try-cloth': {
+        this.selectedCloth = normalizeClothId(id);
+        this.updateWardrobeSelection(this.selectedCloth);
+        break;
+      }
+      case 'unlock-cloth': {
+        if (!this.profileMgr) break;
+        const clothId = this.selectedCloth;
+        this.busy = true;
+        const btn = this.pane.querySelector<HTMLButtonElement>('[data-do="unlock-cloth"]');
+        if (btn) btn.disabled = true;
+        void this.profileMgr
+          .unlockCloth(clothId, true)
+          .then((res) => {
+            if (!res.ok) {
+              this.showExitNotice(res.error || 'Không thể mở khóa nỉ bàn.');
+            } else {
+              this.equippedCloth = clothId;
+              this.config.clothId = clothId;
+              save('cloth', clothId);
+              this.showExitNotice(`Đã mở khóa & trang bị ${CLOTHS[clothId].name}`);
+            }
+            if (this.page === 'wardrobe') {
+              this.pane.innerHTML = this.screen();
+              this.refreshModels();
+              icons();
+            }
+          })
+          .finally(() => {
+            this.busy = false;
+          });
+        break;
+      }
+      case 'equip-cloth': {
+        if (this.profileMgr && !this.profileMgr.hasUnlockedCloth(this.selectedCloth)) {
+          this.showExitNotice('Hãy dùng Xu để mở khóa mẫu nỉ bàn này trước.');
+          break;
+        }
+        this.equippedCloth = this.selectedCloth;
+        this.config.clothId = this.equippedCloth;
+        save('cloth', this.equippedCloth);
+        void this.profileMgr?.saveProfile({ selectedCloth: this.equippedCloth });
+        this.showExitNotice(`Đã trang bị ${CLOTHS[this.equippedCloth].name}`);
+        this.go('home');
+        break;
+      }
+      case 'try-cue': {
+        this.selectedCue = normalizeCueId(id);
+        this.updateWardrobeSelection(this.selectedCue);
+        break;
+      }
+      case 'unlock-cue': {
+        if (!this.profileMgr) break;
+        const cueId = this.selectedCue;
+        this.busy = true;
+        const btn = this.pane.querySelector<HTMLButtonElement>('[data-do="unlock-cue"]');
+        if (btn) btn.disabled = true;
+        void this.profileMgr
+          .unlockCue(cueId, true)
+          .then((res) => {
+            if (!res.ok) {
+              this.showExitNotice(res.error || 'Không thể mở khóa cơ bida.');
+            } else {
+              this.equippedCue = cueId;
+              this.config.p1Cue = cueId;
+              save('cue', cueId);
+              this.showExitNotice(`Đã mở khóa & trang bị ${CUES[cueId].name}`);
+            }
+            if (this.page === 'wardrobe') {
+              this.pane.innerHTML = this.screen();
+              this.refreshModels();
+              icons();
+            }
+          })
+          .finally(() => {
+            this.busy = false;
+          });
+        break;
+      }
+      case 'equip-cue': {
+        if (this.profileMgr && !this.profileMgr.hasUnlockedCue(this.selectedCue)) {
+          const rankReq = getCueRankRequirement(this.selectedCue);
+          this.showExitNotice(
+            rankReq
+              ? `Đạt Rank ${rankReq.tierName} (${rankReq.minRankPoints} RP) để mở khóa cây cơ này.`
+              : 'Hãy dùng Xu để mở khóa cây cơ này trước.'
+          );
+          break;
+        }
+        this.equippedCue = this.selectedCue;
+        this.config.p1Cue = this.equippedCue;
+        save('cue', this.equippedCue);
+        void this.profileMgr?.saveProfile({ selectedCue: this.equippedCue });
+        this.showExitNotice(`Đã trang bị ${CUES[this.equippedCue].name}`);
+        this.go('home');
+        break;
+      }
+      case 'try': {
+        this.selected=id as ChampionId;
+        this.updateWardrobeSelection(this.selected);
         break;
       }
       case 'unlock-champ': {
@@ -2532,9 +3757,109 @@ export class MenuOverlay {
       case 'admin':
         if (this.isStrictAdmin()) this.go('admin');
         break;
+      case 'admin-tab':
+        if (id === 'users' || id === 'shop' || id === 'rooms') {
+          this.adminTab = id;
+          const scroller = this.pane.querySelector<HTMLElement>('.admin-scroll');
+          if (scroller) scroller.scrollTop = 0;
+          this.renderAdminPanel();
+        }
+        break;
+      case 'admin-shop-preset': {
+        if (!this.isStrictAdmin()) break;
+        const pct = Math.max(0, Math.min(100, Math.round(Number(id) || 0)));
+        const draft = this.ensureAdminShopDraft();
+        for (const cid of champions) {
+          if (FREE_CHAMPIONS.includes(cid)) continue;
+          draft.champions[cid].discountPct = pct;
+          draft.champions[cid].finalPrice = computeFinalShopPrice(draft.champions[cid].basePrice, pct);
+        }
+        for (const cueId of CUE_IDS) {
+          if (FREE_CUES.includes(cueId) || getCueRankRequirement(cueId)) continue;
+          draft.cues[cueId].discountPct = pct;
+          draft.cues[cueId].finalPrice = computeFinalShopPrice(draft.cues[cueId].basePrice, pct);
+        }
+        for (const clothId of CLOTH_IDS) {
+          if (FREE_CLOTHS.includes(clothId)) continue;
+          draft.cloths[clothId].discountPct = pct;
+          draft.cloths[clothId].finalPrice = computeFinalShopPrice(draft.cloths[clothId].basePrice, pct);
+        }
+        this.adminShopDirty = true;
+        this.renderAdminShop();
+        break;
+      }
+      case 'admin-shop-reset': {
+        if (!this.isStrictAdmin()) break;
+        this.adminShopDraft = buildDefaultShopCatalog();
+        this.adminShopDirty = true;
+        this.renderAdminShop();
+        break;
+      }
+      case 'admin-shop-save': {
+        if (!this.isStrictAdmin() || !this.profileMgr) break;
+        const draft = this.ensureAdminShopDraft();
+        this.busy = true;
+        const saveBtn = this.pane.querySelector<HTMLButtonElement>('[data-do="admin-shop-save"]');
+        if (saveBtn) {
+          saveBtn.disabled = true;
+          saveBtn.textContent = 'Đang lưu…';
+        }
+        void this.profileMgr
+          .adminUpdateShopCatalog(draft)
+          .then((res) => {
+            if (res.ok && res.shopCatalog) {
+              this.adminShopDraft = normalizeShopCatalog(res.shopCatalog);
+              this.adminShopDirty = false;
+              if (this.adminOverview) this.adminOverview.shopCatalog = this.adminShopDraft;
+              this.showExitNotice('Đã lưu bảng giá và đồng bộ toàn máy chủ');
+              this.renderAdminPanel();
+            } else {
+              this.showExitNotice(res.error || 'Không thể lưu bảng giá.');
+              if (saveBtn) {
+                saveBtn.disabled = false;
+                saveBtn.textContent = 'Lưu thay đổi giá';
+              }
+            }
+          })
+          .finally(() => {
+            this.busy = false;
+          });
+        break;
+      }
       case 'admin-refresh':
+        this.adminShopDirty = false;
         void this.refreshAdminOverview();
         break;
+      case 'admin-toggle-discord': {
+        if (!this.isStrictAdmin() || !this.profileMgr) break;
+        const cur = this.adminOverview?.discordWebhook;
+        const nextEnabled = cur ? !cur.enabled : false;
+        this.busy = true;
+        const btn = this.pane.querySelector<HTMLButtonElement>('[data-admin-discord-btn]');
+        if (btn) btn.disabled = true;
+        void this.profileMgr
+          .adminSetDiscordWebhookEnabled(nextEnabled)
+          .then((res) => {
+            if (res.ok && res.discordWebhook) {
+              if (this.adminOverview) {
+                this.adminOverview.discordWebhook = res.discordWebhook;
+              }
+              this.showExitNotice(
+                res.discordWebhook.enabled
+                  ? 'Đã bật đẩy lời mời phòng về Discord'
+                  : 'Đã tạm tắt đẩy lời mời phòng về Discord'
+              );
+              this.renderAdminPanel();
+            } else {
+              this.showExitNotice(res.error || 'Không thể cập nhật Discord Webhook.');
+            }
+          })
+          .finally(() => {
+            this.busy = false;
+            if (btn) btn.disabled = false;
+          });
+        break;
+      }
       case 'admin-filter':
         if (id === 'all' || id === 'online' || id === 'inMatch' || id === 'banned') {
           this.adminFilter = id;
@@ -2618,36 +3943,6 @@ export class MenuOverlay {
           });
         break;
       }
-      case 'admin-purge-clones': {
-        if (!this.isStrictAdmin()) break;
-        this.openAdminPurgeDialog({
-          mode: 'zero_clones',
-          action: 'delete',
-          title: 'Dọn tài khoản rác 0 thắng',
-          desc: 'Xóa toàn bộ tài khoản clone có 0–1 ván, 0 trận thắng và 0 điểm Rank (trừ tài khoản Admin). Hành động không thể hoàn tác.',
-        });
-        break;
-      }
-      case 'admin-purge-prefix-del':
-      case 'admin-purge-prefix-reset': {
-        if (!this.isStrictAdmin()) break;
-        const pfx = this.adminPurgePrefix.trim().toLowerCase();
-        if (pfx.length < 2) {
-          this.showExitNotice('Nhập tiền tố tối thiểu 2 ký tự (ví dụ: rb0 hoặc rk0).');
-          break;
-        }
-        const isReset = action === 'admin-purge-prefix-reset';
-        this.openAdminPurgeDialog({
-          mode: 'prefix',
-          action: isReset ? 'reset_rank' : 'delete',
-          prefix: pfx,
-          title: isReset ? `Reset Rank theo tiền tố "${pfx}"` : `Xóa tài khoản theo tiền tố "${pfx}"`,
-          desc: isReset
-            ? `Đặt toàn bộ điểm Rank (RP), thắng/thua Rank về 0 cho các tài khoản có tên/hiển thị bắt đầu bằng "${pfx}".`
-            : `Xóa vĩnh viễn mọi tài khoản có tên/hiển thị bắt đầu bằng "${pfx}" (trừ Admin).`,
-        });
-        break;
-      }
       case 'admin-close-room': {
         if (!id || !this.isStrictAdmin()) break;
         this.busy = true;
@@ -2694,8 +3989,14 @@ export class MenuOverlay {
           this.nick=user.displayName;
           this.equipped=user.selectedChampion;
           this.selected=this.equipped;
+          this.equippedCue=normalizeCueId(user.selectedCue);
+          this.selectedCue=this.equippedCue;
+          this.equippedCloth=normalizeClothId(user.selectedCloth);
+          this.selectedCloth=this.equippedCloth;
           this.config.p1Name=this.nick;
           this.config.p1Champion=this.equipped;
+          this.config.p1Cue=this.equippedCue;
+          this.config.clothId=this.equippedCloth;
           this.authError = '';
           this.showExitNotice('Đã đăng xuất tài khoản');
           this.go('auth');
@@ -2715,7 +4016,7 @@ export class MenuOverlay {
       case 'create':this.settings(false);break;
       case 'rules':
         if (this.seat===0 && this.serverTable) this.settings(true);
-        else this.open('view','Luật bàn',`<p>${modes[this.room!.gameMode]} · ${this.room!.maxPlayers} chỗ · ${assists[this.room!.assistLevel]}${carom(this.room!.gameMode)?' · '+this.room!.targetScore+' điểm':''}</p>`,'Đóng');
+        else this.open('view','Luật bàn',`<p>${modes[this.room!.gameMode]} · ${this.room!.maxPlayers} chỗ · ${assists[this.room!.assistLevel]}${carom(this.room!.gameMode)?' · '+this.room!.targetScore+' điểm':''} · ${this.room!.isRanked || this.room!.chalkEnabled !== false ? 'Có bôi lơ' : 'Tắt bôi lơ'}</p>`,'Đóng');
         break;
       case 'code':this.open('join-code','Vào bằng mã','<input aria-label="Mã bàn" name="code" placeholder="Nhập mã bàn (vd: AB12CD)" maxlength="16">','Tiếp tục');break;
       case 'join':
@@ -3016,6 +4317,7 @@ export class MenuOverlay {
       }
       case 'profile': {
         const cleanNick = value('nick').replace(/[\r\n\t<>&"]/g, '').trim();
+        const cleanBio = value('bio').replace(/[\r\n\t<>&"]/g, '').trim().slice(0, 60);
         if (!cleanNick) {
           this.setFormError(form, 'Vui lòng nhập tên hiển thị trong game.', ['nick']);
           return;
@@ -3026,7 +4328,11 @@ export class MenuOverlay {
         this.busy = true;
         if (submitBtn) submitBtn.disabled = true;
         try {
-          const res = await this.profileMgr?.saveProfile({ displayName: this.nick, selectedChampion: this.equipped });
+          const res = await this.profileMgr?.saveProfile({
+            displayName: this.nick,
+            selectedChampion: this.equipped,
+            bio: cleanBio,
+          });
           this.showExitNotice(res?.synced ? 'Đã lưu hồ sơ lên máy chủ' : 'Đã lưu hồ sơ trên thiết bị');
           this.go('home');
         } finally {
@@ -3063,8 +4369,8 @@ export class MenuOverlay {
         const validScore = this.validateCaromScore(form, gameMode);
         if (validScore === null) return;
         const mapId = normalizeMapId(value('mapId') || this.config.mapId);
-        Object.assign(this.config,{gameMode,mapId,assistLevel,targetScore:validScore,aiDifficulty:value('level')||'medium',
-          p1Name:this.nick,p1Champion:this.equipped,p1RankPoints:this.profile.rankPoints,seats:undefined});
+        Object.assign(this.config,{gameMode,mapId,assistLevel,autoChalk:true,targetScore:validScore,aiDifficulty:value('level')||'medium',
+          p1Name:this.nick,p1Champion:this.equipped,p1Cue:this.equippedCue,p1RankPoints:this.profile.rankPoints,seats:undefined});
         await this.start();
         break;
       }
@@ -3158,9 +4464,11 @@ export class MenuOverlay {
         const validScore = this.validateCaromScore(form, gameMode);
         if (validScore === null) return;
         const mapId = normalizeMapId(value('mapId') || this.room?.mapId || this.config.mapId);
+        const chalkEnabled = data.has('chalkEnabled');
+        this.config.autoChalk = !chalkEnabled;
         this.dialog.close();
         this.cb.onPreviewMap?.(mapId);
-        this.cb.send({type:'table_settings',gameMode,mapId,maxPlayers,assistLevel,targetScore:validScore});
+        this.cb.send({type:'table_settings',gameMode,mapId,maxPlayers,assistLevel,targetScore:validScore,chalkEnabled});
         break;
       }
       case 'admin-edit': {
@@ -3334,14 +4642,19 @@ export class MenuOverlay {
           const mapId = normalizeMapId(value('mapId') || this.config.mapId);
           this.config.mapId = mapId;
           const shouldInviteWorld = data.has('inviteWorld') && maxPlayers >= 2;
+          const chalkEnabled = data.has('chalkEnabled');
+          this.config.autoChalk = !chalkEnabled;
           const room = await this.cb.onCreateOnlineRoom({
             gameMode,
             mapId,
             maxPlayers,
             assistLevel,
             targetScore: validScore,
+            chalkEnabled,
             hostName: this.nick,
             hostChampion: this.equipped,
+            hostCue: this.equippedCue,
+            hostCloth: this.equippedCloth,
             hostRankPoints: this.profile.rankPoints,
             roomName: cleanTitle,
             isPublic: !data.has('private'),
@@ -3389,14 +4702,19 @@ export class MenuOverlay {
         cfg.matchMode='practice'; cfg.seats=undefined;
         this.config=cfg;
       }
+      cfg.clothId = cfg.isRanked
+        ? DEFAULT_CLOTH_ID
+        : cfg.matchMode === 'online' && this.room
+        ? normalizeClothId(this.room.clothId)
+        : this.equippedCloth;
       await this.cb.onStartMatch(cfg);
     } catch { this.showExitNotice('Không thể bắt đầu. Hãy thử lại.'); }
     finally {this.busy=false; this.updateAction();}
   }
-  private async join(code:string,password='',activeForm?:HTMLFormElement,spectate=false): Promise<boolean> {
+  private async join(code:string,password='',activeForm?:HTMLFormElement,spectate=false,claimInviteGrant=false): Promise<boolean> {
     this.busy=true;
     try {
-      const res=await this.cb.onJoinOnlineRoom(code,password,spectate);
+      const res=await this.cb.onJoinOnlineRoom(code,password,spectate,claimInviteGrant);
       if (!res.ok || !res.room) {
         const errMsg = res.error || 'Không thể vào bàn.';
         const hasPassField = Boolean(activeForm?.querySelector('input[name="pass"]'));
@@ -3417,7 +4735,7 @@ export class MenuOverlay {
     } finally {this.busy=false;this.updateAction();}
   }
   private fallback(room:RoomListing,seat:number) {
-    const seats: Seat[] = [{name:room.hostName,champion:room.hostChampion,ready:true,rankPoints:seat===0?this.profile.rankPoints:undefined}];
+    const seats: Seat[] = [{name:room.hostName,champion:room.hostChampion,cue:seat===0?this.equippedCue:'classic',ready:true,rankPoints:seat===0?this.profile.rankPoints:undefined}];
     if (seat > 0) seats.push({...this.profile,ready:false});
     this.setTable({type:'table_state',seat,spectator:seat<0,room,seats},false);
   }
@@ -3430,10 +4748,14 @@ export class MenuOverlay {
     Object.assign(this.config,{matchMode:'online',gameMode:room.gameMode,assistLevel:room.assistLevel,
       targetScore:room.targetScore,roomName:room.name,seats,
       mapId:normalizeMapId(room.mapId),
+      clothId:room.isRanked ? DEFAULT_CLOTH_ID : normalizeClothId(room.clothId),
       isRanked:Boolean(room.isRanked),teamSize:room.teamSize === 2 ? 2 : 1,
+      autoChalk: room.isRanked ? false : room.chalkEnabled === false,
       p1Name:seats[0]?.name || room.hostName,p1Champion:seats[0]?.champion || room.hostChampion,
+      p1Cue:normalizeCueId(seats[0]?.cue),
       p1RankPoints:seats[0]?.rankPoints,
-      p2Name:seats[1]?.name || 'AI',p2Champion:seats[1]?.champion || 'ekko'});
+      p2Name:seats[1]?.name || 'AI',p2Champion:seats[1]?.champion || 'ekko',
+      p2Cue:normalizeCueId(seats[1]?.cue)});
     this.cb.onPreviewMap?.(normalizeMapId(room.mapId));
     if(!this.visible) return;
     if(this.page!=='room') this.go('room');
@@ -3453,7 +4775,11 @@ export class MenuOverlay {
     this.root.firstElementChild!.setAttribute('data-count',String(n));
     grid.innerHTML=Array.from({length:n},(_,i)=>{
       const s=this.seats[i];
-      if (!s) return `<div><button aria-label="Mời bạn" data-do="copy">${icon('plus')}</button></div>`;
+      if (!s) {
+        const plusAct = this.profileMgr?.isAuthenticated() ? 'friends' : 'copy';
+        const plusTitle = this.profileMgr?.isAuthenticated() ? 'Mời bạn bè hoặc sao chép link bàn' : 'Sao chép link mời bạn';
+        return `<div><button aria-label="${plusTitle}" title="${plusTitle}" data-do="${plusAct}">${icon('plus')}</button></div>`;
+      }
       const frame = this.rankSeatFrameAttrs(s.rankPoints);
       const teamTag = isTeam2v2
         ? `<small class="seat-team-tag ${i % 2 === 0 ? 'is-a' : 'is-b'}">${i % 2 === 0 ? 'Đội A' : 'Đội B'}</small>`
@@ -3463,24 +4789,30 @@ export class MenuOverlay {
         ? icon('check')
         : '';
       const rpTag = typeof s.rankPoints === 'number'
-        ? `<span class="seat-rank-mini">${renderRankBadgeSVG(s.rankPoints, { size: 18, animated: false })} ${getRankTier(s.rankPoints).name}</span>`
+        ? `<span class="seat-rank-mini">${renderRankBadgeSVG(s.rankPoints, { size: 18, animated: false })} <span>${getRankTier(s.rankPoints).name}</span></span>`
         : '';
-      return `<div><span class="${frame.cls}" style="${frame.style}">${teamTag}${this.renderNameWithCrown(s.name, s.isAdmin)}<em class="seat-voice-ind" data-voice-seat-ind="${i}" hidden>${icon('mic')}</em>${rpTag}</span></div>`;
+      const seatLabel = s.userId
+        ? this.renderInspectablePlayer(s.name, s.userId, s.isAdmin)
+        : this.renderNameWithCrown(s.name, s.isAdmin);
+      return `<div><span class="${frame.cls}" style="${frame.style}">${teamTag}<span class="seat-name" title="${esc(s.name)}">${seatLabel}</span><em class="seat-voice-ind" data-voice-seat-ind="${i}" hidden>${icon('mic')}</em>${rpTag}</span></div>`;
     }).join('');
     const specCount = this.spectators.length;
     const mapId = normalizeMapId(room.mapId);
     const mapLabel = MAP_LABELS[mapId];
+    const canPickMap = !isRanked && !this.spectator && this.seat === 0;
     this.pane.querySelector('.summary')!.textContent =
-      `${isRanked ? (isTeam2v2 ? 'RANK 2v2 · ' : 'RANK 1v1 · ') : ''}${modes[room.gameMode]} · ${mapLabel} · ${this.seats.length}/${n}${specCount > 0 ? ` · ${specCount} khán giả` : ''}`;
+      `${isRanked ? (isTeam2v2 ? 'RANK 2v2 · ' : 'RANK 1v1 · ') : ''}${modes[room.gameMode]}${canPickMap ? '' : ' · ' + mapLabel} · ${this.seats.length}/${n}`;
     const mapSel = this.pane.querySelector<HTMLSelectElement>('[data-room-map-select]');
     if (mapSel) {
-      mapSel.hidden = isRanked || this.spectator || this.seat !== 0;
+      mapSel.hidden = !canPickMap;
       if (mapSel.value !== mapId) mapSel.value = mapId;
     }
     const specStrip = this.pane.querySelector<HTMLElement>('.spectator-strip');
     if (specStrip) {
       if (specCount > 0) {
-        const names = this.spectators.map(s => this.renderNameWithCrown(s.name, s.isAdmin)).join(', ');
+        const names = this.spectators
+          .map((s) => (s.userId ? this.renderInspectablePlayer(s.name, s.userId, s.isAdmin) : this.renderNameWithCrown(s.name, s.isAdmin)))
+          .join(', ');
         specStrip.innerHTML = `${icon('eye')}<span>Khán giả (${specCount}): ${names}</span>`;
         specStrip.hidden = false;
       } else {
@@ -3502,7 +4834,7 @@ export class MenuOverlay {
     if (this.spectator) {
       play.hidden = true;
       play.disabled = true;
-      this.pane.querySelector('small')!.textContent =
+      this.pane.querySelector('footer > small')!.textContent =
         this.busy || !this.modelsReady
           ? 'Đang tải…'
           : 'Chế độ khán giả · Chờ chủ bàn bắt đầu trận đấu';
@@ -3522,7 +4854,7 @@ export class MenuOverlay {
         : !this.connected
         ? 'Đang kết nối máy chủ bàn…'
         : 'Đủ người · Tự động vào trận!';
-      this.pane.querySelector('small')!.textContent = statusText;
+      this.pane.querySelector('footer > small')!.textContent = statusText;
       if (this.seat === 0 && allReady && this.modelsReady && this.connected && !this.busy && !this.rankAutoStartTimer) {
         this.rankAutoStartTimer = window.setTimeout(() => {
           this.rankAutoStartTimer = 0;
@@ -3540,7 +4872,7 @@ export class MenuOverlay {
     play.textContent=this.seat>0?(this.seats[this.seat]?.ready?'Hủy sẵn sàng':'Sẵn sàng'):n===1?'Chơi':'Bắt đầu';
     const reason=this.busy||!this.modelsReady?'Đang tải…':n===1?'':this.seats.length<2?'Chờ người chơi':
       !this.connected?'Đang kết nối…':this.seat===0 && this.seats.some(s=>!s.ready)?'Chờ sẵn sàng':'';
-    this.pane.querySelector('small')!.textContent=reason;
+    this.pane.querySelector('footer > small')!.textContent=reason;
     play.disabled=!!reason;
     this.syncWorldChatBadge();
     icons();
@@ -3684,6 +5016,12 @@ export class MenuOverlay {
     this.root.firstElementChild?.removeAttribute('data-count');
     if(location.search.includes('room=')) history.replaceState(null,'',location.pathname);
   }
+  leaveFromMatch() {
+    this.visible = true;
+    this.root.hidden = false;
+    this.cb.onPresenceStateChange?.({ inMatch: false });
+    this.leave();
+  }
   leave() {
     const wasRanked = Boolean(this.room?.isRanked);
     if (this.seat === 0 && this.room?.code) {
@@ -3693,7 +5031,11 @@ export class MenuOverlay {
     }
     this.cb.onLeaveOnlineRoom();this.clearRoom();this.go(wasRanked ? 'ranked' : 'online');
   }
-  playGesture(seat:number,id:EmoteId) {
+  playGesture(seat:number,id:EmoteId, idleSinceMs?:number) {
+    if (idleSinceMs && this.seats[seat]) {
+      this.seats[seat].idleSinceMs = idleSinceMs;
+      if (seat === this.seat) return; // The sender already started locally.
+    }
     if (this.visible && this.page==='room' && this.seats[seat] && EMOTES.some(e=>e.id===id))
       this.preview.gesture(seat,id);
   }
@@ -3737,7 +5079,8 @@ export class MenuOverlay {
     const scroll=list.scrollTop;
     const rooms=this.rooms.filter(r=>(this.filter==='all'||r.gameMode===this.filter) &&
       (r.name+' '+r.hostName).toLowerCase().includes(this.search.toLowerCase()));
-    list.innerHTML=rooms.map(r=>{
+    const columns = '<div class="room-columns"><span>Tên bàn</span><span>Chủ bàn</span><span>Loại bàn</span><span>Người chơi</span><span>Trạng thái</span></div>';
+    list.innerHTML=(rooms.length ? columns : '') + rooms.map(r=>{
       const fullOrPlaying = r.status==='playing' || r.players>=r.maxPlayers;
       const specInfo = (r.spectators ?? 0) > 0 ? ` · ${r.spectators} xem` : '';
       const actionText = r.status==='playing' ? 'Đang đấu · Xem →' : r.players>=r.maxPlayers ? 'Đầy · Vào xem →' : 'Vào bàn →';

@@ -1,4 +1,4 @@
-import type { ChampionId } from './game';
+import type { ChampionId, ClothId, CueId } from './game';
 
 export type RankTierId = 'bronze' | 'silver' | 'gold' | 'platinum' | 'diamond' | 'master';
 
@@ -15,7 +15,7 @@ export interface RankTierDef {
 
 export const FREE_CHAMPIONS: readonly ChampionId[] = ['braum', 'ekko'];
 
-export const CHAMPION_SALE_DISCOUNT_PCT = 80;
+export const CHAMPION_SALE_DISCOUNT_PCT = 0;
 
 export const CHAMPION_ORIGINAL_PRICES: Record<ChampionId, number> = {
   braum: 0,
@@ -27,13 +27,178 @@ export const CHAMPION_ORIGINAL_PRICES: Record<ChampionId, number> = {
 };
 
 export const CHAMPION_PRICES: Record<ChampionId, number> = {
-  braum: 0,
-  ekko: 0,
-  nasus: Math.round((CHAMPION_ORIGINAL_PRICES.nasus * (100 - CHAMPION_SALE_DISCOUNT_PCT)) / 100),
-  masteryi: Math.round((CHAMPION_ORIGINAL_PRICES.masteryi * (100 - CHAMPION_SALE_DISCOUNT_PCT)) / 100),
-  naruto: Math.round((CHAMPION_ORIGINAL_PRICES.naruto * (100 - CHAMPION_SALE_DISCOUNT_PCT)) / 100),
-  spiderman: Math.round((CHAMPION_ORIGINAL_PRICES.spiderman * (100 - CHAMPION_SALE_DISCOUNT_PCT)) / 100),
+  ...CHAMPION_ORIGINAL_PRICES,
 };
+
+export const FREE_CUES: readonly CueId[] = ['classic'];
+
+export interface RankRewardRequirement {
+  minRankPoints: number;
+  tierId: RankTierId;
+  tierName: string;
+}
+
+export const RANK_REWARD_CUES: Partial<Record<CueId, RankRewardRequirement>> = {
+  silverbolt: { minRankPoints: 100, tierId: 'silver', tierName: 'Bạc' },
+  goldpearl: { minRankPoints: 250, tierId: 'gold', tierName: 'Vàng' },
+  platcrystal: { minRankPoints: 450, tierId: 'platinum', tierName: 'Bạch Kim' },
+  diamondice: { minRankPoints: 700, tierId: 'diamond', tierName: 'Kim Cương' },
+  mastercrimson: { minRankPoints: 1000, tierId: 'master', tierName: 'Cao Thủ' },
+};
+
+export function getCueRankRequirement(id: CueId): RankRewardRequirement | null {
+  return RANK_REWARD_CUES[id] ?? null;
+}
+
+export const CUE_ORIGINAL_PRICES: Record<CueId, number> = {
+  classic: 0,
+  pvc: 250,
+  bamboo: 350,
+  tube: 380,
+  ruler: 420,
+  mop: 450,
+  katana: 750,
+  carbon: 900,
+  silverbolt: 0,
+  goldpearl: 0,
+  platcrystal: 0,
+  diamondice: 0,
+  mastercrimson: 0,
+};
+
+export const CUE_PRICES: Record<CueId, number> = {
+  ...CUE_ORIGINAL_PRICES,
+};
+
+export const FREE_CLOTHS: readonly ClothId[] = ['navy'];
+
+export const CLOTH_ORIGINAL_PRICES: Record<ClothId, number> = {
+  navy: 0,
+  emerald: 220,
+  slate: 280,
+  burgundy: 340,
+  camel: 360,
+  charcoal: 420,
+  royalpurple: 460,
+  gitro_navy: 580,
+  gitro_wine: 680,
+  gitro_obsidian: 850,
+};
+
+export const CLOTH_PRICES: Record<ClothId, number> = {
+  ...CLOTH_ORIGINAL_PRICES,
+};
+
+export interface ShopItemPricing {
+  basePrice: number;
+  discountPct: number;
+  finalPrice: number;
+}
+
+export interface ShopCatalogConfig {
+  champions: Record<ChampionId, ShopItemPricing>;
+  cues: Record<CueId, ShopItemPricing>;
+  cloths: Record<ClothId, ShopItemPricing>;
+  updatedAt: number;
+}
+
+export function computeFinalShopPrice(basePrice: number, discountPct: number): number {
+  const base = Math.max(0, Math.min(500_000, Math.round(Number(basePrice) || 0)));
+  if (base <= 0) return 0;
+  const pct = Math.max(0, Math.min(100, Math.round(Number(discountPct) || 0)));
+  return Math.max(0, Math.round((base * (100 - pct)) / 100));
+}
+
+export function buildDefaultShopCatalog(): ShopCatalogConfig {
+  const champions = {} as Record<ChampionId, ShopItemPricing>;
+  for (const [id, base] of Object.entries(CHAMPION_ORIGINAL_PRICES) as Array<[ChampionId, number]>) {
+    champions[id] = { basePrice: base, discountPct: 0, finalPrice: base };
+  }
+  const cues = {} as Record<CueId, ShopItemPricing>;
+  for (const [id, base] of Object.entries(CUE_ORIGINAL_PRICES) as Array<[CueId, number]>) {
+    cues[id] = { basePrice: base, discountPct: 0, finalPrice: base };
+  }
+  const cloths = {} as Record<ClothId, ShopItemPricing>;
+  for (const [id, base] of Object.entries(CLOTH_ORIGINAL_PRICES) as Array<[ClothId, number]>) {
+    cloths[id] = { basePrice: base, discountPct: 0, finalPrice: base };
+  }
+  return { champions, cues, cloths, updatedAt: 0 };
+}
+
+export function normalizeShopCatalog(raw: unknown): ShopCatalogConfig {
+  const fallback = buildDefaultShopCatalog();
+  if (!raw || typeof raw !== 'object') return fallback;
+  const src = raw as Record<string, unknown>;
+  const rawChamps = (src.champions && typeof src.champions === 'object' ? src.champions : {}) as Record<string, unknown>;
+  const rawCues = (src.cues && typeof src.cues === 'object' ? src.cues : {}) as Record<string, unknown>;
+  const rawCloths = (src.cloths && typeof src.cloths === 'object' ? src.cloths : {}) as Record<string, unknown>;
+
+  for (const id of Object.keys(CHAMPION_ORIGINAL_PRICES) as ChampionId[]) {
+    if (FREE_CHAMPIONS.includes(id)) {
+      fallback.champions[id] = { basePrice: 0, discountPct: 0, finalPrice: 0 };
+      continue;
+    }
+    const entry = rawChamps[id] as Record<string, unknown> | undefined;
+    const base =
+      entry && Number.isFinite(Number(entry.basePrice))
+        ? Math.max(0, Math.min(500_000, Math.round(Number(entry.basePrice))))
+        : CHAMPION_ORIGINAL_PRICES[id];
+    const discountPct =
+      entry && Number.isFinite(Number(entry.discountPct))
+        ? Math.max(0, Math.min(100, Math.round(Number(entry.discountPct))))
+        : 0;
+    fallback.champions[id] = {
+      basePrice: base,
+      discountPct,
+      finalPrice: computeFinalShopPrice(base, discountPct),
+    };
+  }
+
+  for (const id of Object.keys(CUE_ORIGINAL_PRICES) as CueId[]) {
+    if (FREE_CUES.includes(id) || getCueRankRequirement(id)) {
+      fallback.cues[id] = { basePrice: 0, discountPct: 0, finalPrice: 0 };
+      continue;
+    }
+    const entry = rawCues[id] as Record<string, unknown> | undefined;
+    const base =
+      entry && Number.isFinite(Number(entry.basePrice))
+        ? Math.max(0, Math.min(500_000, Math.round(Number(entry.basePrice))))
+        : CUE_ORIGINAL_PRICES[id];
+    const discountPct =
+      entry && Number.isFinite(Number(entry.discountPct))
+        ? Math.max(0, Math.min(100, Math.round(Number(entry.discountPct))))
+        : 0;
+    fallback.cues[id] = {
+      basePrice: base,
+      discountPct,
+      finalPrice: computeFinalShopPrice(base, discountPct),
+    };
+  }
+
+  for (const id of Object.keys(CLOTH_ORIGINAL_PRICES) as ClothId[]) {
+    if (FREE_CLOTHS.includes(id)) {
+      fallback.cloths[id] = { basePrice: 0, discountPct: 0, finalPrice: 0 };
+      continue;
+    }
+    const entry = rawCloths[id] as Record<string, unknown> | undefined;
+    const base =
+      entry && Number.isFinite(Number(entry.basePrice))
+        ? Math.max(0, Math.min(500_000, Math.round(Number(entry.basePrice))))
+        : CLOTH_ORIGINAL_PRICES[id];
+    const discountPct =
+      entry && Number.isFinite(Number(entry.discountPct))
+        ? Math.max(0, Math.min(100, Math.round(Number(entry.discountPct))))
+        : 0;
+    fallback.cloths[id] = {
+      basePrice: base,
+      discountPct,
+      finalPrice: computeFinalShopPrice(base, discountPct),
+    };
+  }
+
+  fallback.updatedAt = Number.isFinite(Number(src.updatedAt)) ? Math.max(0, Math.floor(Number(src.updatedAt))) : 0;
+  return fallback;
+}
 
 export const RANK_TIERS: readonly RankTierDef[] = [
   { id: 'bronze', name: 'Đồng', min: 0, max: 99, win: 25, loss: 0, color: '#d98348', glow: 'rgba(217, 131, 72, 0.42)' },

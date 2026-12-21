@@ -23,10 +23,11 @@ import {
   X,
   createIcons,
 } from 'lucide';
+import { TOURNAMENT_POOL_BALL_COLORS } from '../assets/ProceduralCueAndBalls';
 import type { UiClickVariant } from '../audio/SoundEngine';
 import type { PlayerController } from '../controls/PlayerController';
 import type { VoiceSnapshot } from '../network/VoiceManager';
-import { getActiveCueBallId } from '../rules/GameRules';
+import { INITIAL_CHALK_CHARGES, getActiveCueBallId, isChalkMechanismEnabled } from '../rules/GameRules';
 import { EMOTES, type BallState, type EmoteId, type MatchState, type PlayerProfile } from '../types/game';
 import { getTierProgress, type MatchRewardSummary } from '../types/rank';
 import { renderRankBadgeSVG } from './RankBadges';
@@ -40,23 +41,7 @@ const EMOTE_ICONS: Record<EmoteId, string> = {
   shrug: 'meh',
 };
 
-const POOL_BALL_COLORS: Record<number, string> = {
-  1: '#eab308',
-  2: '#2563eb',
-  3: '#dc2626',
-  4: '#7c3aed',
-  5: '#ea580c',
-  6: '#16a34a',
-  7: '#7f1d1d',
-  8: '#18181b',
-  9: '#eab308',
-  10: '#2563eb',
-  11: '#dc2626',
-  12: '#7c3aed',
-  13: '#ea580c',
-  14: '#16a34a',
-  15: '#7f1d1d',
-};
+const POOL_BALL_COLORS: Record<number, string> = TOURNAMENT_POOL_BALL_COLORS;
 
 const SHOT_CLOCK_MAX_SEC = 45;
 const QUICK_CHAT_PRESETS = [
@@ -123,6 +108,7 @@ export interface GameHUDCallbacks {
   onSetVoicePeerVolume?: (seatIndex: number, volume01: number) => void;
   onToggleVoicePeerMuted?: (seatIndex: number) => void;
   onUnlockVoiceAudio?: () => void;
+  onQuickAddFriend?: (targetUid: string) => Promise<{ ok: boolean; relation?: string; error?: string }>;
 }
 
 export class GameHUD {
@@ -163,6 +149,8 @@ export class GameHUD {
   private chatFadeHideTimer: number | null = null;
   private chatDraft = '';
   private isSpectator = false;
+  private localUserId = '';
+  private quickFriendStates = new Map<string, 'sent' | 'friends'>();
   private spectatorCount = 0;
   private netModal: HudNetModalState | null = null;
   private netModalEl: HTMLElement | null = null;
@@ -206,7 +194,26 @@ export class GameHUD {
       this.sofaPromptEl.blur();
       this.cb.onToggleSit?.();
     });
-    this.root.append(this.hudShellEl, this.chatHostEl, this.sofaPromptEl);
+    this.chalkPromptEl = document.createElement('button');
+    this.chalkPromptEl.type = 'button';
+    this.chalkPromptEl.id = 'hud-chalk-btn';
+    this.chalkPromptEl.className = 'hud-chalk-prompt hud-interactive hidden';
+    this.chalkPromptEl.setAttribute('aria-label', 'Bôi lơ đầu cơ');
+    this.chalkPromptEl.title = 'Bôi lơ';
+    this.chalkPromptEl.hidden = true;
+    this.chalkPromptEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.chalkPromptEl.blur();
+      this.setChalkPrompt(false);
+      this.cb.onChalk();
+    });
+    this.chalkSpinEl = document.createElement('div');
+    this.chalkSpinEl.id = 'hud-chalk-spin';
+    this.chalkSpinEl.className = 'hud-chalk-spin hidden';
+    this.chalkSpinEl.setAttribute('aria-hidden', 'true');
+    this.chalkSpinEl.hidden = true;
+    this.chalkSpinEl.innerHTML = this.chalkCubeSvgHTML();
+    this.root.append(this.hudShellEl, this.chatHostEl, this.sofaPromptEl, this.chalkPromptEl, this.chalkSpinEl);
     try {
       const savedBgm = localStorage.getItem('bida3d_bgm_vol_pct');
       if (savedBgm !== null && Number.isFinite(Number(savedBgm))) {
@@ -394,6 +401,10 @@ export class GameHUD {
     // Visual guide toggle button removed per minimalist HUD specification
   }
 
+  setLocalUserId(uid: string) {
+    this.localUserId = uid || '';
+  }
+
   setSofaPrompt(mode: 'none' | 'sit' | 'stand') {
     if (this.sofaPromptMode === mode) return;
     this.sofaPromptMode = mode;
@@ -405,6 +416,67 @@ export class GameHUD {
     this.sofaPromptEl.textContent = mode === 'sit' ? `Ngồi sofa${hint}` : `Đứng dậy${hint}`;
     this.sofaPromptEl.classList.toggle('is-seated', mode === 'stand');
     this.sofaPromptEl.hidden = false;
+  }
+
+  private chalkPromptVisible = false;
+  private chalkPromptEl!: HTMLButtonElement;
+  private chalkSpinEl!: HTMLElement;
+  private chalkSpinHideTimer: number | null = null;
+
+  private chalkCubeSvgHTML(): string {
+    return `<svg class="hud-chalk-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M12 3 4 7.2v9.6L12 21l8-4.2V7.2L12 3Z"/>
+      <path d="M4 7.2 12 11.4l8-4.2"/>
+      <path d="M12 11.4V21"/>
+      <ellipse cx="12" cy="7.2" rx="2.7" ry="1.35"/>
+    </svg>`;
+  }
+
+  setChalkPrompt(visible: boolean) {
+    if (this.chalkPromptVisible === visible) return;
+    this.chalkPromptVisible = visible;
+    if (!visible) {
+      this.chalkPromptEl.hidden = true;
+      this.chalkPromptEl.classList.add('hidden');
+      return;
+    }
+    const kbd = this.ctrl.isDesktop ? '<kbd>E</kbd>' : '';
+    this.chalkPromptEl.innerHTML = `${this.chalkCubeSvgHTML()}<span>Bôi lơ</span>${kbd}`;
+    this.chalkPromptEl.hidden = false;
+    this.chalkPromptEl.classList.remove('hidden');
+  }
+
+  triggerChalkSpinFeedback() {
+    this.setChalkPrompt(false);
+    if (this.chalkSpinHideTimer !== null) {
+      window.clearTimeout(this.chalkSpinHideTimer);
+      this.chalkSpinHideTimer = null;
+    }
+    this.chalkSpinEl.hidden = false;
+    this.chalkSpinEl.classList.remove('hidden');
+    this.chalkSpinEl.classList.remove('is-spinning');
+    void this.chalkSpinEl.offsetWidth;
+    this.chalkSpinEl.classList.add('is-spinning');
+    this.chalkSpinHideTimer = window.setTimeout(() => {
+      this.chalkSpinHideTimer = null;
+      this.chalkSpinEl.classList.remove('is-spinning');
+      this.chalkSpinEl.classList.add('hidden');
+      this.chalkSpinEl.hidden = true;
+    }, 860);
+  }
+
+  private renderPlayerChalkMini(state: MatchState, playerIndex: number): string {
+    if (!isChalkMechanismEnabled(state)) return '';
+    if (this.isSpectator || playerIndex !== this.localPlayerIndex) return '';
+    const charges = Math.max(
+      0,
+      Math.floor(state.players[playerIndex]?.chalkCharges ?? INITIAL_CHALK_CHARGES)
+    );
+    const empty = charges <= 0;
+    const title = empty
+      ? 'Hết lơ — Đi lại gần viên lơ trên thành băng để bôi'
+      : `Còn ${charges} lượt lơ an toàn`;
+    return `<span class="hud-chalk-mini ${empty ? 'is-empty' : ''}" title="${title}" aria-label="${title}">${this.chalkCubeSvgHTML()}<b>${charges}</b></span>`;
   }
 
   setNetWarning(msg: string) {
@@ -596,9 +668,9 @@ export class GameHUD {
       ? 'Chế độ khán giả · Chỉ nghe tiếng người chơi trong bàn'
       : 'Chỉnh âm lượng hoặc tắt mic riêng từng người (chỉ trên máy bạn)';
     return `<div id="hud-voice-backdrop" class="hud-settings-backdrop hud-interactive" role="dialog" aria-modal="true" aria-label="Âm thanh mic bàn chơi">
-      <div class="hud-settings-card hud-voice-card">
+      <div class="hud-settings-dialog hud-voice-card">
         <div class="hud-settings-head">
-          <h3>Âm thanh bàn chơi</h3>
+          <h3 class="hud-settings-title">Âm thanh bàn chơi</h3>
           <button type="button" id="hud-voice-close" class="hud-settings-close" aria-label="Đóng">
             <i data-lucide="x" aria-hidden="true"></i>
           </button>
@@ -1053,7 +1125,7 @@ export class GameHUD {
     const pctEl = barEl.querySelector('#hud-charge-pct') as HTMLElement | null;
     if (pctEl) pctEl.textContent = charging ? `${pct}%` : '';
     const hintEl = barEl.querySelector('#hud-charge-label') as HTMLElement | null;
-    if (hintEl) hintEl.textContent = charging ? 'THẢ TAY ĐỂ ĐÁNH' : 'NHẤN GIỮ NẠP LỰC';
+    if (hintEl) hintEl.textContent = charging ? 'Thả để đánh' : 'Giữ để nạp lực';
   }
 
   private renderMiniPoolBall(id: number): string {
@@ -1102,11 +1174,13 @@ export class GameHUD {
     // 1. Carom 3-Cushion & Libre: show current score + player's cue ball color
     if (mode === 'carom3c' || mode === 'libre') {
       const cueMeta = this.getCaromCueBallClass(state, player.index);
+      const chalkMini = this.renderPlayerChalkMini(state, player.index);
       return `
         <div class="hud-player-card ${isActive ? 'is-active' : ''}">
           <div class="hud-player-top">
             <span class="hud-ball-dot ${cueMeta.cls}" title="${cueMeta.label}" aria-label="${cueMeta.label}"></span>
             ${nameHtml}
+            ${chalkMini}
             <span class="hud-score">${player.score}</span>
           </div>
         </div>
@@ -1163,6 +1237,7 @@ export class GameHUD {
         <div class="hud-player-card is-pool ${isActive ? 'is-active' : ''}">
           <div class="hud-player-head">
             ${nameHtml}
+            ${this.renderPlayerChalkMini(state, player.index)}
             ${groupBadge}
           </div>
           <div class="hud-player-balls" aria-label="Bi nhóm của ${player.name} đã vào lỗ">
@@ -1190,6 +1265,7 @@ export class GameHUD {
       <div class="hud-player-card is-pool ${isActive ? 'is-active' : ''}">
         <div class="hud-player-head">
           ${nameHtml}
+          ${this.renderPlayerChalkMini(state, player.index)}
         </div>
         <div class="hud-player-balls" aria-label="Bi do ${player.name} đánh vào lỗ">
           ${
@@ -1270,10 +1346,13 @@ export class GameHUD {
                 : grp === 'stripe'
                 ? '<span class="hud-group-tag">Sọc</span>'
                 : '';
+            const localMember = members.find((m) => !this.isSpectator && m.index === this.localPlayerIndex);
+            const teamChalkMini = localMember ? this.renderPlayerChalkMini(state, localMember.index) : '';
             return `${teamIdx > 0 ? '<span class="hud-score-div" aria-hidden="true"></span>' : ''}
               <div class="hud-player-card is-pool is-team2v2 ${isActive ? 'is-active' : ''}">
                 <div class="hud-player-head">
                   <span class="hud-player-name"><span class="hud-team-badge is-t${teamIdx}">${label}</span><span class="hud-team-names">${namesLine}</span></span>
+                  ${teamChalkMini}
                   ${groupBadge}
                 </div>
                 <div class="hud-player-balls">
@@ -1337,7 +1416,7 @@ export class GameHUD {
             canLocalAct && state.ballInHand && !isWalk && !state.gameOver
               ? `<div class="hud-place-pill" role="status">${
                   this.ctrl.isDesktop
-                    ? 'Kéo bi trắng · Chốt bi (C) để về ngắm chuột hoặc đánh ngay'
+                    ? 'Kéo bi trắng · Nhấn C để chốt'
                     : 'Kéo bi trắng · Chạm ngoài xoay góc'
                 }</div>`
               : ''
@@ -1432,8 +1511,8 @@ export class GameHUD {
             : `<aside class="hud-pc-hints" aria-label="Phím tắt máy tính">
                  ${
                    canLocalAct && state.ballInHand && !isWalk
-                     ? `<div class="hud-pc-hint-row"><kbd>Chuột</kbd><span>Kéo bi · Kéo trống xoay</span></div>
-                        <div class="hud-pc-hint-row"><kbd>C</kbd><span>Chốt bi · Về ngắm chuột</span></div>
+                     ? `<div class="hud-pc-hint-row"><kbd>Chuột</kbd><span>Kéo bi hoặc xoay góc</span></div>
+                        <div class="hud-pc-hint-row"><kbd>C</kbd><span>Chốt vị trí bi</span></div>
                         <div class="hud-pc-hint-row"><kbd>B</kbd><span>${
                           this.ctrl.placementTopView ? 'Góc ngắm 3D' : 'Góc trên bàn'
                         }</span></div>`
@@ -1529,7 +1608,7 @@ export class GameHUD {
               ? canLocalAct && !state.gameOver
                 ? `<button type="button" id="hud-enter-aim" class="hud-shoot-btn">
                      <i data-lucide="crosshair" aria-hidden="true"></i>
-                     <span>NGẮM<span class="hide-kbd"> (F)</span></span>
+                     <span>Ngắm cơ<span class="hide-kbd"> (F)</span></span>
                    </button>`
                 : ''
               : canLocalAct && !state.gameOver
@@ -1543,6 +1622,7 @@ export class GameHUD {
                      <span class="cue-axis-h" aria-hidden="true"></span>
                      <span class="cue-axis-v" aria-hidden="true"></span>
                      <div class="cue-tip-dot" id="cue-tip-dot" style="left:${tipPctX}%;top:${tipPctY}%;"></div>
+
                    </div>
 
                    <button
@@ -1554,7 +1634,7 @@ export class GameHUD {
                      <span id="hud-charge-fill" class="hud-charge-fill" style="width:${chargePct}%;"></span>
                      <span class="hud-charge-content">
                        <span id="hud-charge-label" class="hud-charge-label">${
-                         isCharging ? 'THẢ TAY ĐỂ ĐÁNH' : 'NHẤN GIỮ NẠP LỰC'
+                         isCharging ? 'Thả để đánh' : 'Giữ để nạp lực'
                        }</span>
                        <span id="hud-charge-pct" class="hud-charge-pct">${isCharging ? `${chargePct}%` : ''}</span>
                      </span>
@@ -1761,10 +1841,23 @@ export class GameHUD {
               const scoreRowsHtml = isPractice
                 ? `<span class="gameover-score-item">${this.renderHudPlayerName(p1.name, undefined, p1.isAdmin)} <strong>${p1.score}</strong></span>`
                 : state.players
-                    .map(
-                      (pl, idx) =>
-                        `${idx > 0 ? '<span class="hud-score-div" aria-hidden="true"></span>' : ''}<span class="gameover-score-item">${this.renderHudPlayerName(pl.name, undefined, pl.isAdmin)} <strong>${pl.score}</strong></span>`
-                    )
+                    .map((pl, idx) => {
+                      const canAdd =
+                        Boolean(this.cb.onQuickAddFriend) &&
+                        Boolean(this.localUserId) &&
+                        Boolean(pl.userId) &&
+                        pl.userId !== this.localUserId &&
+                        idx !== this.localPlayerIndex;
+                      const fState = pl.userId ? this.quickFriendStates.get(pl.userId) : undefined;
+                      const addBtn = canAdd && pl.userId
+                        ? fState === 'friends'
+                          ? `<span class="gameover-friend-tag">Bạn bè</span>`
+                          : fState === 'sent'
+                          ? `<span class="gameover-friend-tag">Đã gửi</span>`
+                          : `<button type="button" class="gameover-friend-btn" data-gameover-add-friend="${this.escHtml(pl.userId)}" title="Kết bạn với ${this.escHtml(pl.name)}">+ Kết bạn</button>`
+                        : '';
+                      return `${idx > 0 ? '<span class="hud-score-div" aria-hidden="true"></span>' : ''}<span class="gameover-score-item">${this.renderHudPlayerName(pl.name, undefined, pl.isAdmin)} <strong>${pl.score}</strong>${addBtn}</span>`;
+                    })
                     .join('');
 
               const boxStyle = rankProg && state.isRanked
@@ -1800,6 +1893,8 @@ export class GameHUD {
 
     this.renderHUDIcons();
     this.bindDynamicEvents(state);
+    // Reuse the same action nodes and listeners across HUD rebuilds.
+    this.hudShellEl.querySelector(".hud-dock-right")?.prepend(this.sofaPromptEl, this.chalkPromptEl, this.chalkSpinEl);
     this.syncChatHost(!isPractice && !state.gameOver);
   }
 
@@ -1820,6 +1915,29 @@ export class GameHUD {
     });
     this.hudShellEl.querySelector('#hud-rematch')?.addEventListener('click', () => this.cb.onRematch());
     this.hudShellEl.querySelector('#hud-gameover-menu')?.addEventListener('click', () => this.cb.onOpenMenu());
+    this.hudShellEl.querySelectorAll<HTMLButtonElement>('button[data-gameover-add-friend]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const uid = btn.dataset.gameoverAddFriend || '';
+        if (!uid || !this.cb.onQuickAddFriend) return;
+        btn.disabled = true;
+        btn.textContent = '…';
+        void this.cb.onQuickAddFriend(uid).then((res) => {
+          if (res.ok) {
+            const nextState = res.relation === 'friends' ? 'friends' : 'sent';
+            this.quickFriendStates.set(uid, nextState);
+            this.showNoticeToast(
+              nextState === 'friends' ? 'Đã kết bạn' : 'Đã gửi lời mời kết bạn'
+            );
+            this.render(state, this.lastCanLocalAct, this.lastBalls);
+          } else {
+            btn.disabled = false;
+            btn.textContent = '+ Kết bạn';
+            if (res.error) this.showNoticeToast(res.error);
+          }
+        });
+      });
+    });
     this.hudShellEl.querySelector('#hud-net-leave-btn')?.addEventListener('click', (e) => {
       e.stopPropagation();
       this.netModal = null;

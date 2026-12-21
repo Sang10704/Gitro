@@ -20,7 +20,11 @@ async function verifyAssetPipelineAndSkeletonGLB() {
     `xbot_mixamo.glb should be stripped below 1.3MB (got ${glbStat.size} bytes)`
   );
 
-  // Ensure legacy .dae files are no longer bloated inside public/assets/champions
+  // Ensure legacy table, room, cue, Wii-ball folders and .dae files are completely purged from public/assets
+  for (const legacyDir of ['table_hitman', 'room', 'cue', 'balls_wii']) {
+    const legacyPath = path.join(ROOT_DIR, 'public', 'assets', legacyDir);
+    assert(!fs.existsSync(legacyPath), `Legacy asset directory must be completely removed: ${legacyDir}`);
+  }
   const champsDir = path.join(ROOT_DIR, 'public', 'assets', 'champions');
   for (const sub of fs.readdirSync(champsDir)) {
     const fullSub = path.join(champsDir, sub);
@@ -382,8 +386,17 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
       hostConn.ws,
       (m) => m.type === 'table_state' && m.seats?.length === 2 && m.seats[1].ready === true
     );
+    const readyTableOnGuest = waitForWsMessage(guestConn.ws,m=>m.type==='table_state' && m.seats[1]?.ready);
     guestConn.ws.send(JSON.stringify({ type: 'guest_pick', name: 'MinhGuest', champion: 'nasus', ready: true }));
-    await readyTableOnHost;
+    const [hostView,guestView] = await Promise.all([readyTableOnHost,readyTableOnGuest]);
+    assert.ok(hostView.seats.every(s=>Number.isFinite(s.idleSinceMs)));
+    assert.deepEqual(hostView.seats.map(s=>s.idleSinceMs),guestView.seats.map(s=>s.idleSinceMs));
+    const gestures = [hostConn,guestConn].map(c=>waitForWsMessage(c.ws,m=>m.type==='lobby_emote'));
+    guestConn.ws.send(JSON.stringify({type:'lobby_emote',emoteId:'wave',senderSeat:0,idleSinceMs:1}));
+    const [seen,echo] = await Promise.all(gestures);
+    assert.equal(seen.senderSeat,1);
+    assert.ok(seen.idleSinceMs>guestView.seats[1].idleSinceMs);
+    assert.equal(seen.idleSinceMs,echo.idleSinceMs);
 
     // Host starts match
     const startOnGuest = waitForWsMessage(guestConn.ws, (m) => m.type === 'start_match');
@@ -523,6 +536,17 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     );
     specConn.ws.send(JSON.stringify({ type: 'guest_join', name: 'AnKhanGia', champion: 'spiderman' }));
     await specNamedOnHost;
+    const viewers = [hostConn,specConn].map(c=>waitForWsMessage(c.ws,
+      m=>m.type==='avatar_state' && m.senderSeat===1));
+    const idleSinceMs = Date.now()-13400;
+    guestReloaded.ws.send(JSON.stringify({type:'avatar_state',state:{
+      mode:'idle',x:1.9,z:.5,yaw:1.3,pitch:-.46,idleSinceMs,
+    }}));
+    for (const packet of await Promise.all(viewers)) {
+      assert.equal(packet.state.pitch,-.46);
+      assert.equal(packet.state.idleSinceMs,idleSinceMs);
+    }
+    console.log('[PASS] Shared idle epochs in lobby and match, gaze relayed to spectator');
 
     // Spectator can walk freely (avatar_state) and chat, tagged with spectatorId (never senderSeat)
     const specWalkOnHost = waitForWsMessage(
@@ -708,10 +732,14 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
 
     const alphaAuth = await ensureTestUser('sec_alpha', 'Alpha Player', 'braum');
     const betaAuth = await ensureTestUser('sec_beta', 'Beta Player', 'ekko');
-    const [alphaTicket, betaTicket] = await Promise.all([
-      getWsTicket(alphaAuth.sessionToken),
-      getWsTicket(betaAuth.sessionToken),
-    ]);
+    assert.ok(alphaAuth.wsTicket && betaAuth.wsTicket, 'login/register must embed initial wsTicket');
+    const sessCheckRes = await fetch(`${BASE_HTTP}/api/auth/session`, {
+      headers: { Authorization: `Bearer ${alphaAuth.sessionToken}` },
+    });
+    const sessCheckJson = await sessCheckRes.json();
+    assert.ok(sessCheckJson.authenticated && sessCheckJson.wsTicket, '/api/auth/session must embed wsTicket');
+    const alphaTicket = alphaAuth.wsTicket;
+    const betaTicket = betaAuth.wsTicket;
 
     // Unauthenticated socket passing spoofed ?uid= must NOT be bound to victim user
     const spoofUidTab = await openWs(`${BASE_WS}/ws/lobby?cid=spoofTab&uid=${encodeURIComponent(alphaAuth.user.id)}&inMatch=1`);
@@ -719,7 +747,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     const spoofClosed = new Promise((resolve) => spoofUidTab.ws.addEventListener('close', resolve, { once: true }));
     spoofUidTab.ws.close();
     await spoofClosed;
-    for (let w = 0; w < 20; w++) {
+    for (let w = 0; w < 45; w++) {
       const hPre = await (await fetch(`${BASE_HTTP}/api/health`)).json();
       if (hPre.online === 1) break;
       await new Promise((r) => setTimeout(r, 50));
@@ -728,10 +756,12 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     const pTabA1 = await openWs(`${BASE_WS}/ws/lobby?cid=tabA1&wsTicket=${encodeURIComponent(alphaTicket)}&inMatch=0`);
     const pTabA2 = await openWs(`${BASE_WS}/ws/lobby?cid=tabA2&wsTicket=${encodeURIComponent(alphaTicket)}&inMatch=0`);
     const pTabB = await openWs(`${BASE_WS}/ws/lobby?cid=tabB1&wsTicket=${encodeURIComponent(betaTicket)}&inMatch=1`);
-    await new Promise((r) => setTimeout(r, 120));
-
-    const healthRes = await fetch(`${BASE_HTTP}/api/health`);
-    const healthJson = await healthRes.json();
+    let healthJson = { online: 0, inMatch: 0 };
+    for (let w = 0; w < 45; w++) {
+      healthJson = await (await fetch(`${BASE_HTTP}/api/health`)).json();
+      if (healthJson.online === 3 && healthJson.inMatch === 1) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
     // lobby.ws (1 anon) + sec_alpha (deduped across 2 tabs = 1) + sec_beta (1, inMatch=1) => online=3, inMatch=1
     assert.equal(healthJson.online, 3, `Expected 3 unique online users (2 tabs of sec_alpha deduped), got ${healthJson.online}`);
     assert.equal(healthJson.inMatch, 1, `Expected 1 user in match, got ${healthJson.inMatch}`);
@@ -748,7 +778,15 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     pTabA1.ws.close();
     pTabA2.ws.close();
     pTabB.ws.close();
-    console.log('[PASS] Live Lobby Presence: wsTicket auth, multi-tab uid deduplication (4 sockets -> 3 unique) & spoofed uid isolation verified');
+    // Verify rapid reconnect with identical cid replaces cleanly without phantom online inflation
+    const cidBefore = await openWs(`${BASE_WS}/ws/lobby?cid=sameCid1`);
+    const cidAfter = await openWs(`${BASE_WS}/ws/lobby?cid=sameCid1`);
+    await new Promise((r) => setTimeout(r, 120));
+    const afterReplaceHealth = await (await fetch(`${BASE_HTTP}/api/health`)).json();
+    assert.equal(afterReplaceHealth.lobbyWatchers, 2, 'Replaced same-cid socket must leave exactly 2 open lobby watchers (lobby.ws + cidAfter)');
+    cidBefore.ws.close();
+    cidAfter.ws.close();
+    console.log('[PASS] Live Lobby Presence: wsTicket embed/auth, same-cid replace, multi-tab uid dedupe & spoofed uid isolation verified');
 
     // 9. World Chat & World Room Invites: real-time menu delivery, strict inMatch isolation & anti-spam cooldowns
     const wcMenuSender = await openWs(`${BASE_WS}/ws/lobby?cid=wcSender&uid=user_wc_a&inMatch=0`);
@@ -1113,7 +1151,23 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     });
     assert.equal(unauthKill.status, 401, 'Unauthenticated admin room delete must return 401');
 
-    // Admin active sweep preserves healthy room with connected host
+    // Admin active sweep preserves healthy room with connected host & no-op heartbeat skips duplicate lobby_upsert broadcast
+    let duplicateUpsertCount = 0;
+    const dupListener = (ev) => {
+      const m = JSON.parse(String(ev.data));
+      if (m.__sys === 'lobby_upsert' && m.room?.code === z2Room.code) duplicateUpsertCount += 1;
+    };
+    lobby.ws.addEventListener('message', dupListener);
+    const noopHb = await fetch(`${BASE_HTTP}/api/rooms/${z2Room.code}/heartbeat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Client-Id': 'cidZombie2' },
+      body: JSON.stringify({ clientId: 'cidZombie2', name: 'Admin Kill Switch Test', status: 'waiting' }),
+    });
+    assert.equal(noopHb.status, 200);
+    await new Promise((r) => setTimeout(r, 100));
+    lobby.ws.removeEventListener('message', dupListener);
+    assert.equal(duplicateUpsertCount, 0, 'Unchanged keepalive heartbeat must NOT broadcast redundant lobby_upsert');
+
     const sweepRes = await fetch(`${BASE_HTTP}/api/admin/rooms/sweep`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${adminToken}` },
@@ -1221,6 +1275,56 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     const adminGrantJson = await adminGrantRes.json();
     assert.equal(adminGrantJson.user.rankPoints, 340);
     assert.equal(adminGrantJson.user.coins, 650);
+    assert.ok(
+      Array.isArray(adminGrantJson.user.unlockedCues) &&
+        adminGrantJson.user.unlockedCues.includes('silverbolt') &&
+        adminGrantJson.user.unlockedCues.includes('goldpearl') &&
+        !adminGrantJson.user.unlockedCues.includes('platcrystal'),
+      '340 RP (Gold tier) must unlock silverbolt & goldpearl but not platcrystal (450 RP)'
+    );
+
+    const buyRankCueRes = await fetch(`${BASE_HTTP}/api/shop/unlock`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${betaAuth.sessionToken}`,
+      },
+      body: JSON.stringify({ cueId: 'mastercrimson', equip: true }),
+    });
+    assert.equal(buyRankCueRes.status, 400, 'Rank-exclusive cue cannot be purchased with coins');
+
+    const buyTubeCueRes = await fetch(`${BASE_HTTP}/api/shop/unlock`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alphaAuth.sessionToken}`,
+      },
+      body: JSON.stringify({ cueId: 'tube', equip: true }),
+    });
+    assert.equal(buyTubeCueRes.status, 200);
+    const buyTubeCueJson = await buyTubeCueRes.json();
+    assert.equal(buyTubeCueJson.user.selectedCue, 'tube');
+    assert.ok(buyTubeCueJson.user.unlockedCues.includes('tube'));
+
+    const equipLockedRankCue = await fetch(`${BASE_HTTP}/api/profile`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alphaAuth.sessionToken}`,
+      },
+      body: JSON.stringify({ selectedCue: 'platcrystal' }),
+    });
+    assert.equal(equipLockedRankCue.status, 403, 'Cannot equip Platinum cue while at 340 RP');
+
+    const equipEarnedRankCue = await fetch(`${BASE_HTTP}/api/profile`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${alphaAuth.sessionToken}`,
+      },
+      body: JSON.stringify({ selectedCue: 'goldpearl' }),
+    });
+    assert.equal(equipEarnedRankCue.status, 200, 'Must allow equipping Gold cue earned at 340 RP');
 
     const lbRes = await fetch(`${BASE_HTTP}/api/leaderboard`, {
       headers: { Authorization: `Bearer ${alphaAuth.sessionToken}` },
@@ -1376,13 +1480,406 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(extendCount, 1, 'shot_clock_extend must only apply once per seat per rack');
 
+    // Live drag (keepBallInHand: true) on break relays position WITHOUT triggering table_state broadcast spam
+    const resetHostTableCount = (() => {
+      let count = 0;
+      const onHostMsg = (ev) => {
+        const m = JSON.parse(String(ev.data));
+        if (m.type === 'table_state') count += 1;
+      };
+      return { onHostMsg, get: () => count };
+    })();
+    const rematchOnGuest = waitForWsMessage(secGuest.ws, (m) => m.type === 'rematch', 3000);
+    const rematchTableOnHost = waitForWsMessage(secHost.ws, (m) => m.type === 'table_state', 3000);
+    secHost.ws.send(JSON.stringify({
+      type: 'rematch',
+      config: { gameMode: 'pool8', matchMode: 'online', p1Champion: 'braum', p2Champion: 'ekko', p1Name: 'Beta', p2Name: 'Guest', assistLevel: 'short', targetScore: 12, aiDifficulty: 'medium', strokeStyle: 'pullRelease', autoChalk: false },
+      balls: initialBalls,
+    }));
+    await Promise.all([rematchOnGuest, rematchTableOnHost]);
+    secHost.ws.addEventListener('message', resetHostTableCount.onHostMsg);
+    const baselineTableCount = resetHostTableCount.get();
+    const dragRelayed = waitForWsMessage(secGuest.ws, (m) => m.type === 'place_cue_ball' && m.keepBallInHand === true, 3000);
+    secHost.ws.send(JSON.stringify({ type: 'place_cue_ball', x: -0.9, z: 0.15, keepBallInHand: true }));
+    await dragRelayed;
+    await new Promise((r) => setTimeout(r, 80));
+    secHost.ws.removeEventListener('message', resetHostTableCount.onHostMsg);
+    assert.equal(resetHostTableCount.get(), baselineTableCount, 'keepBallInHand drag must NOT trigger extra table_state broadcasts');
+
+    // Verify chalk_cue WebSocket sync during active match & chalkEnabled table_settings toggle in waiting room
+    const chalkNextSpot = { x: 0.62, z: -0.742 };
+    const chalkSyncedToGuest = waitForWsMessage(
+      secGuest.ws,
+      (m) => m.type === 'chalk_cue' && m.seat === 0 && Math.abs(m.nextSpot?.x - 0.62) < 0.001,
+      3000
+    );
+    secHost.ws.send(JSON.stringify({ type: 'chalk_cue', seat: 0, nextSpot: chalkNextSpot }));
+    await chalkSyncedToGuest;
+
+    const returnedToWaiting = waitForWsMessage(secGuest.ws, (m) => m.type === 'return_table', 3000);
+    secHost.ws.send(JSON.stringify({ type: 'return_table' }));
+    await returnedToWaiting;
+
+    const chalkToggleOnGuest = waitForWsMessage(
+      secGuest.ws,
+      (m) => m.type === 'table_state' && m.room?.chalkEnabled === false,
+      3000
+    );
+    secHost.ws.send(
+      JSON.stringify({
+        type: 'table_settings',
+        gameMode: 'pool8',
+        maxPlayers: 2,
+        assistLevel: 'short',
+        targetScore: 12,
+        chalkEnabled: false,
+      })
+    );
+    await chalkToggleOnGuest;
+
+    // Verify POST /api/profile/discord-reward (+500 Xu once per account ID, anti-repeat across sessions)
+    const unauthDiscordRes = await fetch(`${BASE_HTTP}/api/profile/discord-reward`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(unauthDiscordRes.status, 401, 'Unauthenticated Discord reward claim must return 401');
+
+    const discordUserName = `dc_${Date.now().toString(36).slice(-6)}`;
+    const dcAuth = await ensureTestUser(discordUserName, 'Discord Tester', 'braum');
+    const initialDcCoins = dcAuth.user.coins;
+    assert.equal(Boolean(dcAuth.user.discordRewardClaimed), false);
+
+    const claim1Res = await fetch(`${BASE_HTTP}/api/profile/discord-reward`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dcAuth.sessionToken}`,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(claim1Res.status, 200);
+    const claim1Json = await claim1Res.json();
+    assert.equal(claim1Json.ok, true);
+    assert.equal(claim1Json.alreadyClaimed, false);
+    assert.equal(claim1Json.coinsAdded, 500);
+    assert.equal(claim1Json.user.coins, initialDcCoins + 500);
+    assert.equal(claim1Json.user.discordRewardClaimed, true);
+
+    const claim2Res = await fetch(`${BASE_HTTP}/api/profile/discord-reward`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dcAuth.sessionToken}`,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(claim2Res.status, 200);
+    const claim2Json = await claim2Res.json();
+    assert.equal(claim2Json.ok, true);
+    assert.equal(claim2Json.alreadyClaimed, true);
+    assert.equal(claim2Json.coinsAdded, 0);
+    assert.equal(claim2Json.user.coins, initialDcCoins + 500, 'Second claim must NOT add coins again');
+    assert.equal(claim2Json.user.discordRewardClaimed, true);
+
+    const dcSessionReload = await (
+      await fetch(`${BASE_HTTP}/api/auth/session`, {
+        headers: { Authorization: `Bearer ${dcAuth.sessionToken}` },
+      })
+    ).json();
+    assert.equal(dcSessionReload.user.discordRewardClaimed, true, 'Reloaded session must preserve discordRewardClaimed=true');
+    assert.equal(dcSessionReload.user.coins, initialDcCoins + 500);
+
+    // 13. Public Player Card (Zero-PII), Mode Stats, Friends Graph & 1-Click Direct Invite (Password-Bypass Grant)
+    const socSuffix = Date.now().toString(36).slice(-5);
+    const socA = await ensureTestUser(`soca_${socSuffix}`, 'Cơ Thủ A', 'braum');
+    const socB = await ensureTestUser(`socb_${socSuffix}`, 'Cơ Thủ B', 'ekko');
+
+    // Bio sanitization (strips URLs & clamps to 60 chars) + modeStats recording
+    const bioSaveRes = await fetch(`${BASE_HTTP}/api/profile`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${socA.sessionToken}`,
+      },
+      body: JSON.stringify({
+        displayName: 'Cơ Thủ A',
+        bio: 'Chuyên 3 băng https://spam.example.com giao lưu vui vẻ',
+      }),
+    });
+    assert.equal(bioSaveRes.status, 200);
+    const bioSaved = await bioSaveRes.json();
+    assert.ok(!bioSaved.user.bio.includes('http'), 'URLs in bio must be stripped automatically');
+
+    const mrCaromRes = await fetch(`${BASE_HTTP}/api/profile/match-result`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${socA.sessionToken}`,
+      },
+      body: JSON.stringify({
+        matchKey: `m_carom_${socSuffix}`,
+        matchMode: 'ai',
+        gameMode: 'carom3c',
+        won: true,
+        highRun: 7,
+        oppName: 'Braum (AI)',
+      }),
+    });
+    assert.equal(mrCaromRes.status, 200);
+    const mrCaromJson = await mrCaromRes.json();
+    assert.equal(mrCaromJson.user.modeStats.carom.matches, 1);
+    assert.equal(mrCaromJson.user.modeStats.carom.wins, 1);
+    assert.equal(mrCaromJson.user.recentMatches[0].mode, 'carom3c');
+
+    // Public Player Card by @username must return zero PII (no email, coins, ipHint, banReason)
+    const pubCardRes = await fetch(`${BASE_HTTP}/api/users/@${socA.user.username}`, {
+      headers: { Authorization: `Bearer ${socB.sessionToken}` },
+    });
+    assert.equal(pubCardRes.status, 200);
+    const pubCardJson = await pubCardRes.json();
+    assert.equal(pubCardJson.ok, true);
+    assert.equal(pubCardJson.profile.id, socA.user.id);
+    assert.equal(pubCardJson.profile.email, undefined, 'Public profile must NEVER expose email');
+    assert.equal(pubCardJson.profile.coins, undefined, 'Public profile must NEVER expose coins');
+    assert.equal(pubCardJson.profile.ipHint, undefined, 'Public profile must NEVER expose ipHint');
+    assert.equal(pubCardJson.profile.modeStats.carom.wins, 1);
+    assert.equal(pubCardJson.profile.relation, 'none');
+
+    // Connect authenticated lobby sockets for socA & socB to test instant 0-poll WS push
+    const ticketARes = await (
+      await fetch(`${BASE_HTTP}/api/auth/ws-ticket`, {
+        headers: { Authorization: `Bearer ${socA.sessionToken}` },
+      })
+    ).json();
+    const ticketBRes = await (
+      await fetch(`${BASE_HTTP}/api/auth/ws-ticket`, {
+        headers: { Authorization: `Bearer ${socB.sessionToken}` },
+      })
+    ).json();
+    const lobbySocA = await openWs(`${BASE_WS}/ws/lobby?uid=${socA.user.id}&wsTicket=${ticketARes.wsTicket}`);
+    const lobbySocB = await openWs(`${BASE_WS}/ws/lobby?uid=${socB.user.id}&wsTicket=${ticketBRes.wsTicket}`);
+
+    // Search player by @username prefix
+    const searchSocRes = await (
+      await fetch(`${BASE_HTTP}/api/friends/search?q=@${socA.user.username.slice(0, 6)}`, {
+        headers: { Authorization: `Bearer ${socB.sessionToken}` },
+      })
+    ).json();
+    assert.equal(searchSocRes.ok, true);
+    assert.ok(searchSocRes.results.some((r) => r.id === socA.user.id), 'Friend search must find @username');
+
+    // socB sends friend request -> socA receives instant friend_event WS frame without polling
+    const friendReqPushOnA = waitForWsMessage(
+      lobbySocA.ws,
+      (m) => m.__sys === 'friend_event' && m.kind === 'request' && m.fromUid === socB.user.id,
+      3000
+    );
+    const reqFriendRes = await (
+      await fetch(`${BASE_HTTP}/api/friends/action`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${socB.sessionToken}`,
+        },
+        body: JSON.stringify({ targetUid: socA.user.id, action: 'request' }),
+      })
+    ).json();
+    assert.equal(reqFriendRes.ok, true);
+    assert.equal(reqFriendRes.relation, 'outgoing_pending');
+    await friendReqPushOnA;
+
+    // socA accepts -> socB receives instant friend_event ('accepted')
+    const friendAccPushOnB = waitForWsMessage(
+      lobbySocB.ws,
+      (m) => m.__sys === 'friend_event' && m.kind === 'accepted' && m.fromUid === socA.user.id,
+      3000
+    );
+    const accFriendRes = await (
+      await fetch(`${BASE_HTTP}/api/friends/action`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${socA.sessionToken}`,
+        },
+        body: JSON.stringify({ targetUid: socB.user.id, action: 'accept' }),
+      })
+    ).json();
+    assert.equal(accFriendRes.ok, true);
+    assert.equal(accFriendRes.relation, 'friends');
+    await friendAccPushOnB;
+
+    const friendsListA = await (
+      await fetch(`${BASE_HTTP}/api/friends`, {
+        headers: { Authorization: `Bearer ${socA.sessionToken}` },
+      })
+    ).json();
+    assert.equal(friendsListA.ok, true);
+    const friendBEntry = friendsListA.friends.find((f) => f.id === socB.user.id);
+    assert.ok(friendBEntry, 'Accepted friend must appear in GET /api/friends');
+    assert.equal(friendBEntry.live.state, 'lobby', 'Online lobby friend must resolve live.state=lobby');
+
+    // socA creates a password-protected private room & sends 1-click friend_invite_send to socB -> socB verifies WITHOUT password via X-Invite-Claim: 1
+    const privInviteRoom = (
+      await (
+        await fetch(`${BASE_HTTP}/api/rooms`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Client-Id': 'cidSocHostA' },
+          body: JSON.stringify({
+            name: 'Ban Ban Be Kin',
+            hostName: 'Cơ Thủ A',
+            hostChampion: 'braum',
+            clientId: 'cidSocHostA',
+            gameMode: 'pool9',
+            assistLevel: 'short',
+            targetScore: 12,
+            maxPlayers: 2,
+            isPublic: false,
+            password: '9911',
+          }),
+        })
+      ).json()
+    ).room;
+
+    // Privacy check: friend in private passworded room must NOT leak room code on GET /api/friends before direct invite!
+    const hostSocAWs = await openWs(
+      `${BASE_WS}/ws?room=${privInviteRoom.code}&role=host&cid=cidSocHostA&wsTicket=${
+        (
+          await (
+            await fetch(`${BASE_HTTP}/api/auth/ws-ticket`, {
+              headers: { Authorization: `Bearer ${socA.sessionToken}` },
+            })
+          ).json()
+        ).wsTicket
+      }`
+    );
+    await waitForWsMessage(hostSocAWs.ws, (m) => m.type === 'table_state', 3000);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const friendsListB = await (
+      await fetch(`${BASE_HTTP}/api/friends`, {
+        headers: { Authorization: `Bearer ${socB.sessionToken}` },
+      })
+    ).json();
+    const friendAInPriv = friendsListB.friends.find((f) => f.id === socA.user.id);
+    assert.ok(friendAInPriv);
+    if (friendAInPriv.live.state === 'in_room' || friendAInPriv.live.state === 'in_match') {
+      assert.equal(friendAInPriv.live.privateRoom, true, 'Private/passworded room must set privateRoom=true');
+    }
+    assert.equal(friendAInPriv.live.room, undefined, 'Private/passworded room code must NEVER leak in passive friend status');
+
+    // Direct 1-click invite grants 90s password-bypass token for socB
+    const directInvOnB = waitForWsMessage(
+      lobbySocB.ws,
+      (m) => m.__sys === 'friend_invite' && m.code === privInviteRoom.code && m.inviteGrant === true,
+      3000
+    );
+    const directAckOnA = waitForWsMessage(
+      lobbySocA.ws,
+      (m) => m.__sys === 'friend_invite_ack' && m.ok === true,
+      3000
+    );
+    lobbySocA.ws.send(
+      JSON.stringify({
+        __sys: 'friend_invite_send',
+        targetUid: socB.user.id,
+        kind: 'room',
+        code: privInviteRoom.code,
+      })
+    );
+    await Promise.all([directInvOnB, directAckOnA]);
+
+    const passwordlessClaimVerify = await fetch(`${BASE_HTTP}/api/rooms/${privInviteRoom.code}/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Client-Id': 'cidSocGuestB',
+        'X-Invite-Claim': '1',
+        Authorization: `Bearer ${socB.sessionToken}`,
+      },
+      body: JSON.stringify({ password: '', clientId: 'cidSocGuestB' }),
+    });
+    assert.equal(passwordlessClaimVerify.status, 200, 'Invited friend claiming X-Invite-Claim: 1 must enter password-protected room in 1 click');
+
+    hostSocAWs.ws.close();
+    lobbySocA.ws.close();
+    lobbySocB.ws.close();
+    await fetch(`${BASE_HTTP}/api/rooms/${privInviteRoom.code}`, {
+      method: 'DELETE',
+      headers: { 'X-Client-Id': 'cidSocHostA' },
+    });
+    console.log('[PASS] Stage 1 & Stage 2 Social Suite: Zero-PII Player Card, Mode Stats, WS Friend Graph & 1-Click Password-Bypass Invites verified');
+
+    // Verify Table Cloth Wardrobe Shop Unlock, Zero-Trust Host Room Cloth Mounting & Unowned Spoof Fallback
+    const dcToken = claim1Json.sessionToken || dcAuth.sessionToken;
+    assert.equal(dcAuth.user.selectedCloth, 'navy');
+    assert.deepEqual(dcAuth.user.unlockedCloths, ['navy']);
+
+    // Equipping unowned cloth via PUT /api/profile must return 403
+    const illegalEquipRes = await fetch(`${BASE_HTTP}/api/profile`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dcToken}`,
+      },
+      body: JSON.stringify({ selectedCloth: 'gitro_navy' }),
+    });
+    assert.equal(illegalEquipRes.status, 403, 'Equipping unowned cloth must be rejected with 403');
+
+    // dcAuth currently has 600 Xu (100 initial + 500 Discord reward) -> unlock gitro_navy (580 Xu)
+    const unlockClothRes = await fetch(`${BASE_HTTP}/api/shop/unlock`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${dcToken}`,
+      },
+      body: JSON.stringify({ clothId: 'gitro_navy', equip: true }),
+    });
+    assert.equal(unlockClothRes.status, 200);
+    const unlockClothJson = await unlockClothRes.json();
+    assert.equal(unlockClothJson.ok, true);
+    assert.equal(unlockClothJson.user.selectedCloth, 'gitro_navy');
+    assert.ok(unlockClothJson.user.unlockedCloths.includes('gitro_navy'));
+    assert.equal(unlockClothJson.user.coins, 20);
+    const dcToken2 = unlockClothJson.sessionToken || dcToken;
+
+    // Creating a casual room automatically attaches host's equipped cloth ('gitro_navy'),
+    // AND rejects spoofed unowned 'gitro_obsidian' back to verified 'gitro_navy'!
+    const clothRoomRes = await fetch(`${BASE_HTTP}/api/rooms`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Client-Id': 'cidClothHost',
+        Authorization: `Bearer ${dcToken2}`,
+      },
+      body: JSON.stringify({
+        name: 'Bàn Nỉ Gitro',
+        hostName: 'Discord Tester',
+        hostChampion: 'braum',
+        hostCloth: 'gitro_obsidian', // unowned spoof attempt -> must fall back to equipped 'gitro_navy'
+        gameMode: 'pool8',
+        maxPlayers: 2,
+        assistLevel: 'short',
+        targetScore: 12,
+        isPublic: true,
+      }),
+    });
+    assert.equal(clothRoomRes.status, 200);
+    const clothRoomJson = await clothRoomRes.json();
+    assert.equal(clothRoomJson.room.clothId, 'gitro_navy', 'Server must enforce verified host owned clothId');
+    await fetch(`${BASE_HTTP}/api/rooms/${clothRoomJson.room.code}`, {
+      method: 'DELETE',
+      headers: { 'X-Client-Id': 'cidClothHost' },
+    });
+    console.log('[PASS] Table Cloth Shop Unlock, Anti-Spoof Ownership & Automatic Host Room Cloth verified');
+
     secHost.ws.close();
     secGuest.ws.close();
     await fetch(`${BASE_HTTP}/api/rooms/${secRoom.code}`, {
       method: 'DELETE',
       headers: { 'X-Client-Id': 'cidSecHost' },
     });
-    console.log('[PASS] Security, Anti-Buff Rank, Two-Tab Leaderboard & Table Anti-Cheat suites verified');
+    console.log('[PASS] Security, Anti-Buff Rank, Two-Tab Leaderboard, Chalk Sync & Discord +500 Xu Anti-Repeat suites verified');
 
     hostConn.ws.close();
     guestReloaded.ws.close();

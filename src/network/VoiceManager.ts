@@ -760,7 +760,8 @@ export class VoiceManager {
   }
 
   private ensureAudioContext(): AudioContext | null {
-    if (this.audioCtx) return this.audioCtx;
+    if (this.audioCtx && (this.audioCtx.state as string) !== 'closed') return this.audioCtx;
+    this.audioCtx = null;
     const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!Ctor) return null;
     try {

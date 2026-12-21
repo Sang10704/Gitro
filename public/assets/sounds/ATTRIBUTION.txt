@@ -1,0 +1,10 @@
+Sound Effects Attribution
+
+- wave.mp3
+  Source: Wikimedia Commons — File:Hello, everyone!.ogg
+  License: Public Domain
+
+- shrug.mp3
+  Source: Wikimedia Commons — File:Sad Trombone-Joe Lamb-665429450.ogg
+  Author: Joe Lamb
+  License: Creative Commons Attribution 3.0 (CC BY 3.0)

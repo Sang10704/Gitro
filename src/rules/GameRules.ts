@@ -1,12 +1,136 @@
+import { CAROM_OFFSET, LIBRE_CORNER, POOL_POCKETS } from '../physics/TableDimensions';
 import {
   CHAMPIONS,
+  normalizeCueId,
   type BallState,
+  type ChalkSpot,
   type GameMode,
   type MatchConfig,
   type MatchState,
   type ShotOutcome,
   type TableSpec,
 } from '../types/game';
+
+export const INITIAL_CHALK_CHARGES = 3;
+export const MAX_CHALK_CHARGES = 3;
+
+export function isChalkMechanismEnabled(
+  state: Pick<MatchState, 'autoChalk' | 'matchMode' | 'isRanked'>
+): boolean {
+  if (state.isRanked) return true;
+  if (state.matchMode === 'ai' || state.matchMode === 'practice') return false;
+  return !state.autoChalk;
+}
+
+/**
+ * Picks a random spot on the wooden table rail while keeping >= 0.22m clearance
+ * from all 6 pool pocket mouths so the chalk cube never floats over a pocket.
+ */
+export function pickRandomChalkRailSpot(
+  gameMode: GameMode,
+  prevSpot?: ChalkSpot | null,
+  rng: () => number = Math.random
+): ChalkSpot {
+  const isCarom = gameMode === 'carom3c' || gameMode === 'libre';
+  const sampleOnce = (): ChalkSpot => {
+    if (isCarom) {
+      const seg = Math.min(3, Math.floor(rng() * 4));
+      const u = rng();
+      if (seg === 0 || seg === 1) {
+        const z = seg === 0 ? -0.795 : 0.795;
+        const x = -1.32 + u * 2.64;
+        return { x, z, yaw: (rng() - 0.5) * 1.4 };
+      }
+      const x = seg === 2 ? -1.505 : 1.505;
+      const z = -0.64 + u * 1.28;
+      return { x, z, yaw: (rng() - 0.5) * 1.4 };
+    }
+
+    // 6 safe wooden rail bands between the 6 pockets on 9ft Pool table
+    const seg = Math.min(5, Math.floor(rng() * 6));
+    const u = rng();
+    let x = 0;
+    let z = 0;
+    if (seg === 0) {
+      z = -0.742;
+      x = -1.04 + u * 0.82; // [-1.04, -0.22]
+    } else if (seg === 1) {
+      z = -0.742;
+      x = 0.22 + u * 0.82; // [0.22, 1.04]
+    } else if (seg === 2) {
+      z = 0.742;
+      x = -1.04 + u * 0.82;
+    } else if (seg === 3) {
+      z = 0.742;
+      x = 0.22 + u * 0.82;
+    } else if (seg === 4) {
+      x = -1.352;
+      z = -0.42 + u * 0.84; // [-0.42, 0.42]
+    } else {
+      x = 1.352;
+      z = -0.42 + u * 0.84;
+    }
+
+    // Strict safety assertion fallback against pocket centers
+    for (const { x: px, z: pz } of POOL_POCKETS) {
+      if (Math.hypot(x - px, z - pz) < 0.2) {
+        x = 0.62;
+        z = 0.742;
+        break;
+      }
+    }
+    return { x: Math.round(x * 1000) / 1000, z: Math.round(z * 1000) / 1000, yaw: Math.round((rng() - 0.5) * 1400) / 1000 };
+  };
+
+  let picked = sampleOnce();
+  if (prevSpot) {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      if (Math.hypot(picked.x - prevSpot.x, picked.z - prevSpot.z) >= 0.55) break;
+      picked = sampleOnce();
+    }
+  }
+  return picked;
+}
+
+export function computeMiscueChance(
+  chalkCharges: number,
+  noChalkStreak: number,
+  tipOffsetX = 0,
+  tipOffsetY = 0
+): number {
+  if (chalkCharges > 0) return 0;
+  const nextStreak = Math.max(1, Math.floor(noChalkStreak) + 1);
+  const baseByStreak =
+    nextStreak === 1 ? 0.28 : nextStreak === 2 ? 0.5 : nextStreak === 3 ? 0.72 : 0.9;
+  const tipBonus = Math.min(0.1, Math.hypot(tipOffsetX, tipOffsetY) * 0.12);
+  return Math.min(0.95, baseByStreak + tipBonus);
+}
+
+export function rollShotChalkMiscue(
+  state: MatchState,
+  shooterIndex: number,
+  tipOffsetX: number,
+  tipOffsetY: number,
+  rng: () => number = Math.random
+): { chalked: boolean; miscued: boolean; miscueYawDelta: number; miscuePowerScale: number } {
+  if (!isChalkMechanismEnabled(state)) {
+    return { chalked: true, miscued: false, miscueYawDelta: 0, miscuePowerScale: 1 };
+  }
+  const shooter = state.players[shooterIndex];
+  const charges = Math.max(0, Math.floor(shooter?.chalkCharges ?? INITIAL_CHALK_CHARGES));
+  if (charges > 0) {
+    return { chalked: true, miscued: false, miscueYawDelta: 0, miscuePowerScale: 1 };
+  }
+  const streak = Math.max(0, Math.floor(shooter?.noChalkStreak ?? 0));
+  const chance = computeMiscueChance(0, streak, tipOffsetX, tipOffsetY);
+  if (rng() < chance) {
+    const sign = rng() < 0.5 ? -1 : 1;
+    const miscueYawDelta = Math.round(sign * (0.16 + rng() * 0.18) * 10000) / 10000;
+    const miscuePowerScale = Math.round((0.22 + rng() * 0.22) * 10000) / 10000;
+    return { chalked: false, miscued: true, miscueYawDelta, miscuePowerScale };
+  }
+  return { chalked: false, miscued: false, miscueYawDelta: 0, miscuePowerScale: 1 };
+}
 
 export function getActiveCueBallId(state: MatchState): number {
   if (state.gameMode === 'carom3c' || state.gameMode === 'libre') {
@@ -33,20 +157,28 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
       ? 'Bida 3 Băng (3-Cushion)'
       : 'Bida Phăng / Líp (Libre)';
 
+  const effectiveAutoChalk = config.isRanked
+    ? false
+    : config.matchMode === 'ai' || config.matchMode === 'practice'
+    ? true
+    : Boolean(config.autoChalk);
+
   return {
     gameMode: config.gameMode,
     matchMode: config.matchMode,
     aiDifficulty: config.aiDifficulty,
     assistLevel: config.assistLevel,
     strokeStyle: config.strokeStyle,
-    autoChalk: config.autoChalk,
+    autoChalk: effectiveAutoChalk,
     targetScore: config.targetScore,
     isRanked: Boolean(config.isRanked),
     teamSize: config.teamSize === 2 ? 2 : 1,
     players: config.matchMode === 'online' && config.seats?.length
-      ? config.seats.map(({ name, champion, rankPoints, teamIndex, isAdmin }, index) => ({
+      ? config.seats.map(({ userId, name, champion, cue, rankPoints, teamIndex, isAdmin }, index) => ({
+          ...(userId ? { userId } : {}),
           name,
           champion,
+          cue: normalizeCueId(cue ?? (index === 0 ? config.p1Cue : index === 1 ? config.p2Cue : 'classic')),
           index,
           isRemote: index !== 0,
           isAI: false,
@@ -59,12 +191,16 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
           rankPoints,
           teamIndex: config.teamSize === 2 ? (teamIndex ?? ((index % 2) as 0 | 1)) : undefined,
           isAdmin: Boolean(isAdmin),
+          chalkCharges: INITIAL_CHALK_CHARGES,
+          noChalkStreak: 0,
         }))
       : [
       {
         index: 0,
+        ...(config.p1UserId ? { userId: config.p1UserId } : {}),
         name: config.p1Name || p1Champ.name,
         champion: config.p1Champion,
+        cue: normalizeCueId(config.p1Cue),
         isAI: false,
         isRemote: false,
         score: 0,
@@ -75,11 +211,14 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
         pottedBalls: [],
         rankPoints: config.p1RankPoints,
         isAdmin: Boolean(config.p1IsAdmin),
+        chalkCharges: INITIAL_CHALK_CHARGES,
+        noChalkStreak: 0,
       },
       {
         index: 1,
         name: isPractice ? `${p1Champ.name} (Tập luyện)` : p2Name,
         champion: config.p2Champion,
+        cue: normalizeCueId(isPractice ? config.p1Cue : config.p2Cue),
         isAI: config.matchMode === 'ai',
         isRemote: config.matchMode === 'online',
         score: 0,
@@ -88,6 +227,8 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
         poolGroup: 'none',
         fouls: 0,
         pottedBalls: [],
+        chalkCharges: INITIAL_CHALK_CHARGES,
+        noChalkStreak: 0,
       },
     ],
     activePlayerIndex: 0,
@@ -103,7 +244,10 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
     lastOutcome: null,
     liveCueCushions: 0,
     liveHitBalls: [],
-    chalkRemaining: 10,
+    chalkRemaining: INITIAL_CHALK_CHARGES,
+    chalkSpot: !effectiveAutoChalk
+      ? config.initialChalkSpot ?? pickRandomChalkRailSpot(config.gameMode)
+      : null,
     balkline: { zoneId: null, consecutiveShotsInZone: 0 },
     phase: 'aiming',
   };
@@ -240,7 +384,7 @@ export function getLowestRemainingBallId(balls: BallState[], excludeIds: number[
 
 export function getCornerZoneId(x: number, z: number, spec: TableSpec): string | null {
   // Authentic Libre / Balkline corner triangle zones (~0.35m from corners)
-  const cornerSize = 0.35;
+  const cornerSize = LIBRE_CORNER;
   const dx = spec.halfLength - Math.abs(x);
   const dz = spec.halfWidth - Math.abs(z);
   if (dx <= cornerSize && dz <= cornerSize) {
@@ -320,8 +464,15 @@ export function evaluateShotRules(
   state.lastOutcome = outcome;
   state.shotCount++;
 
-  if (!state.autoChalk) {
-    state.chalkRemaining = Math.max(0, state.chalkRemaining - 1);
+  if (isChalkMechanismEnabled(state)) {
+    const curCharges = Math.max(0, Math.floor(active.chalkCharges ?? INITIAL_CHALK_CHARGES));
+    if (curCharges > 0) {
+      active.chalkCharges = curCharges - 1;
+      active.noChalkStreak = 0;
+    } else {
+      active.chalkCharges = 0;
+      active.noChalkStreak = Math.max(0, Math.floor(active.noChalkStreak ?? 0)) + 1;
+    }
   }
 
   const switchTurn = (nextBallInHand: boolean, behindHead: boolean, banner: string) => {
@@ -355,7 +506,7 @@ export function evaluateShotRules(
       for (const b of balls) {
         if (b.offTable || b.pocketed || (b.id === cueId && cueJumpedOff) || jumpedOffSet.has(b.id)) {
           const prefX = b.id === 102 ? spec.footSpotX : spec.headStringX;
-          const prefZ = b.id === 0 ? 0.182 : 0;
+          const prefZ = b.id === 0 ? CAROM_OFFSET : 0;
           respotBall(b, prefX, prefZ, balls, spec);
         }
       }
@@ -706,5 +857,9 @@ export function evaluateShotRules(
   }
   } finally {
     syncPlayerPottedBalls();
+    if (isChalkMechanismEnabled(state)) {
+      const nextPl = state.players[state.activePlayerIndex];
+      state.chalkRemaining = Math.max(0, Math.floor(nextPl?.chalkCharges ?? INITIAL_CHALK_CHARGES));
+    }
   }
 }

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
-import { AssetLoader, poseChampionAvatar, type ChampionRig, type LoadedGameAssets } from '../assets/AssetLoader';
-import { CHAMPIONS, type ChampionId, type EmoteId } from '../types/game';
+import { resetIdleSmoke } from '../assets/IdleSmoke';
+import { AssetLoader, poseChampionAvatar, setChampionRigCue, type ChampionRig, type LoadedGameAssets } from '../assets/AssetLoader';
+import { CHAMPIONS, type ChampionId, type CueId, type EmoteId } from '../types/game';
 
 // A shared transparent scene keeps the lineup independent of the orbiting room camera.
 export class ChampionPreview3D {
@@ -23,7 +24,12 @@ export class ChampionPreview3D {
     this.gestures.set(seat,{id,time:0});
   }
 
-  clearGestures() { this.gestures.clear(); }
+  clearGestures() {
+    this.gestures.clear();
+    for (const rig of this.lineup) resetIdleSmoke(rig);
+  }
+  idleSmoking = false;
+  getIdleAge?: (seat:number) => number | undefined;
   hide() {
     this.version++;
     this.active = false;
@@ -33,6 +39,7 @@ export class ChampionPreview3D {
   }
   private portraits = new Map<ChampionId,string>();
   private shadow: THREE.Mesh;
+  private wardrobeCue?: CueId;
   reduced = false;
   active = true;
 
@@ -55,6 +62,7 @@ export class ChampionPreview3D {
       new THREE.MeshBasicMaterial({map:new THREE.CanvasTexture(c),transparent:true,depthWrite:false}));
     this.shadow.position.set(0,0,-0.65);
     this.scene.add(this.shadow);
+
     canvas.onpointerdown = e => {canvas.setPointerCapture(e.pointerId);};
     canvas.onpointermove = e => {
       if (canvas.hasPointerCapture(e.pointerId)) this.yaw += e.movementX * 0.014;
@@ -80,11 +88,13 @@ export class ChampionPreview3D {
     return this.cache.get(key)!;
   }
 
-  async show(ids:ChampionId[], slots=1) {
+  async show(ids:ChampionId[], slots=1, wardrobeCue?: CueId) {
     const version = ++this.version;
     const rigs = await Promise.all(ids.map((id,i)=>this.model(id,ids.slice(0,i).filter(c=>c===id).length)));
     if (version !== this.version) return;
-    if (this.lineup[0] !== rigs[0]) this.yaw = 0;
+    if (this.lineup[0] !== rigs[0] || !!this.wardrobeCue !== !!wardrobeCue) this.yaw = 0;
+    this.wardrobeCue = wardrobeCue;
+    if (wardrobeCue && rigs[0]) setChampionRigCue(rigs[0], wardrobeCue, this.assets.cueTemplates);
     if (rigs.length !== this.lineup.length || rigs.some((rig,i)=>this.lineup[i]!==rig)) this.clearGestures();
     this.lineup = rigs;
     this.slots = slots;
@@ -96,15 +106,17 @@ export class ChampionPreview3D {
     const rig = await this.model(id);
     if (!img.isConnected) return;
     if (!this.portraits.has(id)) {
-      const size = 144;
+      const size = 384;
       const target = new THREE.WebGLRenderTarget(size,size);
       target.texture.colorSpace = THREE.SRGBColorSpace;
-      const camera = new THREE.OrthographicCamera(-.41,.41,.41,-.41,.01,10);
-      camera.position.set(0, CHAMPIONS[id].heightMeters - .4, 4);
+      const half = id === 'ekko' ? .31 : .36;
+      const camera = new THREE.OrthographicCamera(-half,half,half,-half,.01,10);
+      camera.position.set(0, CHAMPIONS[id].heightMeters - half + .025, 4);
       rig.root.rotation.y = Math.PI + .18;
       poseChampionAvatar(rig,{mode:'idle',time:0,walkSpeed:0,showCue:false});
       rig.root.visible = true;
       this.renderer.setRenderTarget(target);
+      this.renderer.setClearColor(0, 0);
       this.renderer.clear();
       this.renderer.render(this.scene,camera);
       this.renderer.setRenderTarget(null);
@@ -148,7 +160,8 @@ export class ChampionPreview3D {
       const row = Math.floor(i/columns);
       r.setViewport((i%columns)*width,h-(row+1)*height,width,height);
       rig.root.visible = true;
-      rig.root.rotation.y = Math.PI + (this.slots===1 ? .25+this.yaw : .08*(i-1)) + Math.sin(this.time*.67+i)*.055;
+      const facing = this.wardrobeCue ? -.24 : .25;
+      rig.root.rotation.y = Math.PI + (this.slots===1 ? facing+this.yaw : .08*(i-1)) + Math.sin(this.time*.67+i)*.055;
       const gesture = this.gestures.get(i);
       const data = this.assets.mixamoData;
       const playing = gesture && !data.pendingEmotes.has(gesture.id);
@@ -158,7 +171,10 @@ export class ChampionPreview3D {
         ? {id:gesture.id, time:gesture.time, progress:gesture.time/duration} : null;
       // Let the mixer finish fading back to idle even with reduced motion.
       if (playing && gesture.time >= duration + .22) this.gestures.delete(i);
-      poseChampionAvatar(rig,{mode:'idle',walkSpeed:0,time:this.time+i,emote,showCue:false,
+      poseChampionAvatar(rig,{mode:'idle',walkSpeed:0,time:this.time+i,emote,
+        showCue:!!this.wardrobeCue, wardrobe:!!this.wardrobeCue, reducedMotion:this.reduced,
+        idleClock:this.idleSmoking && !this.reduced ? now/1000 : undefined,
+        syncedIdleAge:this.getIdleAge?.(i),
         dt:playing ? dt : this.reduced ? 0 : dt*(.9+i*.05)});
       r.render(this.scene,cam);
       rig.root.visible = false;

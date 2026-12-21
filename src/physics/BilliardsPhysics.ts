@@ -1,3 +1,4 @@
+import { CAROM_OFFSET, CORNER_GAP, SIDE_GAP, POOL_POCKETS, railTopY } from './TableDimensions';
 import type {
   BallKind,
   BallState,
@@ -59,18 +60,10 @@ export function createTableSpec(mode: GameMode): TableSpec {
     };
   }
 
-  // 9ft Tournament Pool Table (2.54m x 1.27m) aligned to Hitman Pool Table mesh
+  // 9ft Tournament Pool Table (2.54m x 1.27m)
   const halfLength = 1.27;
   const halfWidth = 0.635;
-  const pockets: PocketDef[] = [
-    { id: 0, x: -1.292, z: -0.658, radius: 0.068, isCorner: true },
-    { id: 1, x: 0.0,    z: -0.680, radius: 0.064, isCorner: false },
-    { id: 2, x: 1.292,  z: -0.658, radius: 0.068, isCorner: true },
-    { id: 3, x: -1.292, z: 0.658,  radius: 0.068, isCorner: true },
-    { id: 4, x: 0.0,    z: 0.680,  radius: 0.064, isCorner: false },
-    { id: 5, x: 1.292,  z: 0.658,  radius: 0.068, isCorner: true },
-  ];
-
+  const pockets = POOL_POCKETS.map(p => ({ ...p }));
   return {
     mode,
     isCarom: false,
@@ -125,7 +118,7 @@ export function createInitialBalls(mode: GameMode, spec: TableSpec): BallState[]
     // Red (102) at foot spot (+0.71, 0)
     // Object Yellow (101) at head spot (-0.71, 0)
     // Cue White (0) on head string offset by 0.182m in Z
-    balls.push(makeBall(0, 'Bi Trắng', 'caromWhite', spec.headStringX, 0.182, spec));
+    balls.push(makeBall(0, 'Bi Trắng', 'caromWhite', spec.headStringX, CAROM_OFFSET, spec));
     balls.push(makeBall(101, 'Bi Vàng', 'caromYellow', spec.headStringX, 0, spec));
     balls.push(makeBall(102, 'Bi Đỏ', 'caromRed', spec.footSpotX, 0, spec));
     return balls;
@@ -246,9 +239,28 @@ export function applyCueStrike(
   }
 
   const R = cueBall.radius;
-  const miscued = false;
+  const miscued = Boolean(params.miscued);
 
-  const { baseSpeed, curvedPower, effTipX, effTipY, shotYaw } = computeShotLaunch(params);
+  const launch = computeShotLaunch(params);
+  let baseSpeed = launch.baseSpeed;
+  const curvedPower = launch.curvedPower;
+  const effTipX = launch.effTipX;
+  const effTipY = launch.effTipY;
+  let shotYaw = launch.shotYaw;
+
+  if (miscued) {
+    const pScale =
+      typeof params.miscuePowerScale === 'number' && Number.isFinite(params.miscuePowerScale)
+        ? Math.max(0.12, Math.min(0.65, params.miscuePowerScale))
+        : 0.28;
+    const yawDelta =
+      typeof params.miscueYawDelta === 'number' && Number.isFinite(params.miscueYawDelta)
+        ? Math.max(-0.55, Math.min(0.55, params.miscueYawDelta))
+        : 0.22;
+    baseSpeed = Math.max(0.18, baseSpeed * pScale);
+    shotYaw += yawDelta;
+  }
+
   const elevRad = (Math.max(2, Math.min(72, params.elevationDeg)) * Math.PI) / 180;
 
   // Direction unit vector in XZ
@@ -257,6 +269,8 @@ export function applyCueStrike(
   // Right perpendicular vector in XZ: (dir x up) -> (-dirZ, dirX)
   const rightX = -dirZ;
   const rightZ = dirX;
+  void rightX;
+  void rightZ;
 
   // Horizontal speed reduced by cos(elevation); steep downward hit creates subtle hop
   const horizFactor = Math.cos(elevRad);
@@ -266,8 +280,8 @@ export function applyCueStrike(
   cueBall.vel.x = dirX * vHoriz;
   cueBall.vel.z = dirZ * vHoriz;
 
-  // Vertical hop on deliberate elevated cue strikes (jump / steep massé)
-  if (params.elevationDeg >= 18 && curvedPower > 0.28 && effTipY <= 0.35) {
+  // Vertical hop on deliberate elevated cue strikes (jump / steep massé) — suppressed on miscue
+  if (!miscued && params.elevationDeg >= 18 && curvedPower > 0.28 && effTipY <= 0.35) {
     const hopVel = Math.sin(elevRad) * baseSpeed * 0.36;
     if (hopVel > 0.26) {
       cueBall.vel.y = Math.min(2.65, hopVel);
@@ -279,31 +293,14 @@ export function applyCueStrike(
     cueBall.vel.y = 0;
   }
 
-  // Angular impulse from off-center cue tip contact:
-  // For sphere I = 2/5 * m * R^2 => omega = (5 / (2*R)) * v * offset_ratio
-  // Rolling reference: |v| / R. Top spin (+effTipY) gives extra forward roll; draw (-effTipY) gives backspin.
-  // In Y-up coords: forward motion along (dirX, 0, dirZ) corresponds to rolling spin around right vector (rightX, 0, rightZ)
-  // Wait: check v_bottom = v + omega x (-R j).
-  // For omega = (wx, 0, wz): omega x (0, -R, 0) = (wz * R, 0, -wx * R).
-  // Pure rolling requires v_bottom = 0 => vx + wz*R = 0 => wz = -vx/R, and vz - wx*R = 0 => wx = vz/R!
-  // Let's verify: rightX = -dirZ, rightZ = dirX. Wait:
-  // (+1/R) * (dirZ, 0, -dirX): wx = +dirZ/R = vz/R, wz = -dirX/R = -vx/R!
-  // Yes!! Forward rolling axis = (dirZ, 0, -dirX)! Let's double check with dir=(1,0,0) (+X):
-  // Rolling ball moving +X needs clockwise spin around -Z (right-hand rule: thumb pointing -Z curls top +Y toward +X).
-  // Indeed (dirZ, 0, -dirX) = (0, 0, -1)!
   const rollAxisX = dirZ;
   const rollAxisZ = -dirX;
 
-  // Physical chalked leather-tip miscue limit: max contact offset a_max ~= 0.52R -> omega_max = (5/2)*(0.52)*v/R = 1.30*v/R.
-  // Mapping UI boundary |effTip| <= 0.85 to 1.30*v/R gives spinGain = (1.53 / R) * vHoriz.
-  const spinGain = (1.53 / R) * vHoriz;
+  const spinDamp = miscued ? 0.14 : 1.0;
+  const spinGain = (1.53 / R) * vHoriz * spinDamp;
   const forwardSpinMag = effTipY * spinGain;
 
-  // Sidespin (english) tilted perpendicular to elevated cue shaft (theta = elevRad):
-  // - Vertical component cos(elevRad) gives standard english around +Y.
-  // - Forward-axis component sin(elevRad) naturally produces subtle level-cue swerve (4-8 deg)
-  //   and seamless full Massé curve at steep elevations (25-70 deg) via 3D cloth slip!
-  const totalEnglishSpin = effTipX * (1.48 / R) * baseSpeed;
+  const totalEnglishSpin = effTipX * (1.48 / R) * baseSpeed * spinDamp;
   const sideSpinMag = totalEnglishSpin * Math.cos(elevRad);
   const axialSwerveSpin = totalEnglishSpin * Math.sin(elevRad);
 
@@ -572,11 +569,11 @@ function isNearPocketGap(ball: BallState, rail: CushionEvent['rail'], spec: Tabl
   const z = ball.pos.z;
   if (rail === 'left' || rail === 'right') {
     // Corner pocket opening along Z near ±halfWidth
-    return Math.abs(z) > spec.halfWidth - 0.068;
+    return Math.abs(z) > spec.halfWidth - CORNER_GAP;
   }
   // Top or bottom rail: corner openings near ±halfLength, plus side pocket near X=0
-  if (Math.abs(x) > spec.halfLength - 0.068) return true;
-  if (Math.abs(x) < 0.062) return true;
+  if (Math.abs(x) > spec.halfLength - CORNER_GAP) return true;
+  if (Math.abs(x) < SIDE_GAP) return true;
   return false;
 }
 
@@ -592,7 +589,7 @@ function markBallJumpedOff(
   if (b.offTable) return;
   b.offTable = true;
   b.inAir = true;
-  const railTopCenterY = spec.bedY + spec.cushionHeight + b.radius * 0.92;
+  const railTopCenterY = railTopY(spec.isCarom) + b.radius * 0.96;
   if (b.pos.y < railTopCenterY) {
     b.pos.y = railTopCenterY;
   }
@@ -644,7 +641,7 @@ function resolveOffTableBoundaries(b: BallState, spec: TableSpec, callbacks?: Ph
   }
 
   // Solid outer table cabinet collision once ball drops below the wooden rail top
-  if (b.pos.y < spec.bedY + spec.cushionHeight) {
+  if (b.pos.y < railTopY(spec.isCarom)) {
     const cabX = outer.outerHalfX + b.radius;
     const cabZ = outer.outerHalfZ + b.radius;
     if (Math.abs(b.pos.x) < cabX && Math.abs(b.pos.z) < cabZ) {
@@ -693,23 +690,27 @@ function resolveRailAndPockets(
       return;
     }
 
-    // Pocket jaw beveled corners so slightly off-target shots rattle authentically!
-    // Corner jaw tips sit ~0.072m from corner along rails; side jaw tips sit at |x|=0.064m, |z|=halfWidth
+    // Pocket jaw beveled corners aligned tangent to GitroTables cushion noses (CORNER_GAP / SIDE_GAP)
+    // so rail-hugging shots never hit an inward step, while angled jaw contacts rattle authentically.
+    const jawRadius = 0.006;
+    const cJawX = spec.halfLength - CORNER_GAP;
+    const cJawZ = spec.halfWidth - CORNER_GAP;
+    const outZ = spec.halfWidth + jawRadius;
+    const outX = spec.halfLength + jawRadius;
     const jawPoints: [number, number][] = [
-      [-spec.halfLength + 0.072, -spec.halfWidth - 0.004],
-      [-spec.halfLength - 0.004, -spec.halfWidth + 0.072],
-      [spec.halfLength - 0.072, -spec.halfWidth - 0.004],
-      [spec.halfLength + 0.004, -spec.halfWidth + 0.072],
-      [-spec.halfLength + 0.072, spec.halfWidth + 0.004],
-      [-spec.halfLength - 0.004, spec.halfWidth - 0.072],
-      [spec.halfLength - 0.072, spec.halfWidth + 0.004],
-      [spec.halfLength + 0.004, spec.halfWidth - 0.072],
-      [-0.066, -spec.halfWidth - 0.005],
-      [0.066, -spec.halfWidth - 0.005],
-      [-0.066, spec.halfWidth + 0.005],
-      [0.066, spec.halfWidth + 0.005],
+      [-cJawX, -outZ],
+      [-outX, -cJawZ],
+      [cJawX, -outZ],
+      [outX, -cJawZ],
+      [-cJawX, outZ],
+      [-outX, cJawZ],
+      [cJawX, outZ],
+      [outX, cJawZ],
+      [-SIDE_GAP, -outZ],
+      [SIDE_GAP, -outZ],
+      [-SIDE_GAP, outZ],
+      [SIDE_GAP, outZ],
     ];
-    const jawRadius = 0.011;
     const minD = b.radius + jawRadius;
     for (const [jx, jz] of jawPoints) {
       const dx = b.pos.x - jx;
@@ -864,7 +865,7 @@ function stepOffTableBall(b: BallState, spec: TableSpec, dt: number, callbacks?:
     b.pos.y >= spec.bedY;
 
   const supportY = overWoodApron
-    ? spec.bedY + spec.cushionHeight + b.radius * 0.95
+    ? railTopY(spec.isCarom) + b.radius * 0.98
     : b.radius; // Room floor at y = 0
 
   if (b.inAir || b.pos.y > supportY + 1e-4 || b.vel.y > 1e-4) {
@@ -940,13 +941,30 @@ function stepOffTableBall(b: BallState, spec: TableSpec, dt: number, callbacks?:
 function stepSingleBallCloth(b: BallState, spec: TableSpec, dt: number, callbacks?: PhysicsCallbacks) {
   sanitizeBallMotion(b, spec);
   if (b.pocketed) {
-    // Drop slightly into pocket chute & settle
+    // Drop cleanly inside the 3D pocket cup liner without clipping the cloth or leather rim
+    const pocket = b.pocketIndex >= 0 ? spec.pockets.find((p) => p.id === b.pocketIndex) : undefined;
     const dropFloor = spec.bedY - 0.12;
     if (b.pos.y > dropFloor) {
       b.vel.y -= GRAVITY * dt;
       b.pos.x += b.vel.x * dt;
       b.pos.y += b.vel.y * dt;
       b.pos.z += b.vel.z * dt;
+      if (pocket) {
+        const pull = Math.min(1, 22 * dt);
+        b.pos.x += (pocket.x - b.pos.x) * pull;
+        b.pos.z += (pocket.z - b.pos.z) * pull;
+        const dx = b.pos.x - pocket.x;
+        const dz = b.pos.z - pocket.z;
+        const dist = Math.hypot(dx, dz);
+        const maxCupClearance = Math.max(0.008, pocket.radius - b.radius - 0.003);
+        if (b.pos.y < spec.bedY + b.radius * 0.92 && dist > maxCupClearance) {
+          const s = maxCupClearance / dist;
+          b.pos.x = pocket.x + dx * s;
+          b.pos.z = pocket.z + dz * s;
+          b.vel.x *= 0.3;
+          b.vel.z *= 0.3;
+        }
+      }
       if (b.pos.y <= dropFloor) {
         b.pos.y = dropFloor;
         b.vel.x = 0;

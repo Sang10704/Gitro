@@ -5,13 +5,349 @@ export type AssistLevel = 'full' | 'short' | 'realistic';
 export type StrokeStyle = 'pullRelease' | 'realStroke';
 export type CameraMode = 'walk' | 'aim';
 export type ChampionId = 'braum' | 'ekko' | 'masteryi' | 'nasus' | 'spiderman' | 'naruto';
+export type CueId =
+  | 'classic'
+  | 'carbon'
+  | 'pvc'
+  | 'bamboo'
+  | 'mop'
+  | 'tube'
+  | 'ruler'
+  | 'katana'
+  | 'silverbolt'
+  | 'goldpearl'
+  | 'platcrystal'
+  | 'diamondice'
+  | 'mastercrimson';
 export type EmoteId = 'laugh' | 'clap' | 'jump' | 'wave' | 'flex' | 'shrug';
 export type MapId = 'club' | 'football' | 'square' | 'modern';
+export type ClothId =
+  | 'navy'
+  | 'emerald'
+  | 'slate'
+  | 'burgundy'
+  | 'camel'
+  | 'charcoal'
+  | 'royalpurple'
+  | 'gitro_navy'
+  | 'gitro_wine'
+  | 'gitro_obsidian';
+
+export const DEFAULT_CLOTH_ID: ClothId = 'navy';
+
+export const CLOTH_IDS: readonly ClothId[] = [
+  'navy',
+  'emerald',
+  'slate',
+  'burgundy',
+  'camel',
+  'charcoal',
+  'royalpurple',
+  'gitro_navy',
+  'gitro_wine',
+  'gitro_obsidian',
+] as const;
+
+export function normalizeClothId(raw: unknown): ClothId {
+  if (
+    raw === 'navy' ||
+    raw === 'emerald' ||
+    raw === 'slate' ||
+    raw === 'burgundy' ||
+    raw === 'camel' ||
+    raw === 'charcoal' ||
+    raw === 'royalpurple' ||
+    raw === 'gitro_navy' ||
+    raw === 'gitro_wine' ||
+    raw === 'gitro_obsidian'
+  ) {
+    return raw;
+  }
+  return DEFAULT_CLOTH_ID;
+}
+
+export interface ClothInfo {
+  id: ClothId;
+  name: string;
+  shortName: string;
+  subtitle: string;
+  color: string;
+  spotColor: string;
+  logoStyle: 'none' | 'silver' | 'gold';
+  logoOpacity: number;
+  tagline: string;
+}
+
+export const CLOTHS: Record<ClothId, ClothInfo> = {
+  navy: {
+    id: 'navy',
+    name: 'Nỉ Xanh Navy Giải Đấu',
+    shortName: 'Xanh Navy',
+    subtitle: 'Màu tiêu chuẩn · Tương phản chuẩn TV',
+    color: '#12639b',
+    spotColor: '#0b3857',
+    logoStyle: 'none',
+    logoOpacity: 0,
+    tagline: 'Nỉ dệt len mịn xanh Navy tiêu chuẩn giải đấu, áp dụng cố định trong Đấu Rank.',
+  },
+  emerald: {
+    id: 'emerald',
+    name: 'Nỉ Xanh Lục Bảo CLB',
+    shortName: 'Lục Bảo',
+    subtitle: 'Xanh lá truyền thống · Dịu mắt',
+    color: '#0f6a4b',
+    spotColor: '#083b29',
+    logoStyle: 'none',
+    logoOpacity: 0,
+    tagline: 'Sắc xanh lục bảo cổ điển của các câu lạc bộ bida truyền thống.',
+  },
+  slate: {
+    id: 'slate',
+    name: 'Nỉ Xám Đá Phiến',
+    shortName: 'Xám Đá',
+    subtitle: 'Xám lạnh trung tính · Tôn mọi màu bi',
+    color: '#3f4a54',
+    spotColor: '#dce5ec',
+    logoStyle: 'none',
+    logoOpacity: 0,
+    tagline: 'Tông xám đá phiến trung tính hiện đại, làm nổi rõ cả bi sáng lẫn bi số 8 đen.',
+  },
+  burgundy: {
+    id: 'burgundy',
+    name: 'Nỉ Đỏ Rượu Vang',
+    shortName: 'Đỏ Vang',
+    subtitle: 'Đỏ trầm cổ điển · Tách biệt bi đỏ',
+    color: '#5e1d28',
+    spotColor: '#ebd9c8',
+    logoStyle: 'none',
+    logoOpacity: 0,
+    tagline: 'Đỏ rượu vang trầm ấm, hạ độ chói để tách rõ đường nét với bi số 3 và bi đỏ Carom.',
+  },
+  camel: {
+    id: 'camel',
+    name: 'Nỉ Vàng Đồng Cát',
+    shortName: 'Vàng Đồng',
+    subtitle: 'Vàng cát trầm · Không lóa đèn bàn',
+    color: '#785e2f',
+    spotColor: '#f5ead6',
+    logoStyle: 'none',
+    logoOpacity: 0,
+    tagline: 'Sắc vàng đồng cát trầm dưới ánh đèn ấm, giữ rõ ranh giới bi số 1, bi số 9 và tia ngắm.',
+  },
+  charcoal: {
+    id: 'charcoal',
+    name: 'Nỉ Đen Than Chì',
+    shortName: 'Đen Chì',
+    subtitle: 'Than chì ánh kim · Tách viền bi 8',
+    color: '#242a33',
+    spotColor: '#cbd5e1',
+    logoStyle: 'none',
+    logoOpacity: 0,
+    tagline: 'Đen than chì nhám mịn, đủ độ sáng nền để tách rõ viền bi số 8 và bóng đổ tiếp xúc.',
+  },
+  royalpurple: {
+    id: 'royalpurple',
+    name: 'Nỉ Tím Hoàng Gia',
+    shortName: 'Tím Trầm',
+    subtitle: 'Tím mận sâu · Phong cách phòng VIP',
+    color: '#3a2352',
+    spotColor: '#e9d8fd',
+    logoStyle: 'none',
+    logoOpacity: 0,
+    tagline: 'Sắc tím mận hoàng gia trầm sâu, tách biệt hoàn toàn với bi số 4 tím tươi.',
+  },
+  gitro_navy: {
+    id: 'gitro_navy',
+    name: 'Nỉ Gitro Pro Xanh Navy',
+    shortName: 'Gitro Navy',
+    subtitle: 'In chìm Logo Gitro bạc · Bản giải đấu',
+    color: '#11588a',
+    spotColor: '#cbe4f8',
+    logoStyle: 'silver',
+    logoOpacity: 0.16,
+    tagline: 'Nỉ xanh Navy thẫm dệt chìm huy hiệu Gitro Billiards Club ánh bạc ở chính tâm bàn.',
+  },
+  gitro_wine: {
+    id: 'gitro_wine',
+    name: 'Nỉ Gitro Club Đỏ Vang',
+    shortName: 'Gitro Đỏ',
+    subtitle: 'In chìm Logo Gitro vàng · Bản phòng VIP',
+    color: '#561923',
+    spotColor: '#f3dec2',
+    logoStyle: 'gold',
+    logoOpacity: 0.18,
+    tagline: 'Nỉ đỏ rượu vang sẫm in chìm huy hiệu Gitro ánh vàng đồng tại tâm bàn.',
+  },
+  gitro_obsidian: {
+    id: 'gitro_obsidian',
+    name: 'Nỉ Gitro Hoàng Kim Đen',
+    shortName: 'Gitro Đen',
+    subtitle: 'In chìm Logo Gitro vàng · Bản cao cấp',
+    color: '#20262e',
+    spotColor: '#f4d395',
+    logoStyle: 'gold',
+    logoOpacity: 0.19,
+    tagline: 'Nỉ than chì Obsidian kết hợp huy hiệu Gitro mạ vàng mảnh dệt chìm giữa mặt bàn.',
+  },
+};
+
+export const CUE_IDS: readonly CueId[] = [
+  'classic',
+  'pvc',
+  'bamboo',
+  'tube',
+  'ruler',
+  'mop',
+  'katana',
+  'carbon',
+  'silverbolt',
+  'goldpearl',
+  'platcrystal',
+  'diamondice',
+  'mastercrimson',
+] as const;
+
+export function normalizeCueId(raw: unknown): CueId {
+  if (
+    raw === 'carbon' ||
+    raw === 'pvc' ||
+    raw === 'bamboo' ||
+    raw === 'mop' ||
+    raw === 'tube' ||
+    raw === 'ruler' ||
+    raw === 'katana' ||
+    raw === 'silverbolt' ||
+    raw === 'goldpearl' ||
+    raw === 'platcrystal' ||
+    raw === 'diamondice' ||
+    raw === 'mastercrimson' ||
+    raw === 'classic'
+  ) {
+    return raw;
+  }
+  return 'classic';
+}
+
+export interface CueInfo {
+  id: CueId;
+  name: string;
+  shortName: string;
+  subtitle: string;
+  accentColor: string;
+  tagline: string;
+}
+
+export const CUES: Record<CueId, CueInfo> = {
+  classic: {
+    id: 'classic',
+    name: 'Gỗ cổ điển',
+    shortName: 'Gỗ cổ điển',
+    subtitle: 'Ngọn gỗ phong · Chuôi cẩm 4 chĩa',
+    accentColor: '#d9a45b',
+    tagline: 'Ngọn gỗ phong Canada, khớp đồng thau, chuôi gỗ cẩm ghép 4 chĩa.',
+  },
+  carbon: {
+    id: 'carbon',
+    name: 'Carbon',
+    shortName: 'Carbon',
+    subtitle: 'Sợi carbon 3K · Khớp Titan',
+    accentColor: '#06b6d4',
+    tagline: 'Ngọn sợi carbon đan 3K, khớp nối Titan và tay cầm bọc da.',
+  },
+  pvc: {
+    id: 'pvc',
+    name: 'Ống nước',
+    shortName: 'Ống nước',
+    subtitle: 'Ống nhựa uPVC Ø27 · Măng sông nối',
+    accentColor: '#6090b2',
+    tagline: 'Ống uPVC Ø27 nối măng sông giữa thân, đầu thu băng keo đen và nắp bịt gân.',
+  },
+  bamboo: {
+    id: 'bamboo',
+    name: 'Cây tre',
+    shortName: 'Cây tre',
+    subtitle: 'Thân tre 7 đốt · Cổ quấn dây gai',
+    accentColor: '#a8b848',
+    tagline: 'Thân tre già 7 đốt nổi tự nhiên, cổ đầu cơ quấn dây gai.',
+  },
+  mop: {
+    id: 'mop',
+    name: 'Cây lau',
+    shortName: 'Cây lau',
+    subtitle: 'Ống inox tăng đưa · Ngàm nhựa xoắn',
+    accentColor: '#14b8a6',
+    tagline: 'Cán inox tháo bông lau, giữ đầu ren xoắn, khóa tăng đưa và mút cầm tay.',
+  },
+  tube: {
+    id: 'tube',
+    name: 'Bóng đèn tuýp',
+    shortName: 'Đèn tuýp',
+    subtitle: 'Thủy tinh trắng mờ · Hai đầu bọc nhôm',
+    accentColor: '#bfe6ff',
+    tagline: 'Ống huỳnh quang 1m47 bọc nhôm cũ, nhấp nháy trắng lạnh khi ngắm và kêu bộp rè khi chọc bi.',
+  },
+  ruler: {
+    id: 'ruler',
+    name: 'Thước gỗ giáo viên',
+    shortName: 'Thước gỗ',
+    subtitle: 'Gỗ vàng nhạt · Vạch chia cm/mm',
+    accentColor: '#eab308',
+    tagline: 'Thước gỗ bảng đen bản dài với vạch chia centimet in đậm và vết trầy phấn cũ.',
+  },
+  katana: {
+    id: 'katana',
+    name: 'Kiếm Katana',
+    shortName: 'Katana',
+    subtitle: 'Vỏ đen bóng · Cán quấn dây vải',
+    accentColor: '#e11d48',
+    tagline: 'Kiếm Katana tra vỏ sơn mài đen đỏ, tsuba gọn gàng không che góc ngắm.',
+  },
+  silverbolt: {
+    id: 'silverbolt',
+    name: 'Ngân Tiễn Bạch Ngân',
+    shortName: 'Ngân Tiễn',
+    subtitle: 'Thưởng Rank Bạc · Hợp kim bạc phay',
+    accentColor: '#cbd5e1',
+    tagline: 'Ngọn gỗ tần bì xám khói, khớp thép chrome phay bóng và thân hợp kim bạc tối giản.',
+  },
+  goldpearl: {
+    id: 'goldpearl',
+    name: 'Hoàng Kim Khảm Xà Cừ',
+    shortName: 'Hoàng Kim',
+    subtitle: 'Thưởng Rank Vàng · Gỗ mun khảm rồng',
+    accentColor: '#f59e0b',
+    tagline: 'Gỗ mun đen tuyền khảm rồng vàng đồng và xà cừ đổi sắc, tay cầm bọc da đỏ rượu vang.',
+  },
+  platcrystal: {
+    id: 'platcrystal',
+    name: 'Bạch Kim Thiên Thanh',
+    shortName: 'Bạch Kim',
+    subtitle: 'Thưởng Rank Bạch Kim · Lưới tinh thể',
+    accentColor: '#a5b4fc',
+    tagline: 'Ngọn trắng sứ phủ bóng, thân sơn mài indigo khảm tinh thể bạch kim và tay cầm da xanh đêm.',
+  },
+  diamondice: {
+    id: 'diamondice',
+    name: 'Lam Ngọc Băng Giá',
+    shortName: 'Kim Cương',
+    subtitle: 'Thưởng Rank Kim Cương · Giác cắt 8 cạnh',
+    accentColor: '#38bdf8',
+    tagline: 'Khớp bát giác cắt kim cương lam ngọc phát quang nhẹ trên nền sơn mài đại dương thẫm.',
+  },
+  mastercrimson: {
+    id: 'mastercrimson',
+    name: 'Huyết Long Vương Miện',
+    shortName: 'Cao Thủ',
+    subtitle: 'Thưởng Rank Cao Thủ · Vương miện hồng ngọc',
+    accentColor: '#fb7185',
+    tagline: 'Sơn mài đen dung nham khảm vảy phượng hoàng vàng hồng, khớp vương miện phát sáng ruby.',
+  },
+};
 
 export const MAP_IDS: readonly MapId[] = ['club', 'football', 'square', 'modern'] as const;
 
 export const MAP_LABELS: Record<MapId, string> = {
-  club: 'CLB Cổ điển',
+  club: 'Gitro Gallery',
   football: 'Sân banh',
   square: 'Phòng vuông',
   modern: 'Phòng Modern',
@@ -88,11 +424,12 @@ export const CHAMPIONS: Record<ChampionId, ChampionInfo> = {
     tagline: 'Tay cơ lực sĩ với cú phá bi uy lực và phong thái điềm tĩnh.',
     heightMeters: 1.60,
     eyeHeight: 1.44,
-    modelPath: './assets/champions/Braum/Braum_Base.dae',
+    modelPath: './assets/mixamo-champions/braum.fbx',
     cueHandOffset: { x: 0.28, y: 0.90, z: 0.20 },
-    scaleFactor: 0.01,
+    scaleFactor: 1.0,
     facingYawOffset: Math.PI,
     hasSkeleton: true,
+    isNativeMixamo: true,
   },
   ekko: {
     id: 'ekko',
@@ -104,11 +441,12 @@ export const CHAMPIONS: Record<ChampionId, ChampionInfo> = {
     tagline: 'Nhanh nhẹn, đọc đường bi 3 băng và tính toán góc chạm siêu chuẩn.',
     heightMeters: 1.48,
     eyeHeight: 1.34,
-    modelPath: './assets/champions/Ekko/Ekko.dae',
+    modelPath: './assets/mixamo-champions/ekko.fbx',
     cueHandOffset: { x: 0.22, y: 0.86, z: 0.20 },
-    scaleFactor: 0.0088,
+    scaleFactor: 1.0,
     facingYawOffset: Math.PI,
     hasSkeleton: true,
+    isNativeMixamo: true,
   },
   masteryi: {
     id: 'masteryi',
@@ -120,11 +458,12 @@ export const CHAMPIONS: Record<ChampionId, ChampionInfo> = {
     tagline: 'Tập trung tuyệt đối với những cú đánh Líp gom bi mượt mà.',
     heightMeters: 1.54,
     eyeHeight: 1.40,
-    modelPath: './assets/champions/Master Yi/MasterYi.dae',
+    modelPath: './assets/mixamo-champions/masteryi.fbx',
     cueHandOffset: { x: 0.24, y: 0.88, z: 0.20 },
-    scaleFactor: 0.0128,
+    scaleFactor: 1.0,
     facingYawOffset: Math.PI,
     hasSkeleton: true,
+    isNativeMixamo: true,
   },
   nasus: {
     id: 'nasus',
@@ -136,11 +475,12 @@ export const CHAMPIONS: Record<ChampionId, ChampionInfo> = {
     tagline: 'Uy nghiêm và điềm đạm, bậc thầy gài bi an toàn và thế khó.',
     heightMeters: 1.62,
     eyeHeight: 1.46,
-    modelPath: './assets/champions/Nasus/Nasus.dae',
+    modelPath: './assets/mixamo-champions/nasus.fbx',
     cueHandOffset: { x: 0.26, y: 0.92, z: 0.22 },
-    scaleFactor: 0.0096,
+    scaleFactor: 1.0,
     facingYawOffset: Math.PI,
     hasSkeleton: true,
+    isNativeMixamo: true,
   },
   spiderman: {
     id: 'spiderman',
@@ -236,6 +576,12 @@ export interface TableSpec {
   footSpotX: number;
 }
 
+export interface ChalkSpot {
+  x: number;
+  z: number;
+  yaw: number;
+}
+
 export interface ShotParams {
   cueBallId: number;
   aimAngle: number;      // radians in XZ plane (0 = +X, PI/2 = +Z)
@@ -245,6 +591,9 @@ export interface ShotParams {
   power: number;         // 0.02..1.0 (maps to cue speed m/s)
   chalked: boolean;
   autoChalk: boolean;
+  miscued?: boolean;
+  miscueYawDelta?: number;
+  miscuePowerScale?: number;
 }
 
 export interface CushionEvent {
@@ -274,8 +623,10 @@ export interface ShotOutcome {
 
 export interface PlayerProfile {
   index: number;
+  userId?: string;
   name: string;
   champion: ChampionId;
+  cue?: CueId;
   isAI: boolean;
   isRemote: boolean;
   score: number;
@@ -287,6 +638,8 @@ export interface PlayerProfile {
   teamIndex?: 0 | 1;
   rankPoints?: number;
   isAdmin?: boolean;
+  chalkCharges?: number;
+  noChalkStreak?: number;
 }
 
 export interface BalklineZoneState {
@@ -317,14 +670,19 @@ export interface MatchState {
   lastOutcome: ShotOutcome | null;
   liveCueCushions: number;
   liveHitBalls: number[];
-  chalkRemaining: number; // 0..10 shots before chalk wears low
+  chalkRemaining: number; // 0..3 safe shots before chalk runs out
+  chalkSpot?: ChalkSpot | null;
   balkline: BalklineZoneState;
   phase: 'aiming' | 'simulating' | 'aiThinking' | 'ballPlacement' | 'gameOver';
   isRanked?: boolean;
   teamSize?: 1 | 2;
+  initialChalkSpot?: ChalkSpot | null;
 }
 
 export interface RemoteAvatarState {
+  idleSinceMs?: number;
+  pitch?: number;
+  lookYaw?: number;
   x: number;
   z: number;
   yaw: number;
@@ -341,8 +699,11 @@ export interface RemoteAvatarState {
 }
 
 export interface Seat {
+  idleSinceMs?: number;
+  userId?: string;
   name: string;
   champion: ChampionId;
+  cue?: CueId;
   ready: boolean;
   rankPoints?: number;
   teamIndex?: 0 | 1;
@@ -350,6 +711,7 @@ export interface Seat {
 }
 export interface SpectatorProfile {
   id: string;
+  userId?: string;
   name: string;
   champion: ChampionId;
   isAdmin?: boolean;
@@ -369,15 +731,19 @@ export interface RoomCreateOptions {
   roomName: string;
   hostName: string;
   hostChampion: ChampionId;
+  hostCue?: CueId;
+  hostCloth?: ClothId;
   hostRankPoints?: number;
   gameMode: GameMode;
   mapId?: MapId;
+  clothId?: ClothId;
   assistLevel: AssistLevel;
   targetScore: number;
   isPublic: boolean;
   password?: string;
   isRanked?: boolean;
   teamSize?: 1 | 2;
+  chalkEnabled?: boolean;
 }
 
 export interface RoomListing {
@@ -389,8 +755,10 @@ export interface RoomListing {
   guestChampion?: ChampionId;
   gameMode: GameMode;
   mapId?: MapId;
+  clothId?: ClothId;
   assistLevel: AssistLevel;
   targetScore: number;
+  chalkEnabled?: boolean;
   isPublic: boolean;
   hasPassword: boolean;
   status: 'waiting' | 'playing';
@@ -407,6 +775,7 @@ export interface MatchConfig {
   seats?: Seat[];
   gameMode: GameMode;
   mapId?: MapId;
+  clothId?: ClothId;
   matchMode: MatchMode;
   aiDifficulty: AIDifficulty;
   assistLevel: AssistLevel;
@@ -414,8 +783,11 @@ export interface MatchConfig {
   autoChalk: boolean;
   p1Champion: ChampionId;
   p2Champion: ChampionId;
+  p1Cue?: CueId;
+  p2Cue?: CueId;
   p1Name: string;
   p2Name: string;
+  p1UserId?: string;
   p1RankPoints?: number;
   p1IsAdmin?: boolean;
   targetScore: number;
@@ -424,6 +796,7 @@ export interface MatchConfig {
   hasPassword?: boolean;
   isRanked?: boolean;
   teamSize?: 1 | 2;
+  initialChalkSpot?: ChalkSpot | null;
 }
 
 export type LiveBallTuple = [
@@ -445,13 +818,13 @@ export type LiveBallTuple = [
 ];
 
 export type NetPacket =
-  | { type: 'lobby_emote'; emoteId: EmoteId; senderSeat?: number; spectatorId?: string }
+  | { type: 'lobby_emote'; emoteId: EmoteId; senderSeat?: number; spectatorId?: string; idleSinceMs?: number }
   | TableState
-  | { type: 'table_settings'; gameMode: GameMode; mapId?: MapId; maxPlayers: number; assistLevel: AssistLevel; targetScore: number }
+  | { type: 'table_settings'; gameMode: GameMode; mapId?: MapId; maxPlayers: number; assistLevel: AssistLevel; targetScore: number; chalkEnabled?: boolean }
   | { type: 'return_table' }
   | { type: 'lobby_sync'; config: MatchConfig; guestReady: boolean; guestChampion: ChampionId; guestName: string; roomName?: string }
-  | { type: 'guest_join'; champion: ChampionId; name: string; password?: string; rankPoints?: number }
-  | { type: 'guest_pick'; champion: ChampionId; name: string; ready: boolean; rankPoints?: number }
+  | { type: 'guest_join'; champion: ChampionId; cue?: CueId; name: string; password?: string; rankPoints?: number }
+  | { type: 'guest_pick'; champion: ChampionId; cue?: CueId; name: string; ready: boolean; rankPoints?: number }
   | { type: 'room_rejected'; reason: string }
   | { type: 'start_match'; config: MatchConfig; balls: BallState[] }
   | { type: 'avatar_state'; senderSeat?: number; spectatorId?: string; state: RemoteAvatarState }
@@ -465,6 +838,7 @@ export type NetPacket =
   | { type: 'rematch'; config: MatchConfig; balls: BallState[] }
   | { type: 'rematch_request'; senderSeat?: number }
   | { type: 'shot_clock_extend'; seat?: number }
+  | { type: 'chalk_cue'; seat: number; nextSpot: ChalkSpot }
   | { type: 'chat_ping'; text: string; sender?: string; isAdmin?: boolean }
   | { type: 'emote'; emoteId: EmoteId; senderSeat?: number; spectatorId?: string; senderName?: string }
   | {

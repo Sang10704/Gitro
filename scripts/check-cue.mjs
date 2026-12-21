@@ -14,8 +14,17 @@ const vite = await createServer({
 const { AssetLoader, poseChampionAvatar } = await vite.ssrLoadModule('/src/assets/AssetLoader.ts');
 const { CHAMPIONS } = await vite.ssrLoadModule('/src/types/game.ts');
 const { buildBilliardsClipsOnXbot, palmOffset } = await vite.ssrLoadModule('/src/assets/MixamoRetargeter.ts');
-const { sampleStroke, cueLine, cueTravel } = await vite.ssrLoadModule('/src/scene/CueStroke.ts');
+const { canShowOnlineAim, captureStroke, sampleStroke, cueLine, cueTravel } = await vite.ssrLoadModule('/src/scene/CueStroke.ts');
 await vite.close();
+
+// A late aim snapshot must not reattach the cue during recovery or simulation.
+const match = { phase: 'aiming', activePlayerIndex: 1 };
+assert.equal(canShowOnlineAim(match, 1, true), false);
+match.phase = 'simulating';
+assert.equal(canShowOnlineAim(match, 1, false), false);
+match.phase = 'aiming';
+assert.equal(canShowOnlineAim(match, 0, false), false);
+assert.equal(canShowOnlineAim(match, 1, false), true);
 
 globalThis.window = globalThis.self = globalThis;
 globalThis.URL.createObjectURL = () => 'blob:stub';
@@ -84,16 +93,33 @@ for (const [id, info] of Object.entries(CHAMPIONS)) {
   const palm = hand => hand.getWorldPosition(vector()).add(
     palmOffset(hand, hand === lHand).applyQuaternion(hand.getWorldQuaternion(new THREE.Quaternion()))
   );
+  for (let i = 0; i < 36; i++) {
+    rig.root.rotation.y = i * Math.PI / 18;
+    poseChampionAvatar(rig, { mode: 'idle', time: i / 30, dt: 1 / 30, walkSpeed: 0, wardrobe: true });
+    const axis = rig.cueAnchor.getWorldDirection(vector());
+    const tip = rig.cueAnchor.getWorldPosition(vector());
+    assert.ok(tip.clone().addScaledVector(axis, .9).distanceTo(palm(rHand)) < .001, id + ' wardrobe grip');
+    assert.ok(tip.y < 1.919 && tip.y + axis.y * 1.47 > 0, id + ' wardrobe framing');
+    const across = vector().set(1, 0, 0).applyQuaternion(rHand.getWorldQuaternion(new THREE.Quaternion()));
+    assert.ok(across.dot(axis) < -.999, id + ' wardrobe wrist');
+  }
   for (const distance of [0.92, 1.09, 1.36, 1.7, 2.2]) {
     rig.root.rotation.y = distance * 3;
     rig.root.position.set(0.4, 0, -0.7);
     const ball = { pos: rig.root.localToWorld(vector().set(0.22, 0.8286, -distance)), radius: 0.0286 };
     const shot = { aimAngle: -Math.PI / 2 - rig.root.rotation.y, elevationDeg: 5, tipOffsetX: 0, tipOffsetY: 0 };
+    const frozen = captureStroke(ball, shot);
+    const start = ball.pos.clone();
     let bridge, grip;
     for (let frame = -20; frame <= 50; frame++) {
       const time = frame / 60;
-      const { pullback, thrust } = sampleStroke(time, 1);
-      const line = cueLine(ball, shot, cueTravel(pullback, thrust));
+      const { pullback, thrust, hit } = sampleStroke(time, 1);
+      if (hit) {
+        ball.pos.x += 0.12;
+        shot.aimAngle += 0.05;
+      }
+      const line = cueLine(frozen.anchor, frozen.params, cueTravel(pullback, thrust));
+      assert.ok(line.ballCenter.distanceTo(start) < 1e-6);
       poseChampionAvatar(rig, {
         mode: 'aim', time, dt: 1 / 60, walkSpeed: 0, pullback, strikeThrust: thrust, worldCue: line,
       });

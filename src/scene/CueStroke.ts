@@ -1,5 +1,16 @@
 import { MathUtils, Vector3 } from 'three';
-import type { BallState, ShotParams } from '../types/game';
+import type { BallState, MatchState, ShotParams } from '../types/game';
+
+export function captureStroke(ball: Pick<BallState, 'pos' | 'radius'>, params: ShotParams) {
+  return { anchor: { pos: { ...ball.pos }, radius: ball.radius }, params: { ...params } };
+}
+
+// An avatar snapshot can lag behind take_shot. Only a live aiming turn
+// can attach a cue to the current ball. The stroke uses its own anchor.
+export function canShowOnlineAim(match: MatchState, seat: number, striking: boolean) {
+  return !striking && !match.gameOver && seat === match.activePlayerIndex &&
+    (match.phase === 'aiming' || match.phase === 'ballPlacement');
+}
 
 const gap = 0.022;
 const drawTime = 0.28;

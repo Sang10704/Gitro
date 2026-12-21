@@ -39,6 +39,7 @@ export interface PlayerControllerCallbacks {
   onQuickEmote?: (emoteId: EmoteId) => void;
   onOpenChat?: () => void;
   onToggleSit?: () => void;
+  onWalkInteract?: () => void;
   onAutoStandUp?: () => void;
   onAimInput?: () => void;
   onHudDirty: () => void;
@@ -58,6 +59,8 @@ export class PlayerController {
   walkYaw = Math.atan2(-2.14, 1.35);
   walkPitch = -0.22;
   walkSpeed = 0;
+  private velocityX = 0;
+  private velocityZ = 0;
 
   aimAngle = 0;
   tipOffsetX = 0;
@@ -267,6 +270,7 @@ export class PlayerController {
   };
 
   clearMovementInputs() {
+    this.velocityX = this.velocityZ = 0;
     for (const k of ['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright']) {
       this.keys.delete(k);
     }
@@ -312,12 +316,19 @@ export class PlayerController {
     this.onChargeVisualUpdate?.(0.05, false);
   }
 
+  resetTipOffset() {
+    this.tipOffsetX = 0;
+    this.tipOffsetY = 0;
+    this.elevationDeg = 5;
+  }
+
   private onWindowBlur = () => {
     this.intentionalPointerUnlock = true;
     this.clearMovementInputs();
   };
 
   setCameraMode(mode: CameraMode) {
+    this.velocityX = this.velocityZ = 0;
     this.cameraMode = mode;
     if (mode === 'walk') {
       this.placementTopView = false;
@@ -333,6 +344,7 @@ export class PlayerController {
   }
 
   syncWalkPose(x: number, z: number, lookX: number, lookZ: number, pitch = -0.24) {
+    this.velocityX = this.velocityZ = 0;
     const clamped = this.clampToRoom(x, z, this.cb.getSpec());
     this.walkX = clamped.x;
     this.walkZ = clamped.z;
@@ -430,7 +442,11 @@ export class PlayerController {
     } else if (k === 'e' && !e.ctrlKey && !e.altKey && !e.metaKey) {
       if (!e.repeat && this.cameraMode === 'walk' && !this.cb.isOverlayBlockingCamera?.()) {
         e.preventDefault();
-        this.cb.onToggleSit?.();
+        if (this.cb.onWalkInteract) {
+          this.cb.onWalkInteract();
+        } else {
+          this.cb.onToggleSit?.();
+        }
       }
     } else if (k === 'f' && !e.ctrlKey && !e.altKey && !e.metaKey) {
       if (!e.repeat && this.cb.canLocalAct() && !this.cb.isOverlayBlockingCamera?.()) {
@@ -729,6 +745,7 @@ export class PlayerController {
 
       const mag = Math.hypot(moveForward, moveRight);
       if (this.seatedSeat >= 0) {
+        this.velocityX = this.velocityZ = 0;
         if (mag > 0.14) {
           this.cb.onAutoStandUp?.();
         } else {
@@ -736,7 +753,8 @@ export class PlayerController {
           return;
         }
       }
-      if (mag > 0.06) {
+      const moving = mag > .06;
+      if (dt > 0 && (moving || Math.hypot(this.velocityX,this.velocityZ) > .055)) {
         const normF = moveForward / Math.max(1, mag);
         const normR = moveRight / Math.max(1, mag);
         const fwdX = -Math.sin(this.walkYaw);
@@ -744,15 +762,18 @@ export class PlayerController {
         const rightX = Math.cos(this.walkYaw);
         const rightZ = -Math.sin(this.walkYaw);
 
-        const speed = 2.15;
-        const nextX = this.walkX + (fwdX * normF + rightX * normR) * speed * dt;
-        const nextZ = this.walkZ + (fwdZ * normF + rightZ * normR) * speed * dt;
-        const clamped = this.clampToRoom(nextX, nextZ, spec);
+        const speed = moving ? 2.15 : 0;
+        const blend = 1-Math.exp(-(moving ? 16 : 24)*dt);
+        this.velocityX += ((fwdX*normF + rightX*normR)*speed-this.velocityX)*blend;
+        this.velocityZ += ((fwdZ*normF + rightZ*normR)*speed-this.velocityZ)*blend;
+        const clamped = this.clampToRoom(this.walkX+this.velocityX*dt, this.walkZ+this.velocityZ*dt, spec);
+        // Match the feet to actual travel, even when pushing against a rail.
+        this.walkSpeed = Math.min(2.15,Math.hypot(clamped.x-this.walkX,clamped.z-this.walkZ)/dt);
         this.walkX = clamped.x;
         this.walkZ = clamped.z;
-        this.walkSpeed = speed * Math.min(1, mag);
-        this.sound.playFootstep();
+        if (this.walkSpeed > .25) this.sound.playFootstep();
       } else {
+        this.velocityX = this.velocityZ = 0;
         this.walkSpeed = 0;
       }
       return;

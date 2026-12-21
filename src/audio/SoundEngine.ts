@@ -861,6 +861,94 @@ export class SoundEngine {
     }
   }
 
+  /** Crisp subtle wood-metronome tick for final 5 seconds of shot clock. */
+  playClockTick(secondsLeft: number) {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const s = Math.max(1, Math.min(5, Math.round(secondsLeft)));
+    const pitch = 840 + (5 - s) * 65; // 840Hz at 5s -> 1100Hz at 1s
+    const vol = 0.085 + (5 - s) * 0.012;
+
+    const osc = ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(pitch, now);
+    osc.frequency.exponentialRampToValueAtTime(pitch * 0.52, now + 0.032);
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0008, now);
+    g.gain.linearRampToValueAtTime(vol, now + 0.0025);
+    g.gain.exponentialRampToValueAtTime(0.0008, now + 0.038);
+
+    osc.connect(g).connect(this.getOutput(ctx));
+    osc.start(now);
+    osc.stop(now + 0.045);
+  }
+
+  /** Escalating pitch combo chime: rises cleanly per combo step (x1 -> x7+). */
+  playCombo(comboCount: number) {
+    const ctx = this.ensureContext();
+    if (!ctx || comboCount < 1) return;
+    const now = ctx.currentTime;
+    const n = Math.min(12, Math.max(1, Math.floor(comboCount)));
+    // Ascending pentatonic-flavored semitone steps starting from C5 (523.25 Hz)
+    const semitones = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24, 26];
+    const semi = semitones[n - 1] ?? 26;
+    const baseFreq = 523.25 * Math.pow(2, semi / 12);
+    const out = this.getOutput(ctx);
+
+    // Core crisp tonal strike
+    const osc = ctx.createOscillator();
+    osc.type = n >= 4 ? 'sawtooth' : 'triangle';
+    osc.frequency.setValueAtTime(baseFreq * 0.96, now);
+    osc.frequency.exponentialRampToValueAtTime(baseFreq, now + 0.025);
+
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = n >= 7 ? 4200 : n >= 4 ? 2900 : 1900;
+
+    const gain = ctx.createGain();
+    const peak = Math.min(0.24, 0.11 + n * 0.014);
+    const dur = n >= 7 ? 0.34 : n >= 4 ? 0.26 : 0.18;
+    gain.gain.setValueAtTime(0.0008, now);
+    gain.gain.linearRampToValueAtTime(peak, now + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+
+    osc.connect(lp).connect(gain).connect(out);
+    osc.start(now);
+    osc.stop(now + dur + 0.02);
+
+    // Tier 2+ (x2+): clean fifth overtone shimmer
+    if (n >= 2) {
+      const t2 = now + 0.028;
+      const osc2 = ctx.createOscillator();
+      osc2.type = 'sine';
+      osc2.frequency.setValueAtTime(baseFreq * 1.5, t2);
+      const g2 = ctx.createGain();
+      g2.gain.setValueAtTime(0.0008, t2);
+      g2.gain.linearRampToValueAtTime(peak * 0.55, t2 + 0.008);
+      g2.gain.exponentialRampToValueAtTime(0.0008, t2 + dur * 0.9);
+      osc2.connect(g2).connect(out);
+      osc2.start(t2);
+      osc2.stop(t2 + dur + 0.02);
+    }
+
+    // Tier 4 (x7+): subtle sub-impact punch for table shake feel
+    if (n >= 7) {
+      const sub = ctx.createOscillator();
+      sub.type = 'sine';
+      sub.frequency.setValueAtTime(145, now);
+      sub.frequency.exponentialRampToValueAtTime(52, now + 0.16);
+      const gs = ctx.createGain();
+      gs.gain.setValueAtTime(0.001, now);
+      gs.gain.linearRampToValueAtTime(0.18, now + 0.006);
+      gs.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+      sub.connect(gs).connect(out);
+      sub.start(now);
+      sub.stop(now + 0.21);
+    }
+  }
+
   playCueStrike(power: number, miscued = false, cueId?: CueId) {
     const ctx = this.ensureContext();
     if (!ctx) return;

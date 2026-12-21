@@ -14,6 +14,8 @@ export type CueId =
   | 'tube'
   | 'ruler'
   | 'katana'
+  | 'recon'
+  | 'flux'
   | 'silverbolt'
   | 'goldpearl'
   | 'platcrystal'
@@ -199,6 +201,8 @@ export const CUE_IDS: readonly CueId[] = [
   'ruler',
   'mop',
   'katana',
+  'recon',
+  'flux',
   'carbon',
   'silverbolt',
   'goldpearl',
@@ -216,6 +220,8 @@ export function normalizeCueId(raw: unknown): CueId {
     raw === 'tube' ||
     raw === 'ruler' ||
     raw === 'katana' ||
+    raw === 'recon' ||
+    raw === 'flux' ||
     raw === 'silverbolt' ||
     raw === 'goldpearl' ||
     raw === 'platcrystal' ||
@@ -294,13 +300,23 @@ export const CUES: Record<CueId, CueInfo> = {
     accentColor: '#eab308',
     tagline: 'Thước gỗ bảng đen bản dài với vạch chia centimet in đậm và vết trầy phấn cũ.',
   },
+  recon: {
+    id: 'recon', name: 'Trinh Sát', shortName: 'Trinh Sát',
+    subtitle: 'Ô-liu mờ · Hợp kim đen', accentColor: '#b6b18a',
+    tagline: 'Thân khía rãnh, ống ngắm thu nhỏ và báng rỗng màu ô-liu.',
+  },
+  flux: {
+    id: 'flux', name: 'Quang Kiếm', shortName: 'Quang Kiếm',
+    subtitle: 'Lõi cyan · Chuôi titan', accentColor: '#69efff',
+    tagline: 'Dải sáng xanh xoắn quanh lõi trong, chuôi thép viền đồng.',
+  },
   katana: {
     id: 'katana',
     name: 'Kiếm Katana',
     shortName: 'Katana',
-    subtitle: 'Vỏ đen bóng · Cán quấn dây vải',
+    subtitle: 'Thép tôi · Chuôi quấn đỏ đen',
     accentColor: '#e11d48',
-    tagline: 'Kiếm Katana tra vỏ sơn mài đen đỏ, tsuba gọn gàng không che góc ngắm.',
+    tagline: 'Lưỡi thép cong nhẹ với đường vân tôi, chắn tay đồng và chuôi quấn chéo.',
   },
   silverbolt: {
     id: 'silverbolt',
@@ -640,6 +656,8 @@ export interface PlayerProfile {
   isAdmin?: boolean;
   chalkCharges?: number;
   noChalkStreak?: number;
+  afkWarnings?: number;
+  eliminated?: boolean;
 }
 
 export interface BalklineZoneState {
@@ -699,6 +717,7 @@ export interface RemoteAvatarState {
 }
 
 export interface Seat {
+  showCue?: boolean;
   idleSinceMs?: number;
   userId?: string;
   name: string;
@@ -818,6 +837,7 @@ export type LiveBallTuple = [
 ];
 
 export type NetPacket =
+  | { type: 'lobby_cue'; visible:boolean }
   | { type: 'lobby_emote'; emoteId: EmoteId; senderSeat?: number; spectatorId?: string; idleSinceMs?: number }
   | TableState
   | { type: 'table_settings'; gameMode: GameMode; mapId?: MapId; maxPlayers: number; assistLevel: AssistLevel; targetScore: number; chalkEnabled?: boolean }

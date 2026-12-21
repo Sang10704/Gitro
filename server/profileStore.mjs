@@ -1184,7 +1184,10 @@ function isAdminApiRoute(pathname) {
     pathname.startsWith('/api/admin/ips/') ||
     pathname === '/api/admin/rooms/sweep' ||
     pathname.startsWith('/api/admin/rooms/') ||
-    pathname.startsWith('/api/admin/users/')
+    pathname.startsWith('/api/admin/users/') ||
+    pathname.startsWith('/api/admin/mail/') ||
+    pathname === '/api/admin/giftcodes' ||
+    pathname.startsWith('/api/admin/giftcodes/')
   );
 }
 
@@ -1204,6 +1207,9 @@ export function isAuthOrProfileRoute(pathname) {
     pathname === '/api/friends' ||
     pathname === '/api/friends/search' ||
     pathname === '/api/friends/action' ||
+    pathname === '/api/mail' ||
+    pathname === '/api/mail/action' ||
+    pathname === '/api/giftcode/redeem' ||
     pathname === '/api/leaderboard' ||
     pathname === '/api/shop/catalog' ||
     pathname === '/api/shop/unlock' ||
@@ -2699,6 +2705,275 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         },
         token
       );
+    });
+    return true;
+  }
+
+  // Node in-memory Mailbox & Giftcode store (mirrors Worker DO SQLite)
+  if (!globalThis.__gitroMails) globalThis.__gitroMails = [];
+  if (!globalThis.__gitroMailStates) globalThis.__gitroMailStates = new Map();
+  if (!globalThis.__gitroGiftcodes) globalThis.__gitroGiftcodes = new Map();
+  if (!globalThis.__gitroGiftRedeems) globalThis.__gitroGiftRedeems = new Set();
+
+  if (pathname === '/api/mail' && req.method === 'GET') {
+    const user = resolveAuthenticatedUser(req, secret);
+    if (!user || user.authProvider === 'guest') {
+      sendAuthJSON(req, res, 401, { ok: false, error: 'Chưa đăng nhập.' });
+      return true;
+    }
+    const now = Date.now();
+    const items = globalThis.__gitroMails
+      .filter((m) => (m.targetUserId === user.id || m.targetUserId === '*') && (m.expiresAt === 0 || m.expiresAt > now))
+      .map((m) => {
+        const st = globalThis.__gitroMailStates.get(`${m.id}:${user.id}`) || { readAt: 0, claimedAt: 0, deletedAt: 0 };
+        return { ...m, ...st };
+      })
+      .filter((m) => !m.deletedAt)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 60);
+    const unreadCount = items.filter((it) => it.readAt === 0 || (it.hasReward && it.claimedAt === 0)).length;
+    sendAuthJSON(req, res, 200, { ok: true, unreadCount, items });
+    return true;
+  }
+
+  if (pathname === '/api/mail/action' && req.method === 'POST') {
+    readBody(req).then((body) => {
+      const user = resolveAuthenticatedUser(req, secret);
+      if (!user || user.authProvider === 'guest') {
+        sendAuthJSON(req, res, 401, { ok: false, error: 'Chưa đăng nhập.' });
+        return;
+      }
+      const action = String(body?.action || '').trim();
+      const mailId = String(body?.mailId || '').trim();
+      const now = Date.now();
+      let coinsAdded = 0;
+      const unlockedItems = [];
+      const grant = (m) => {
+        if (m.rewardCoins > 0) {
+          user.coins = sanitizeCoins((user.coins ?? INITIAL_COINS) + m.rewardCoins);
+          coinsAdded += m.rewardCoins;
+        }
+        if (m.rewardType === 'champion' && VALID_CHAMPIONS.has(m.rewardItemId)) {
+          user.ownedChampions = Array.from(new Set([...(user.ownedChampions || ['braum']), m.rewardItemId]));
+          unlockedItems.push(`champion:${m.rewardItemId}`);
+        } else if (m.rewardType === 'cue' && VALID_CUES.has(m.rewardItemId)) {
+          user.ownedCues = Array.from(new Set([...(user.ownedCues || ['classic']), m.rewardItemId]));
+          unlockedItems.push(`cue:${m.rewardItemId}`);
+        } else if (m.rewardType === 'cloth' && VALID_CLOTHS.has(m.rewardItemId)) {
+          user.ownedCloths = Array.from(new Set([...(user.ownedCloths || ['navy']), m.rewardItemId]));
+          unlockedItems.push(`cloth:${m.rewardItemId}`);
+        }
+      };
+      if (action === 'read' && mailId) {
+        const key = `${mailId}:${user.id}`;
+        const st = globalThis.__gitroMailStates.get(key) || { readAt: 0, claimedAt: 0, deletedAt: 0 };
+        if (!st.readAt) st.readAt = now;
+        globalThis.__gitroMailStates.set(key, st);
+      } else if (action === 'claim' && mailId) {
+        const m = globalThis.__gitroMails.find((x) => x.id === mailId && (x.targetUserId === user.id || x.targetUserId === '*'));
+        if (!m) {
+          sendAuthJSON(req, res, 404, { ok: false, error: 'Thư không tồn tại.' });
+          return;
+        }
+        const key = `${mailId}:${user.id}`;
+        const st = globalThis.__gitroMailStates.get(key) || { readAt: 0, claimedAt: 0, deletedAt: 0 };
+        if (!st.claimedAt) {
+          st.readAt = st.readAt || now;
+          st.claimedAt = now;
+          globalThis.__gitroMailStates.set(key, st);
+          grant(m);
+          flushUsersToDisk();
+        }
+      } else if (action === 'claim_all') {
+        for (const m of globalThis.__gitroMails) {
+          if (m.targetUserId !== user.id && m.targetUserId !== '*') continue;
+          if (!m.hasReward) continue;
+          const key = `${m.id}:${user.id}`;
+          const st = globalThis.__gitroMailStates.get(key) || { readAt: 0, claimedAt: 0, deletedAt: 0 };
+          if (st.deletedAt || st.claimedAt) continue;
+          st.readAt = st.readAt || now;
+          st.claimedAt = now;
+          globalThis.__gitroMailStates.set(key, st);
+          grant(m);
+        }
+        if (coinsAdded > 0 || unlockedItems.length > 0) flushUsersToDisk();
+      } else if (action === 'delete' && mailId) {
+        const key = `${mailId}:${user.id}`;
+        const st = globalThis.__gitroMailStates.get(key) || { readAt: 0, claimedAt: 0, deletedAt: 0 };
+        st.deletedAt = now;
+        globalThis.__gitroMailStates.set(key, st);
+      } else if (action === 'clear_read') {
+        for (const m of globalThis.__gitroMails) {
+          const key = `${m.id}:${user.id}`;
+          const st = globalThis.__gitroMailStates.get(key);
+          if (st && st.readAt && (!m.hasReward || st.claimedAt)) {
+            st.deletedAt = now;
+            globalThis.__gitroMailStates.set(key, st);
+          }
+        }
+      }
+      const token = issueSessionToken(user.id, secret, Number(user.tokenVersion) || 1);
+      sendAuthJSON(req, res, 200, { ok: true, coinsAdded, unlockedItems, authenticated: true, user: toDTO(user) }, token);
+    });
+    return true;
+  }
+
+  if (pathname === '/api/giftcode/redeem' && req.method === 'POST') {
+    readBody(req).then((body) => {
+      const user = resolveAuthenticatedUser(req, secret);
+      if (!user || user.authProvider === 'guest') {
+        sendAuthJSON(req, res, 401, { ok: false, error: 'Vui lòng đăng nhập tài khoản để nhập Giftcode.' });
+        return;
+      }
+      const code = String(body?.code || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+      const gc = globalThis.__gitroGiftcodes.get(code);
+      if (!gc || !gc.isActive) {
+        sendAuthJSON(req, res, 404, { ok: false, error: 'Mã Giftcode không tồn tại hoặc đã tạm đóng.' });
+        return;
+      }
+      if (gc.expiresAt > 0 && gc.expiresAt <= Date.now()) {
+        sendAuthJSON(req, res, 400, { ok: false, error: 'Mã Giftcode đã hết hạn sử dụng.' });
+        return;
+      }
+      if (gc.maxUses > 0 && gc.usedCount >= gc.maxUses) {
+        sendAuthJSON(req, res, 400, { ok: false, error: 'Mã Giftcode đã hết lượt sử dụng.' });
+        return;
+      }
+      const rKey = `${code}:${user.id}`;
+      if (globalThis.__gitroGiftRedeems.has(rKey)) {
+        sendAuthJSON(req, res, 409, { ok: false, error: 'Bạn đã sử dụng mã Giftcode này rồi.' });
+        return;
+      }
+      globalThis.__gitroGiftRedeems.add(rKey);
+      gc.usedCount += 1;
+      if (gc.coins > 0) user.coins = sanitizeCoins((user.coins ?? INITIAL_COINS) + gc.coins);
+      let itemUnlocked = '';
+      if (gc.rewardType === 'champion' && VALID_CHAMPIONS.has(gc.rewardItemId)) {
+        user.ownedChampions = Array.from(new Set([...(user.ownedChampions || ['braum']), gc.rewardItemId]));
+        itemUnlocked = `champion:${gc.rewardItemId}`;
+      } else if (gc.rewardType === 'cue' && VALID_CUES.has(gc.rewardItemId)) {
+        user.ownedCues = Array.from(new Set([...(user.ownedCues || ['classic']), gc.rewardItemId]));
+        itemUnlocked = `cue:${gc.rewardItemId}`;
+      } else if (gc.rewardType === 'cloth' && VALID_CLOTHS.has(gc.rewardItemId)) {
+        user.ownedCloths = Array.from(new Set([...(user.ownedCloths || ['navy']), gc.rewardItemId]));
+        itemUnlocked = `cloth:${gc.rewardItemId}`;
+      }
+      flushUsersToDisk();
+      const token = issueSessionToken(user.id, secret, Number(user.tokenVersion) || 1);
+      sendAuthJSON(req, res, 200, { ok: true, code, coinsAdded: gc.coins, itemUnlocked, authenticated: true, user: toDTO(user) }, token);
+    });
+    return true;
+  }
+
+  if (pathname === '/api/admin/mail/send' && req.method === 'POST') {
+    readBody(req).then((body) => {
+      const caller = resolveAuthenticatedUser(req, secret);
+      if (!isStrictAdminUser(caller)) {
+        sendAuthJSON(req, res, 403, { ok: false, error: 'Không có quyền quản trị.' });
+        return;
+      }
+      const rawTarget = String(body?.target || '*').trim();
+      const title = String(body?.title || '').trim().slice(0, 80);
+      const msgBody = String(body?.body || '').trim().slice(0, 600);
+      const rewardCoins = Math.max(0, Math.min(5_000_000, Math.floor(Number(body?.coins) || 0)));
+      const rewardType = ['champion', 'cue', 'cloth'].includes(String(body?.rewardType || '')) ? String(body.rewardType) : '';
+      const rewardItemId = rewardType ? String(body?.rewardItemId || '').trim().slice(0, 40) : '';
+      if (!title || !msgBody) {
+        sendAuthJSON(req, res, 400, { ok: false, error: 'Vui lòng nhập tiêu đề và nội dung thư.' });
+        return;
+      }
+      const now = Date.now();
+      const mail = {
+        id: `m_${now.toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+        targetUserId: rawTarget || '*',
+        senderName: 'Hệ thống Gitro',
+        title,
+        body: msgBody,
+        rewardCoins,
+        rewardType,
+        rewardItemId,
+        hasReward: rewardCoins > 0 || (Boolean(rewardType) && Boolean(rewardItemId)),
+        isBroadcast: !rawTarget || rawTarget === '*',
+        createdAt: now,
+        expiresAt: now + 30 * 86400_000,
+      };
+      globalThis.__gitroMails.push(mail);
+      sendAuthJSON(req, res, 200, { ok: true, mailId: mail.id, targetUserId: mail.targetUserId });
+    });
+    return true;
+  }
+
+  if (pathname === '/api/admin/giftcodes' && req.method === 'GET') {
+    const caller = resolveAuthenticatedUser(req, secret);
+    if (!isStrictAdminUser(caller)) {
+      sendAuthJSON(req, res, 403, { ok: false, error: 'Không có quyền quản trị.' });
+      return true;
+    }
+    sendAuthJSON(req, res, 200, { ok: true, items: Array.from(globalThis.__gitroGiftcodes.values()) });
+    return true;
+  }
+
+  if (pathname === '/api/admin/giftcodes/create' && req.method === 'POST') {
+    readBody(req).then((body) => {
+      const caller = resolveAuthenticatedUser(req, secret);
+      if (!isStrictAdminUser(caller)) {
+        sendAuthJSON(req, res, 403, { ok: false, error: 'Không có quyền quản trị.' });
+        return;
+      }
+      const code = String(body?.code || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+      const coins = Math.max(0, Math.min(5_000_000, Math.floor(Number(body?.coins) || 0)));
+      const rewardType = ['champion', 'cue', 'cloth'].includes(String(body?.rewardType || '')) ? String(body.rewardType) : '';
+      const rewardItemId = rewardType ? String(body?.rewardItemId || '').trim().slice(0, 40) : '';
+      const maxUses = Math.max(0, Math.min(1_000_000, Math.floor(Number(body?.maxUses) || 0)));
+      const expiresInDays = Math.max(0, Math.min(365, Math.floor(Number(body?.expiresInDays) || 0)));
+      const note = String(body?.note || '').trim().slice(0, 120);
+      if (code.length < 3) {
+        sendAuthJSON(req, res, 400, { ok: false, error: 'Mã Giftcode phải có từ 3–24 ký tự.' });
+        return;
+      }
+      const now = Date.now();
+      globalThis.__gitroGiftcodes.set(code, {
+        code,
+        coins,
+        rewardType,
+        rewardItemId,
+        maxUses,
+        usedCount: 0,
+        isActive: true,
+        note,
+        createdAt: now,
+        expiresAt: expiresInDays > 0 ? now + expiresInDays * 86400_000 : 0,
+      });
+      sendAuthJSON(req, res, 200, { ok: true, code });
+    });
+    return true;
+  }
+
+  if (pathname === '/api/admin/giftcodes/toggle' && req.method === 'POST') {
+    readBody(req).then((body) => {
+      const caller = resolveAuthenticatedUser(req, secret);
+      if (!isStrictAdminUser(caller)) {
+        sendAuthJSON(req, res, 403, { ok: false, error: 'Không có quyền quản trị.' });
+        return;
+      }
+      const code = String(body?.code || '').trim().toUpperCase();
+      const gc = globalThis.__gitroGiftcodes.get(code);
+      if (gc) gc.isActive = Boolean(body?.isActive);
+      sendAuthJSON(req, res, 200, { ok: true, code, isActive: Boolean(body?.isActive) });
+    });
+    return true;
+  }
+
+  if (pathname === '/api/admin/giftcodes/delete' && req.method === 'POST') {
+    readBody(req).then((body) => {
+      const caller = resolveAuthenticatedUser(req, secret);
+      if (!isStrictAdminUser(caller)) {
+        sendAuthJSON(req, res, 403, { ok: false, error: 'Không có quyền quản trị.' });
+        return;
+      }
+      const code = String(body?.code || '').trim().toUpperCase();
+      globalThis.__gitroGiftcodes.delete(code);
+      sendAuthJSON(req, res, 200, { ok: true, code });
     });
     return true;
   }

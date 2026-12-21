@@ -1,5 +1,5 @@
 import './menu.css';
-import { ArrowLeft, ArrowUpRight, Award, Ban, Check, ChevronDown, ChevronUp, Coins, Copy, Crown, Eye, Globe, KeyRound, Lock, LogOut, Megaphone, MessageCircle, Mic, MicOff, Music, Pencil, Plus, RefreshCw, Search, Send, Settings, Shield, Smile, Trash2, Trophy, Unlock, User, UserCheck, UserMinus, UserPlus, Users, Volume2, VolumeX, X, createElement, type IconNode } from 'lucide';
+import { ArrowLeft, ArrowUpRight, Award, Ban, Check, ChevronDown, ChevronUp, Coins, Copy, Crown, Eye, EyeOff, Globe, KeyRound, Lock, LogOut, Mail, Megaphone, MessageCircle, Mic, MicOff, Music, Pencil, Plus, RefreshCw, Search, Send, Settings, Shield, Smile, Ticket, Trash2, Trophy, Unlock, User, UserCheck, UserMinus, UserPlus, Users, Volume2, VolumeX, X, createElement, type IconNode } from 'lucide';
 import type { LoadedGameAssets } from '../assets/AssetLoader';
 import type { UiClickVariant } from '../audio/SoundEngine';
 import type {
@@ -16,6 +16,8 @@ import type {
   AdminUserRecord,
   FriendCardItem,
   FriendsOverviewData,
+  GiftcodeItemDTO,
+  MailItemDTO,
   ProfileManager,
   PublicLiveStatus,
   PublicPlayerProfile,
@@ -85,6 +87,8 @@ interface MenuCallbacks {
   onJoinRankParty?: (code: string) => void;
   onLeaveRankParty?: () => void;
   onKickRankPartyMember?: (targetUid: string) => void;
+  onKickRoomSeat?: (seatIndex: number) => void;
+  onPartyCue?: (visible:boolean)=>void;
   onSendRankPartyEmote?: (emote: string) => void;
   onConnectMatchedRank?: (payload: RankMatchFoundPayload) => Promise<{ ok: boolean; error?: string }>;
   onToggleMic?: () => void;
@@ -108,7 +112,7 @@ const champions = Object.keys(CHAMPIONS) as ChampionId[];
 const carom = (mode:GameMode) => mode === 'libre' || mode === 'carom3c';
 const esc = (s:string) => s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const icon = (name:string) => `<i data-lucide="${name}" aria-hidden="true"></i>`;
-const LUCIDE_ICONS: Record<string, IconNode> = {ArrowLeft,ArrowUpRight,Award,Ban,Check,ChevronDown,ChevronUp,Coins,Copy,Crown,Eye,Globe,KeyRound,Lock,LogOut,Megaphone,MessageCircle,Mic,MicOff,Music,Pencil,Plus,RefreshCw,Search,Send,Settings,Shield,Smile,Trash2,Trophy,Unlock,User,UserCheck,UserMinus,UserPlus,Users,Volume2,VolumeX,X};
+const LUCIDE_ICONS: Record<string, IconNode> = {ArrowLeft,ArrowUpRight,Award,Ban,Check,ChevronDown,ChevronUp,Coins,Copy,Crown,Eye,EyeOff,Globe,KeyRound,Lock,LogOut,Mail,Megaphone,MessageCircle,Mic,MicOff,Music,Pencil,Plus,RefreshCw,Search,Send,Settings,Shield,Smile,Ticket,Trash2,Trophy,Unlock,User,UserCheck,UserMinus,UserPlus,Users,Volume2,VolumeX,X};
 const icons = (root: ParentNode = document) => {
   root.querySelectorAll<HTMLElement>('i[data-lucide]').forEach((el) => {
     const name = el.getAttribute('data-lucide');
@@ -140,6 +144,11 @@ export class MenuOverlay {
   private lastVoiceErr = '';
   private equipped = champions.find(c=>c===get('champ')) ?? 'braum';
   private selected = this.equipped;
+  private showLobbyCue = get('showLobbyCue') !== '0';
+  private cueToggle() {
+    const label=this.showLobbyCue?'Ẩn cơ trên tay':'Hiện cơ trên tay';
+    return `<button type="button" class="cue-toggle" data-do="toggle-cue" aria-label="${label}" title="${label}" aria-pressed="${this.showLobbyCue}">${icon(this.showLobbyCue?'eye':'eye-off')}<span>Cơ</span></button>`;
+  }
   private equippedCue: CueId = normalizeCueId(get('cue'));
   private selectedCue: CueId = this.equippedCue;
   private equippedCloth: ClothId = normalizeClothId(get('cloth'));
@@ -195,7 +204,13 @@ export class MenuOverlay {
   private adminError = '';
   private adminSearch = '';
   private adminFilter: 'all' | 'online' | 'inMatch' | 'banned' = 'all';
-  private adminTab: 'users' | 'shop' | 'rooms' = 'users';
+  private adminTab: 'users' | 'shop' | 'rooms' | 'mail' = 'users';
+  private unreadMailCount = 0;
+  private mailItems: MailItemDTO[] = [];
+  private mailLoading = false;
+  private mailError = '';
+  private adminGiftcodes: GiftcodeItemDTO[] = [];
+  private adminGiftcodesLoading = false;
   private adminShopDraft: ShopCatalogConfig | null = null;
   private adminShopDirty = false;
   private rankQueueMode: '1v1' | '2v2' = '1v1';
@@ -289,16 +304,27 @@ export class MenuOverlay {
     this.dialog.addEventListener('close', () => {
       if (!this.dialog.open) this.restoreCast();
     });
+    let dialogBackdropDown = false;
+    this.dialog.addEventListener('pointerdown', (e) => {
+      dialogBackdropDown = e.target === this.dialog;
+    });
+    this.dialog.addEventListener('click', (e) => {
+      if (dialogBackdropDown && e.target === this.dialog && this.dialog.open) {
+        this.cb.onUiClick?.('back');
+        this.dialog.close();
+      }
+      dialogBackdropDown = false;
+    });
     root.addEventListener(
       'wheel',
       (e) => {
         if (!this.visible || e.defaultPrevented || Math.abs(e.deltaY) < 0.5) return;
         if (this.dialog.open) return;
         const target = e.target instanceof Element ? e.target : null;
-        if (target?.closest('.admin-scroll, .lb-list, .list, .kit-grid, .wchat-list, .chat-lines, .pcard-matches, .friends-list, select, textarea')) {
+        if (target?.closest('.admin-scroll, .lb-list, .list, .kit-grid, .wchat-list, .chat-lines, .pcard-matches, .friends-list, .dialog-scroll, .profile-panel, .settings-form, #setup, select, textarea')) {
           return;
         }
-        const scroller = this.pane.querySelector<HTMLElement>('.admin-scroll, .lb-list, .list, .kit-grid');
+        const scroller = this.pane.querySelector<HTMLElement>('.admin-scroll, .lb-list, .list, .kit-grid, .profile-panel, .settings-form, #setup');
         if (scroller && scroller.scrollHeight > scroller.clientHeight + 1) {
           const px =
             e.deltaMode === 1 ? e.deltaY * 32 : e.deltaMode === 2 ? e.deltaY * scroller.clientHeight : e.deltaY;
@@ -556,8 +582,11 @@ export class MenuOverlay {
         <span class="event-badge">${this.discordMarkSvg()}<span>SỰ KIỆN · DISCORD</span></span>
         ${ribbonHtml}
         <span class="event-caption">
-          <strong>Gia nhập Máy chủ Discord</strong>
-          <small><span>Tìm kèo · Giao lưu</span>${ctaHtml}</small>
+          <span class="event-caption-row">
+            <strong>Gia nhập Máy chủ Discord</strong>
+            ${ctaHtml}
+          </span>
+          <small><span>Tìm kèo · Giao lưu · Giải đấu</span></small>
         </span>
       </a>
     `;
@@ -1332,6 +1361,12 @@ export class MenuOverlay {
     }
   }
   private onProfileSynced(u: UserProfile, authed = this.profileMgr?.isAuthenticated() ?? true) {
+    if (authed && u.authProvider !== 'guest') {
+      void this.refreshUnreadMailBadge();
+    } else {
+      this.unreadMailCount = 0;
+      this.syncMailBadgeDom();
+    }
     this.cb.onPresenceStateChange?.({
       enabled: authed,
       userId: authed && u.authProvider !== 'guest' ? u.id : '',
@@ -1376,7 +1411,7 @@ export class MenuOverlay {
         icons();
       }
       this.renderEventWidget();
-      if (champChanged || clothChanged) this.refreshModels();
+      if (champChanged || cueChanged || clothChanged) this.refreshModels();
     } else if (this.page === 'admin' && !this.isStrictAdmin()) {
       this.go('home');
     } else if (this.page === 'profile' || this.page === 'ranked' || this.page === 'ranked-stage' || this.page === 'wardrobe') {
@@ -1478,13 +1513,207 @@ export class MenuOverlay {
   private frontFooter() {
     const badgeAttr = this.pendingFriendCount > 0 ? '' : 'hidden';
     const badgeText = this.pendingFriendCount > 9 ? '9+' : String(this.pendingFriendCount || 0);
-    const friendsBtn = this.profileMgr?.isAuthenticated()
-      ? `<button type="button" class="friends-entry-btn" data-do="friends" aria-label="Bạn bè">${icon('users')}<span>Bạn bè</span><b class="wchat-badge is-friend-badge" data-friends-badge ${badgeAttr}>${badgeText}</b></button>`
+    const mailBadgeAttr = this.unreadMailCount > 0 ? '' : 'hidden';
+    const mailBadgeText = this.unreadMailCount > 9 ? '9+' : String(this.unreadMailCount || 0);
+    const authed = Boolean(this.profileMgr?.isAuthenticated());
+    const friendsBtn = authed
+      ? `<button type="button" class="front-icon-btn" data-do="friends" aria-label="Bạn bè" title="Bạn bè">${icon('users')}<b class="wchat-badge is-friend-badge" data-friends-badge ${badgeAttr}>${badgeText}</b></button>`
+      : '';
+    const mailBtn = authed
+      ? `<button type="button" class="front-icon-btn" data-do="mailbox" aria-label="Hộp thư" title="Hộp thư">${icon('mail')}<b class="wchat-badge is-friend-badge" data-mail-badge ${mailBadgeAttr}>${mailBadgeText}</b></button>`
+      : '';
+    const giftBtn = authed
+      ? `<button type="button" class="front-icon-btn" data-do="giftcode" aria-label="Giftcode" title="Nhập Giftcode">${icon('ticket')}</button>`
       : '';
     const adminBtn = this.isStrictAdmin()
       ? `<button type="button" class="admin-entry-btn" data-do="admin" aria-label="Quản trị">${icon('shield')}<span>Quản trị</span></button>`
       : '';
-    return `<div class="front-foot" data-front-foot>${this.accountPill()}${friendsBtn}${adminBtn}</div>`;
+    return `<div class="front-foot" data-front-foot>${this.accountPill()}${friendsBtn}${mailBtn}${giftBtn}${adminBtn}</div>`;
+  }
+
+  private syncMailBadgeDom() {
+    const text = this.unreadMailCount > 9 ? '9+' : String(this.unreadMailCount || 0);
+    this.root.querySelectorAll<HTMLElement>('[data-mail-badge]').forEach((b) => {
+      b.textContent = text;
+      b.hidden = this.unreadMailCount <= 0;
+    });
+  }
+
+  private async refreshUnreadMailBadge() {
+    if (!this.profileMgr?.isAuthenticated()) return;
+    const res = await this.profileMgr.fetchMailbox();
+    if (res.ok) {
+      this.unreadMailCount = res.unreadCount ?? 0;
+      this.mailItems = res.items ?? [];
+      this.syncMailBadgeDom();
+    }
+  }
+
+  private formatRewardSummary(coins: number, rType: string, rItem: string): string {
+    const parts: string[] = [];
+    if (coins > 0) parts.push(`+${coins.toLocaleString('vi-VN')} Xu`);
+    if (rType === 'champion' && rItem) parts.push(`Nhân vật ${CHAMPIONS[rItem as ChampionId]?.name || rItem}`);
+    else if (rType === 'cue' && rItem) parts.push(`Cơ ${CUES[rItem as CueId]?.name || rItem}`);
+    else if (rType === 'cloth' && rItem) parts.push(`Nỉ ${CLOTHS[rItem as ClothId]?.name || rItem}`);
+    return parts.join(' · ');
+  }
+
+  private openMailboxDialog() {
+    if (!this.profileMgr?.isAuthenticated()) {
+      this.showExitNotice('Vui lòng đăng nhập để xem hộp thư.');
+      return;
+    }
+    this.open('mailbox-dialog', 'Hộp thư', `<div class="mail-shell" data-mail-shell><p class="pcard-loading">Đang tải hộp thư…</p></div>`, '');
+    void this.refreshMailbox();
+  }
+
+  private async refreshMailbox() {
+    if (!this.profileMgr) return;
+    this.mailLoading = true;
+    this.mailError = '';
+    this.renderMailboxDom();
+    const res = await this.profileMgr.fetchMailbox();
+    this.mailLoading = false;
+    if (!res.ok) {
+      this.mailError = res.error || 'Không tải được hộp thư.';
+    } else {
+      this.mailItems = res.items ?? [];
+      this.unreadMailCount = res.unreadCount ?? 0;
+      this.syncMailBadgeDom();
+    }
+    this.renderMailboxDom();
+  }
+
+  private renderMailboxDom() {
+    const host = this.dialog.querySelector<HTMLElement>('[data-mail-shell]');
+    if (!host) return;
+    if (this.mailLoading && this.mailItems.length === 0) {
+      host.innerHTML = `<p class="pcard-loading">Đang tải hộp thư…</p>`;
+      return;
+    }
+    if (this.mailError) {
+      host.innerHTML = `<p class="pcard-empty">${esc(this.mailError)}</p>`;
+      return;
+    }
+    const hasClaimable = this.mailItems.some((m) => m.hasReward && m.claimedAt === 0);
+    const hasReadClearable = this.mailItems.some((m) => m.readAt > 0 && (!m.hasReward || m.claimedAt > 0));
+    const toolbar = `<div class="mail-toolbar">
+      <button type="button" class="ghost-btn is-compact" data-do="mail-claim-all" ${hasClaimable ? '' : 'disabled'}>${icon('check')} Nhận tất cả</button>
+      <button type="button" class="ghost-btn is-compact" data-do="mail-clear-read" ${hasReadClearable ? '' : 'disabled'}>${icon('trash-2')} Xóa đã đọc</button>
+    </div>`;
+    if (this.mailItems.length === 0) {
+      host.innerHTML = `${toolbar}<p class="pcard-empty">Hộp thư hiện đang trống.</p>`;
+      icons(host);
+      return;
+    }
+    const rows = this.mailItems
+      .map((m) => {
+        const isUnread = m.readAt === 0 || (m.hasReward && m.claimedAt === 0);
+        const rewardText = m.hasReward ? this.formatRewardSummary(m.rewardCoins, m.rewardType, m.rewardItemId) : '';
+        const actionHtml = m.hasReward
+          ? m.claimedAt > 0
+            ? `<span class="mail-claimed-tag">${icon('check')} Đã nhận</span><button type="button" class="mail-del-btn" data-do="mail-delete" data-id="${esc(m.id)}" title="Xóa thư">${icon('trash-2')}</button>`
+            : `<button type="button" class="gold mail-claim-btn" data-do="mail-claim" data-id="${esc(m.id)}">Nhận quà</button>`
+          : `<button type="button" class="mail-del-btn" data-do="mail-delete" data-id="${esc(m.id)}" title="Xóa thư">${icon('trash-2')}</button>`;
+        return `<article class="mail-row ${isUnread ? 'is-unread' : ''}" data-mail-row="${esc(m.id)}">
+          <div class="mail-row-head">
+            <strong>${esc(m.title)}</strong>
+            <small>${esc(this.formatRelativeTime(m.createdAt))}</small>
+          </div>
+          <p class="mail-row-body">${esc(m.body)}</p>
+          <div class="mail-row-foot">
+            <span class="mail-sender">${esc(m.senderName)}${rewardText ? ` · <b>${esc(rewardText)}</b>` : ''}</span>
+            <div class="mail-row-actions">${actionHtml}</div>
+          </div>
+        </article>`;
+      })
+      .join('');
+    host.innerHTML = `${toolbar}<div class="mail-list">${rows}</div>`;
+    icons(host);
+  }
+
+  private openGiftcodeDialog() {
+    if (!this.profileMgr?.isAuthenticated()) {
+      this.showExitNotice('Vui lòng đăng nhập để nhập Giftcode.');
+      return;
+    }
+    this.open(
+      'giftcode-dialog',
+      'Nhập Giftcode',
+      `<div class="giftcode-shell">
+        <p class="giftcode-desc">Nhập mã quà tặng từ sự kiện hoặc cộng đồng Discord để nhận Xu và vật phẩm.</p>
+        <input name="giftcode" class="giftcode-input" placeholder="VD: GITRO2026" maxlength="24" autocomplete="off" spellcheck="false" />
+        <p class="giftcode-ok" data-giftcode-ok hidden></p>
+      </div>`,
+      'Đổi mã'
+    );
+    const inp = this.dialog.querySelector<HTMLInputElement>('input[name="giftcode"]');
+    if (inp) window.setTimeout(() => inp.focus(), 40);
+  }
+
+  private async refreshAdminGiftcodes() {
+    if (!this.profileMgr || !this.isStrictAdmin()) return;
+    this.adminGiftcodesLoading = true;
+    this.renderAdminMailAndCodes();
+    const res = await this.profileMgr.adminFetchGiftcodes();
+    this.adminGiftcodesLoading = false;
+    if (res.ok) this.adminGiftcodes = res.items ?? [];
+    this.renderAdminMailAndCodes();
+  }
+
+  private renderAdminMailAndCodes() {
+    const host = this.pane.querySelector<HTMLElement>('[data-admin-mail-host]');
+    if (!host) return;
+    const codeRows = this.adminGiftcodesLoading
+      ? '<p class="pcard-loading">Đang tải Giftcode…</p>'
+      : this.adminGiftcodes.length === 0
+      ? '<p class="pcard-empty">Chưa có mã Giftcode nào.</p>'
+      : this.adminGiftcodes
+          .map((g) => {
+            const reward = this.formatRewardSummary(g.coins, g.rewardType, g.rewardItemId) || '—';
+            const uses = g.maxUses > 0 ? `${g.usedCount}/${g.maxUses}` : `${g.usedCount}/∞`;
+            return `<div class="admin-gc-row">
+              <div class="admin-gc-meta">
+                <strong>${esc(g.code)}</strong>
+                <span>${esc(reward)} · Lượt: ${uses}${g.note ? ` · ${esc(g.note)}` : ''}</span>
+              </div>
+              <div class="admin-gc-actions">
+                <button type="button" class="ghost-btn is-compact" data-do="admin-gc-toggle" data-id="${esc(g.code)}" data-active="${g.isActive ? '1' : '0'}">${g.isActive ? 'Tạm tắt' : 'Bật lại'}</button>
+                <button type="button" class="ghost-btn is-compact is-danger" data-do="admin-gc-delete" data-id="${esc(g.code)}">${icon('trash-2')}</button>
+              </div>
+            </div>`;
+          })
+          .join('');
+    host.innerHTML = `
+      <div class="admin-mail-grid">
+        <section class="admin-mail-block">
+          <h3>Gửi thư & Tặng quà</h3>
+          <div class="admin-mail-form" data-admin-mail-form>
+            <label>Người nhận<input name="mailTarget" placeholder="* (toàn bộ) hoặc @username" value="*"></label>
+            <label>Tiêu đề<input name="mailTitle" placeholder="Quà bảo trì / Sự kiện…" maxlength="80"></label>
+            <label>Nội dung<input name="mailBody" placeholder="Nội dung thông báo…" maxlength="300"></label>
+            <label>Xu thưởng<input name="mailCoins" type="number" min="0" max="5000000" value="0"></label>
+            <button type="button" class="gold" data-do="admin-send-mail">Gửi thư</button>
+          </div>
+        </section>
+        <section class="admin-mail-block">
+          <h3>Tạo Giftcode mới</h3>
+          <div class="admin-mail-form" data-admin-gc-form>
+            <label>Mã Code<input name="gcCode" placeholder="VD: GITRO500" maxlength="24"></label>
+            <label>Xu thưởng<input name="gcCoins" type="number" min="0" max="5000000" value="500"></label>
+            <label>Lượt tối đa (0 = vô hạn)<input name="gcMaxUses" type="number" min="0" value="100"></label>
+            <label>Hạn dùng (ngày, 0 = vĩnh viễn)<input name="gcDays" type="number" min="0" max="365" value="30"></label>
+            <label>Ghi chú<input name="gcNote" placeholder="Sự kiện Discord…" maxlength="100"></label>
+            <button type="button" class="gold" data-do="admin-create-gc">Tạo Giftcode</button>
+          </div>
+        </section>
+      </div>
+      <section class="admin-mail-block" style="margin-top:12px">
+        <h3>Danh sách Giftcode (${this.adminGiftcodes.length})</h3>
+        <div class="admin-gc-list">${codeRows}</div>
+      </section>
+    `;
+    icons(host);
   }
   private formatRelativeTime(ts: number): string {
     if (!ts || !Number.isFinite(ts)) return '—';
@@ -1582,14 +1811,17 @@ export class MenuOverlay {
         const roomTotal = (s?.activeRooms ?? 0) + netCount;
         btn.textContent = s ? `Bàn đang mở (${roomTotal})` : 'Bàn đang mở';
       }
+      if (tabId === 'mail') btn.textContent = 'Thư & Code';
     });
 
     const usersSec = this.pane.querySelector<HTMLElement>('[data-admin-sec="users"]');
     const shopSec = this.pane.querySelector<HTMLElement>('[data-admin-sec="shop"]');
     const roomsSec = this.pane.querySelector<HTMLElement>('[data-admin-sec="rooms"]');
+    const mailSec = this.pane.querySelector<HTMLElement>('[data-admin-sec="mail"]');
     if (usersSec) usersSec.hidden = this.adminTab !== 'users';
     if (shopSec) shopSec.hidden = this.adminTab !== 'shop';
     if (roomsSec) roomsSec.hidden = this.adminTab !== 'rooms';
+    if (mailSec) mailSec.hidden = this.adminTab !== 'mail';
 
     this.pane.querySelectorAll<HTMLButtonElement>('[data-do="admin-filter"]').forEach((btn) => {
       const fid = btn.dataset.id;
@@ -1968,7 +2200,12 @@ export class MenuOverlay {
     }
     const btn = this.pane.querySelector<HTMLButtonElement>('[data-do="equip"], [data-do="equip-cue"]');
     if (btn) btn.disabled=true;
-    this.preview.show(ids, slots, page === 'wardrobe' ? this.selectedCue : undefined).then(()=>{
+    const mine=this.showLobbyCue?this.equippedCue:undefined;
+    const cues = page==='room' ? this.seats.map((seat,i)=>i===this.seat?mine:seat.showCue===false?undefined:normalizeCueId(seat.cue))
+      : page==='ranked-stage' && this.rankQueueMode==='2v2' && this.rankParty?.members.length
+        ? this.rankParty.members.map(m=>m.uid===this.profileMgr?.getProfile().id?mine:m.showCue===false?undefined:normalizeCueId(m.cue))
+        : [page==='wardrobe'?this.selectedCue:mine];
+    this.preview.show(ids, slots, undefined, cues).then(()=>{
       if (version!==this.modelVersion) return;
       this.modelsReady=true;
       if (btn) btn.disabled=false;
@@ -2254,7 +2491,7 @@ export class MenuOverlay {
           <div class="seats" style="--slots:${is2v2 ? 2 : 1}">${seatsHtml}</div>
           <footer>
             <button type="button" class="room-chat-btn" data-do="chat" aria-label="Kênh thế giới">${icon('message-circle')}<b class="wchat-badge is-btn-badge" data-room-chat-btn-badge hidden>0</b></button>
-            <button type="button" data-do="gestures" aria-label="Hành động" title="Hành động">${icon('smile')}</button>
+            ${this.cueToggle()}<button type="button" data-do="gestures" aria-label="Hành động" title="Hành động">${icon('smile')}</button>
             ${
               is2v2
                 ? `<button type="button" class="room-voice-btn" data-do="voice-mic" aria-label="Bật/Tắt mic" aria-pressed="false" title="Bật/Tắt mic">${icon('mic-off')}</button>
@@ -2340,6 +2577,7 @@ export class MenuOverlay {
           <button type="button" role="tab" class="admin-tab-btn" data-do="admin-tab" data-id="users" aria-selected="${this.adminTab === 'users'}">Người chơi</button>
           <button type="button" role="tab" class="admin-tab-btn" data-do="admin-tab" data-id="shop" aria-selected="${this.adminTab === 'shop'}">Giá cửa hàng</button>
           <button type="button" role="tab" class="admin-tab-btn" data-do="admin-tab" data-id="rooms" aria-selected="${this.adminTab === 'rooms'}">Bàn đang mở</button>
+          <button type="button" role="tab" class="admin-tab-btn" data-do="admin-tab" data-id="mail" aria-selected="${this.adminTab === 'mail'}">Thư & Code</button>
         </div>
         <div class="admin-scroll">
           <div class="admin-sec" data-admin-sec="users" ${this.adminTab === 'users' ? '' : 'hidden'}>
@@ -2361,6 +2599,9 @@ export class MenuOverlay {
             <div class="admin-rooms" data-admin-rooms></div>
             <div class="admin-rooms" data-admin-nets hidden></div>
           </div>
+          <div class="admin-sec" data-admin-sec="mail" ${this.adminTab === 'mail' ? '' : 'hidden'}>
+            <div data-admin-mail-host></div>
+          </div>
         </div>
       </section>`;
       case 'room':return `<section class="stage">${this.head(esc(this.room!.name))}
@@ -2371,7 +2612,7 @@ export class MenuOverlay {
         <button data-do="rules" aria-label="Cài đặt bàn">${icon('settings')}</button></div>
         <div class="spectator-strip" hidden></div>
         <div class="seats"></div><footer><button type="button" class="room-chat-btn" data-do="chat" aria-label="Trò chuyện">${icon('message-circle')}<b class="wchat-badge is-btn-badge" data-room-chat-btn-badge hidden>0</b></button>
-        <button data-do="gestures" aria-label="Hành động" title="Hành động">${icon('smile')}</button>
+        ${this.spectator?'':this.cueToggle()}<button data-do="gestures" aria-label="Hành động" title="Hành động">${icon('smile')}</button>
         <button type="button" class="room-voice-btn" data-do="voice-mic" aria-label="Bật/Tắt mic" aria-pressed="false" title="Bật/Tắt mic">${icon('mic-off')}</button>
         <button type="button" class="room-voice-btn" data-do="voice-mixer" aria-label="Âm thanh mic phòng" title="Chỉnh âm lượng & tắt mic người khác">${icon('volume-2')}</button>
         <small></small><button class="gold" data-do="play"></button></footer></section>`;
@@ -2424,7 +2665,7 @@ export class MenuOverlay {
     const tryAct = cloth ? 'try-cloth' : cue ? 'try-cue' : 'try';
     return `<header class="kit-header">
       <button data-do="back" aria-label="Quay lại">${icon('arrow-left')}</button><h2>Tủ đồ</h2>
-      <span>${icon('coins')} ${coins.toLocaleString('vi-VN')} Xu</span>
+      <div class="kit-header-right">${!cue && !cloth ? this.cueToggle() : ''}<span>${icon('coins')} ${coins.toLocaleString('vi-VN')} Xu</span></div>
     </header>
     <section class="kit-library">
       <div class="kit-tabs" role="group" aria-label="Danh mục tủ đồ">
@@ -3118,9 +3359,12 @@ export class MenuOverlay {
   }
 
   handleRankPartyState(party: RankPartyStatePayload | null) {
-    const prevMembersSig = (this.rankParty?.members || []).map((m) => `${m.uid}:${m.champion}`).join('|');
-    const nextMembersSig = (party?.members || []).map((m) => `${m.uid}:${m.champion}`).join('|');
+    const prevMembersSig = (this.rankParty?.members || []).map((m) => `${m.uid}:${m.champion}:${m.cue}:${m.showCue}`).join('|');
+    const nextMembersSig = (party?.members || []).map((m) => `${m.uid}:${m.champion}:${m.cue}:${m.showCue}`).join('|');
     this.rankParty = party;
+    const mine=party?.members.find(m=>m.uid===this.profileMgr?.getProfile().id);
+    if(mine && (mine.showCue!==false)!==this.showLobbyCue)
+      this.cb.onPartyCue?.(this.showLobbyCue);
     if (!this.visible) return;
     if (party) {
       if (this.page !== 'ranked-stage' || this.rankQueueMode !== '2v2') {
@@ -3217,15 +3461,17 @@ export class MenuOverlay {
     this.restoreCast();
     this.dialog.innerHTML=`<form id="${id}" class="controls" novalidate>
       <header><h2 id="panel-title">${title}</h2><button type="button" data-do="close" aria-label="Đóng">${icon('x')}</button></header>
-      ${body}
-      <p class="form-error" data-form-error role="alert" hidden></p>
+      <div class="dialog-scroll">
+        ${body}
+        <p class="form-error" data-form-error role="alert" hidden></p>
+      </div>
       ${submit ? `<button class="gold">${submit}</button>` : ''}</form>`;
     icons();
     if (!this.dialog.open) this.dialog.showModal();
   }
   private settings(edit:boolean) {
     const cfg=this.room ?? this.config;
-    const chalkChecked = this.room ? this.room.chalkEnabled !== false : !this.config.autoChalk;
+    const chalkChecked = this.room?.chalkEnabled !== false;
     this.open(edit?'edit':'create',edit?'Cài đặt bàn':'Tạo bàn',`
       ${edit?'':'<label>Tên bàn<input name="title" maxlength="42" value="Giao lưu"></label>'}
       <label>Loại bàn<select name="gameMode">${options(modes,cfg.gameMode)}</select></label>
@@ -3233,14 +3479,14 @@ export class MenuOverlay {
       <label>Số người<select name="capacity"></select></label>
       ${edit?'':'<label class="world-invite-opt"><span>Mời kênh thế giới</span><input name="inviteWorld" type="checkbox" checked></label>'}
       <details ${edit?'open':''}><summary>Tùy chỉnh</summary>${this.rules(cfg)}
-      <label>Cơ chế bôi lơ<input name="chalkEnabled" type="checkbox" ${chalkChecked?'checked':''}></label>
+      <label>Tẹt cơ khi hết lơ<input name="chalkEnabled" type="checkbox" ${chalkChecked?'checked':''}></label>
       ${edit?'':'<label>Phòng riêng<input name="private" type="checkbox"></label><label>Mật khẩu<input name="pass" type="password" maxlength="24" autocomplete="new-password"></label>'}
       </details>`,edit?'Lưu':'Tạo bàn');
     this.capacity(cfg.gameMode,this.room?.maxPlayers ?? 2);
     if (!edit) {
       this.dialog.append(this.cast);
       this.preview.idleSmoking = true;
-      void this.preview.show([this.equipped]).catch(() => this.restoreCast());
+      void this.preview.show([this.equipped],1,this.showLobbyCue?this.equippedCue:undefined).catch(() => this.restoreCast());
     }
   }
   private capacity(mode:GameMode,n:number) {
@@ -3366,6 +3612,119 @@ export class MenuOverlay {
       case 'friends':
         this.openFriendsDialog();
         break;
+      case 'mailbox':
+        this.openMailboxDialog();
+        break;
+      case 'giftcode':
+        this.openGiftcodeDialog();
+        break;
+      case 'mail-claim': {
+        if (!id || !this.profileMgr) break;
+        const pm = this.profileMgr;
+        void (async () => {
+          const res = await pm.mailAction('claim', id);
+          if (!res.ok) this.showExitNotice(res.error || 'Không thể nhận quà.');
+          else {
+            this.showExitNotice(res.coinsAdded ? `Đã nhận +${res.coinsAdded.toLocaleString('vi-VN')} Xu` : 'Đã nhận quà từ hộp thư');
+            await this.refreshMailbox();
+          }
+        })();
+        break;
+      }
+      case 'mail-claim-all': {
+        if (!this.profileMgr) break;
+        const pm = this.profileMgr;
+        void (async () => {
+          const res = await pm.mailAction('claim_all');
+          if (!res.ok) this.showExitNotice(res.error || 'Không thể nhận tất cả quà.');
+          else {
+            this.showExitNotice(res.coinsAdded ? `Đã nhận tổng +${res.coinsAdded.toLocaleString('vi-VN')} Xu` : 'Đã nhận toàn bộ quà');
+            await this.refreshMailbox();
+          }
+        })();
+        break;
+      }
+      case 'mail-delete': {
+        if (!id || !this.profileMgr) break;
+        const pm = this.profileMgr;
+        void (async () => {
+          const res = await pm.mailAction('delete', id);
+          if (!res.ok) this.showExitNotice(res.error || 'Không thể xóa thư.');
+          else await this.refreshMailbox();
+        })();
+        break;
+      }
+      case 'mail-clear-read': {
+        if (!this.profileMgr) break;
+        const pm = this.profileMgr;
+        void (async () => {
+          await pm.mailAction('clear_read');
+          await this.refreshMailbox();
+        })();
+        break;
+      }
+      case 'admin-send-mail': {
+        if (!this.profileMgr || !this.isStrictAdmin()) break;
+        const pm = this.profileMgr;
+        const box = this.pane.querySelector<HTMLElement>('[data-admin-mail-form]');
+        const target = box?.querySelector<HTMLInputElement>('[name="mailTarget"]')?.value.trim() || '*';
+        const title = box?.querySelector<HTMLInputElement>('[name="mailTitle"]')?.value.trim() || '';
+        const body = box?.querySelector<HTMLInputElement>('[name="mailBody"]')?.value.trim() || '';
+        const coins = Number(box?.querySelector<HTMLInputElement>('[name="mailCoins"]')?.value || 0);
+        void (async () => {
+          const res = await pm.adminSendMail({ target, title, body, coins });
+          if (!res.ok) this.showExitNotice(res.error || 'Gửi thư thất bại.');
+          else {
+            this.showExitNotice(target === '*' ? 'Đã gửi thư tới toàn bộ người chơi' : `Đã gửi thư tới ${target}`);
+            const tInp = box?.querySelector<HTMLInputElement>('[name="mailTitle"]');
+            const bInp = box?.querySelector<HTMLInputElement>('[name="mailBody"]');
+            if (tInp) tInp.value = '';
+            if (bInp) bInp.value = '';
+            void this.refreshUnreadMailBadge();
+          }
+        })();
+        break;
+      }
+      case 'admin-create-gc': {
+        if (!this.profileMgr || !this.isStrictAdmin()) break;
+        const pm = this.profileMgr;
+        const box = this.pane.querySelector<HTMLElement>('[data-admin-gc-form]');
+        const code = box?.querySelector<HTMLInputElement>('[name="gcCode"]')?.value.trim() || '';
+        const coins = Number(box?.querySelector<HTMLInputElement>('[name="gcCoins"]')?.value || 0);
+        const maxUses = Number(box?.querySelector<HTMLInputElement>('[name="gcMaxUses"]')?.value || 0);
+        const expiresInDays = Number(box?.querySelector<HTMLInputElement>('[name="gcDays"]')?.value || 0);
+        const note = box?.querySelector<HTMLInputElement>('[name="gcNote"]')?.value.trim() || '';
+        void (async () => {
+          const res = await pm.adminCreateGiftcode({ code, coins, maxUses, expiresInDays, note });
+          if (!res.ok) this.showExitNotice(res.error || 'Tạo Giftcode thất bại.');
+          else {
+            this.showExitNotice(`Đã tạo Giftcode ${code.toUpperCase()}`);
+            const cInp = box?.querySelector<HTMLInputElement>('[name="gcCode"]');
+            if (cInp) cInp.value = '';
+            await this.refreshAdminGiftcodes();
+          }
+        })();
+        break;
+      }
+      case 'admin-gc-toggle': {
+        if (!id || !this.profileMgr || !this.isStrictAdmin()) break;
+        const pm = this.profileMgr;
+        const curActive = Boolean(this.adminGiftcodes.find((g) => g.code === id)?.isActive);
+        void (async () => {
+          await pm.adminToggleGiftcode(id, !curActive);
+          await this.refreshAdminGiftcodes();
+        })();
+        break;
+      }
+      case 'admin-gc-delete': {
+        if (!id || !this.profileMgr || !this.isStrictAdmin()) break;
+        const pm = this.profileMgr;
+        void (async () => {
+          await pm.adminDeleteGiftcode(id);
+          await this.refreshAdminGiftcodes();
+        })();
+        break;
+      }
       case 'friends-tab':
         if (id === 'friends' || id === 'requests' || id === 'recent' || id === 'search') {
           this.friendsTab = id;
@@ -3494,6 +3853,17 @@ export class MenuOverlay {
         } else if (res?.error) {
           this.showExitNotice(res.error);
         }
+        break;
+      }
+      case 'toggle-cue': {
+        this.showLobbyCue=!this.showLobbyCue;
+        save('showLobbyCue',this.showLobbyCue?'1':'0');
+        const toggle=this.pane.querySelector('.cue-toggle');
+        if(toggle) toggle.outerHTML=this.cueToggle();
+        icons(this.pane);
+        if(this.page==='room' && this.seat>=0) this.cb.send({type:'lobby_cue',visible:this.showLobbyCue});
+        if(this.page==='ranked-stage' && this.rankParty) this.cb.onPartyCue?.(this.showLobbyCue);
+        this.refreshModels();
         break;
       }
       case 'wardrobe':this.selected=this.equipped; this.selectedCue=this.equippedCue; this.selectedCloth=this.equippedCloth; this.go('wardrobe'); break;
@@ -3736,6 +4106,13 @@ export class MenuOverlay {
       case 'rank-party-kick':
         if (id) this.cb.onKickRankPartyMember?.(id);
         break;
+      case 'room-kick-seat': {
+        const seatIdx = Number(id);
+        if (Number.isInteger(seatIdx) && seatIdx > 0 && this.seat === 0 && !this.room?.isRanked) {
+          this.cb.onKickRoomSeat?.(seatIdx);
+        }
+        break;
+      }
       case 'rank-find':
         if (!this.profileMgr?.isAuthenticated()) {
           this.showExitNotice('Vui lòng đăng nhập để tham gia Đấu Rank.');
@@ -3758,11 +4135,12 @@ export class MenuOverlay {
         if (this.isStrictAdmin()) this.go('admin');
         break;
       case 'admin-tab':
-        if (id === 'users' || id === 'shop' || id === 'rooms') {
+        if (id === 'users' || id === 'shop' || id === 'rooms' || id === 'mail') {
           this.adminTab = id;
           const scroller = this.pane.querySelector<HTMLElement>('.admin-scroll');
           if (scroller) scroller.scrollTop = 0;
           this.renderAdminPanel();
+          if (id === 'mail') void this.refreshAdminGiftcodes();
         }
         break;
       case 'admin-shop-preset': {
@@ -4016,7 +4394,7 @@ export class MenuOverlay {
       case 'create':this.settings(false);break;
       case 'rules':
         if (this.seat===0 && this.serverTable) this.settings(true);
-        else this.open('view','Luật bàn',`<p>${modes[this.room!.gameMode]} · ${this.room!.maxPlayers} chỗ · ${assists[this.room!.assistLevel]}${carom(this.room!.gameMode)?' · '+this.room!.targetScore+' điểm':''} · ${this.room!.isRanked || this.room!.chalkEnabled !== false ? 'Có bôi lơ' : 'Tắt bôi lơ'}</p>`,'Đóng');
+        else this.open('view','Luật bàn',`<p>${modes[this.room!.gameMode]} · ${this.room!.maxPlayers} chỗ · ${assists[this.room!.assistLevel]}${carom(this.room!.gameMode)?' · '+this.room!.targetScore+' điểm':''} · ${this.room!.isRanked || this.room!.chalkEnabled !== false ? 'Có tẹt cơ' : 'Không tẹt cơ'}</p>`,'Đóng');
         break;
       case 'code':this.open('join-code','Vào bằng mã','<input aria-label="Mã bàn" name="code" placeholder="Nhập mã bàn (vd: AB12CD)" maxlength="16">','Tiếp tục');break;
       case 'join':
@@ -4369,7 +4747,7 @@ export class MenuOverlay {
         const validScore = this.validateCaromScore(form, gameMode);
         if (validScore === null) return;
         const mapId = normalizeMapId(value('mapId') || this.config.mapId);
-        Object.assign(this.config,{gameMode,mapId,assistLevel,autoChalk:true,targetScore:validScore,aiDifficulty:value('level')||'medium',
+        Object.assign(this.config,{gameMode,mapId,assistLevel,autoChalk:this.config.matchMode==='practice',targetScore:validScore,aiDifficulty:value('level')||'medium',
           p1Name:this.nick,p1Champion:this.equipped,p1Cue:this.equippedCue,p1RankPoints:this.profile.rankPoints,seats:undefined});
         await this.start();
         break;
@@ -4385,6 +4763,40 @@ export class MenuOverlay {
         this.cb.onJoinRankParty?.(rawCode);
         if (this.page !== 'ranked-stage') {
           this.go('ranked-stage');
+        }
+        break;
+      }
+      case 'giftcode-dialog': {
+        const rawCode = value('giftcode').toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+        if (rawCode.length < 3) {
+          this.setFormError(form, 'Vui lòng nhập mã Giftcode hợp lệ (3–24 ký tự).', ['giftcode']);
+          return;
+        }
+        if (!this.profileMgr) return;
+        const okEl = form.querySelector<HTMLElement>('[data-giftcode-ok]');
+        if (okEl) okEl.hidden = true;
+        this.setFormError(form, '');
+        const submitBtn = form.querySelector<HTMLButtonElement>('button.gold');
+        if (submitBtn) submitBtn.disabled = true;
+        try {
+          const res = await this.profileMgr.redeemGiftcode(rawCode);
+          if (!res.ok) {
+            this.setFormError(form, res.error || 'Mã Giftcode không hợp lệ.', ['giftcode']);
+            return;
+          }
+          const parts: string[] = [];
+          if (res.coinsAdded && res.coinsAdded > 0) parts.push(`+${res.coinsAdded.toLocaleString('vi-VN')} Xu`);
+          if (res.itemUnlocked) parts.push(`mở khóa ${res.itemUnlocked.split(':')[1] || res.itemUnlocked}`);
+          const msg = parts.length > 0 ? `Đổi mã ${res.code} thành công: ${parts.join(' · ')}` : `Đổi mã ${res.code} thành công`;
+          if (okEl) {
+            okEl.textContent = msg;
+            okEl.hidden = false;
+          }
+          const inp = form.querySelector<HTMLInputElement>('input[name="giftcode"]');
+          if (inp) inp.value = '';
+          this.showExitNotice(msg);
+        } finally {
+          if (submitBtn && submitBtn.isConnected) submitBtn.disabled = false;
         }
         break;
       }
@@ -4741,6 +5153,8 @@ export class MenuOverlay {
   }
   setTable(state:TableState,managed=true) {
     const {seat,seats,room}=state;
+    if(managed && seat>=0 && seats[seat] && (seats[seat].showCue!==false)!==this.showLobbyCue && this.visible)
+      this.cb.send({type:'lobby_cue',visible:this.showLobbyCue});
     this.serverTable=managed;
     this.room=room;this.seat=seat;this.seats=seats;
     this.spectator = Boolean(state.spectator || seat < 0);
@@ -4794,7 +5208,11 @@ export class MenuOverlay {
       const seatLabel = s.userId
         ? this.renderInspectablePlayer(s.name, s.userId, s.isAdmin)
         : this.renderNameWithCrown(s.name, s.isAdmin);
-      return `<div><span class="${frame.cls}" style="${frame.style}">${teamTag}<span class="seat-name" title="${esc(s.name)}">${seatLabel}</span><em class="seat-voice-ind" data-voice-seat-ind="${i}" hidden>${icon('mic')}</em>${rpTag}</span></div>`;
+      const kickBtn =
+        !isRanked && !this.spectator && this.seat === 0 && i > 0
+          ? `<button type="button" class="seat-kick-btn" data-do="room-kick-seat" data-id="${i}" title="Mời ${esc(s.name)} khỏi phòng (khóa 30s)" aria-label="Mời ${esc(s.name)} khỏi phòng">${icon('x')}</button>`
+          : '';
+      return `<div><span class="${frame.cls}" style="${frame.style}">${teamTag}<span class="seat-name" title="${esc(s.name)}">${seatLabel}</span><em class="seat-voice-ind" data-voice-seat-ind="${i}" hidden>${icon('mic')}</em>${rpTag}${kickBtn}</span></div>`;
     }).join('');
     const specCount = this.spectators.length;
     const mapId = normalizeMapId(room.mapId);

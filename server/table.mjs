@@ -2,6 +2,7 @@
 import { isReservedAdminDisplayName, sanitizeDisplayName } from './rankRules.mjs';
 
 export const MAX_SPECTATORS = 12;
+export const KICK_BAN_MS = 30_000;
 
 export function capacity(mode, value) {
   const pool = mode === 'pool8' || mode === 'pool9';
@@ -14,7 +15,7 @@ const clean = (value, fallback = 'Cơ thủ', allowAdmin = false) => {
   return sanitized;
 };
 const champion = id => ['braum','ekko','masteryi','nasus','spiderman','naruto'].includes(id) ? id : 'braum';
-const cue = id => ['classic','carbon','pvc','bamboo','mop','tube','ruler','katana','silverbolt','goldpearl','platcrystal','diamondice','mastercrimson'].includes(id) ? id : 'classic';
+const cue = id => ['classic','carbon','pvc','bamboo','mop','tube','ruler','katana','recon','flux','silverbolt','goldpearl','platcrystal','diamondice','mastercrimson'].includes(id) ? id : 'classic';
 export const VALID_MAPS = ['club', 'football', 'square', 'modern'];
 export const validMap = id => VALID_MAPS.includes(id) ? id : 'club';
 export const randomMap = () => VALID_MAPS[Math.floor(Math.random() * VALID_MAPS.length)] || 'club';
@@ -75,15 +76,18 @@ function findVoiceTargetPeer(room, peers, targetKey) {
   return null;
 }
 const profiles = room =>
-  room.seats.map(({ userId, name, champion, cue: seatCue, ready, rankPoints, teamIndex, isAdmin }, idx) => ({
+  room.seats.map(({ userId, name, champion, cue: seatCue, showCue, ready, rankPoints, teamIndex, isAdmin, afkWarnings, left }, idx) => ({
     ...(userId ? { userId } : {}),
     name,
     champion,
     cue: cue(seatCue),
+    showCue: showCue !== false,
     ready,
     rankPoints: sanitizeRp(rankPoints),
     teamIndex: room.teamSize === 2 ? (teamIndex ?? (idx % 2)) : undefined,
     ...(isAdmin ? { isAdmin: true } : {}),
+    ...(afkWarnings ? { afkWarnings } : {}),
+    ...(left ? { left: true } : {}),
   }));
 const spectatorProfiles = room =>
   (room.spectators || []).map(({ publicId, userId, name, champion, isAdmin }) => ({
@@ -113,6 +117,39 @@ export function initialize(room) {
   }];
   room.spectators ??= [];
   room.nextSpecSeq ??= 1;
+  room.kickedUntil ??= {};
+}
+
+/**
+ * @param {any} room
+ * @param {string} id
+ * @param {string} [userId]
+ */
+export function isKicked(room, id, userId) {
+  initialize(room);
+  const now = Date.now();
+  const map = room.kickedUntil || {};
+  for (const k of Object.keys(map)) {
+    if (!map[k] || map[k] <= now) delete map[k];
+  }
+  const byCid = id && map[id] ? map[id] - now : 0;
+  const byUid = userId && map[`u:${userId}`] ? map[`u:${userId}`] - now : 0;
+  const remMs = Math.max(byCid, byUid);
+  return remMs > 0 ? Math.ceil(remMs / 1000) : 0;
+}
+
+/**
+ * @param {any} room
+ * @param {string} id
+ * @param {string} [userId]
+ * @param {number} [banMs]
+ */
+export function banFromRoom(room, id, userId, banMs = KICK_BAN_MS) {
+  initialize(room);
+  if (banMs <= 0) return;
+  const until = Date.now() + banMs;
+  if (id) room.kickedUntil[id] = until;
+  if (userId) room.kickedUntil[`u:${userId}`] = until;
 }
 
 export function isSpectator(room, id) {
@@ -120,15 +157,118 @@ export function isSpectator(room, id) {
   return room.spectators.some(s => s.id === id);
 }
 
-export function canJoin(room, id, asSpectator = false) {
+/**
+ * @param {any} room
+ * @param {string} id
+ * @param {boolean} [asSpectator]
+ * @param {string} [userId]
+ */
+export function canJoin(room, id, asSpectator = false, userId) {
   initialize(room);
   if (!id || id === room.hostClientId) return false;
+  if (isKicked(room, id, userId) > 0) return false;
   if (asSpectator) {
     if (room.status === 'playing' && room.seats.some(s => s.id === id && !s.left)) return false;
     return room.spectators.some(s => s.id === id) || room.spectators.length < MAX_SPECTATORS;
   }
   return room.seats.some(s => s.id === id && !s.left) ||
     (room.status === 'waiting' && room.seats.length < room.maxPlayers);
+}
+
+export function checkMatchForfeitEnd(room) {
+  initialize(room);
+  const activeSeats = room.seats.filter(s => !s.left);
+  if (activeSeats.length === 0) {
+    return { ended: true, winnerSeat: 0, winnerTeam: undefined, activePlayers: 0 };
+  }
+  const isTeam2v2 = room.teamSize === 2 && room.seats.length === 4;
+  if (isTeam2v2) {
+    const aliveTeams = new Set(
+      room.seats
+        .map((s, idx) => (!s.left ? (s.teamIndex ?? (idx % 2)) : -1))
+        .filter(t => t >= 0)
+    );
+    if (aliveTeams.size <= 1) {
+      const winnerSeat = Math.max(0, room.seats.findIndex(s => !s.left));
+      const winnerTeam = room.seats[winnerSeat]?.teamIndex ?? (winnerSeat % 2);
+      return { ended: true, winnerSeat, winnerTeam, activePlayers: activeSeats.length };
+    }
+    return { ended: false, activePlayers: activeSeats.length };
+  }
+  if (activeSeats.length <= 1) {
+    const winnerSeat = Math.max(0, room.seats.findIndex(s => !s.left));
+    return { ended: true, winnerSeat, winnerTeam: undefined, activePlayers: activeSeats.length };
+  }
+  return { ended: false, activePlayers: activeSeats.length };
+}
+
+export function promoteNextHost(room, departingHostId) {
+  initialize(room);
+  const oldIdx = room.seats.findIndex(s => s.id === departingHostId);
+  const oldName = oldIdx >= 0 ? room.seats[oldIdx].name : (room.hostName || 'Chủ phòng');
+  if (room.status === 'waiting') {
+    const nextSeats = room.seats.filter(s => s.id !== departingHostId && !s.left);
+    if (nextSeats.length === 0) return null;
+    room.seats = nextSeats;
+    const nextHost = room.seats[0];
+    room.hostClientId = nextHost.id;
+    room.hostUserId = nextHost.userId || undefined;
+    room.hostName = nextHost.name;
+    room.hostChampion = nextHost.champion;
+    room.hostCue = nextHost.cue || 'classic';
+    room.hostRankPoints = nextHost.rankPoints;
+    room.hostIsAdmin = Boolean(nextHost.isAdmin);
+    nextHost.ready = true;
+    reset(room);
+    return {
+      newHostId: nextHost.id,
+      newHostSeat: 0,
+      newHostName: nextHost.name,
+      oldHostSeat: oldIdx,
+      oldHostName: oldName,
+    };
+  }
+  // Playing: keep seat indices intact, mark old host left, promote first remaining active seat
+  if (oldIdx >= 0) room.seats[oldIdx].left = true;
+  const nextIdx = room.seats.findIndex(s => !s.left && s.id !== departingHostId);
+  if (nextIdx < 0) return null;
+  const nextHost = room.seats[nextIdx];
+  room.hostClientId = nextHost.id;
+  room.hostUserId = nextHost.userId || undefined;
+  room.hostName = nextHost.name;
+  room.hostChampion = nextHost.champion;
+  room.hostCue = nextHost.cue || 'classic';
+  room.hostRankPoints = nextHost.rankPoints;
+  room.hostIsAdmin = Boolean(nextHost.isAdmin);
+  room.players = room.seats.filter(s => !s.left).length;
+  return {
+    newHostId: nextHost.id,
+    newHostSeat: nextIdx,
+    newHostName: nextHost.name,
+    oldHostSeat: oldIdx,
+    oldHostName: oldName,
+  };
+}
+
+export function kickSeat(room, targetSeatIdx, banMs = KICK_BAN_MS) {
+  initialize(room);
+  const idx = Math.trunc(Number(targetSeatIdx));
+  if (!Number.isInteger(idx) || idx < 0 || idx >= room.seats.length) return null;
+  const target = room.seats[idx];
+  if (!target || target.left) return null;
+  const wasHost = target.id === room.hostClientId;
+  if (banMs > 0) {
+    banFromRoom(room, target.id, target.userId, banMs);
+  }
+  if (room.status === 'waiting') {
+    room.seats = room.seats.filter((_, i) => i !== idx);
+    reset(room);
+    return { target, seatIdx: idx, wasHost, activePlayers: room.seats.length };
+  }
+  target.left = true;
+  const activePlayers = room.seats.filter(s => !s.left).length;
+  room.players = activePlayers;
+  return { target, seatIdx: idx, wasHost, activePlayers };
 }
 
 function reset(room) {
@@ -272,6 +412,7 @@ export function route(room, id, text, peers) {
 
   if (spec) {
     switch (p.type) {
+      case 'lobby_cue': return false;
       case 'guest_join':
       case 'guest_pick':
         spec.name = clean(p.name, 'Khán giả', Boolean(spec.isAdmin));
@@ -355,6 +496,10 @@ export function route(room, id, text, peers) {
   const me = room.seats[i];
   const sendAll = packet => peers.forEach(peer => peer.send(packet));
   switch (p.type) {
+    case 'lobby_cue':
+      if (!waiting || typeof p.visible !== 'boolean' || (me.showCue !== false) === p.visible) return false;
+      me.showCue = p.visible;
+      return true;
     case 'guest_join':
     case 'guest_pick':
       if (host || !waiting) return false;

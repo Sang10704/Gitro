@@ -128,6 +128,35 @@ export interface FriendsOverviewData {
   recentOpponents: RecentOpponentItem[];
 }
 
+export interface MailItemDTO {
+  id: string;
+  senderName: string;
+  title: string;
+  body: string;
+  rewardCoins: number;
+  rewardType: string;
+  rewardItemId: string;
+  hasReward: boolean;
+  isBroadcast: boolean;
+  createdAt: number;
+  expiresAt: number;
+  readAt: number;
+  claimedAt: number;
+}
+
+export interface GiftcodeItemDTO {
+  code: string;
+  coins: number;
+  rewardType: string;
+  rewardItemId: string;
+  maxUses: number;
+  usedCount: number;
+  isActive: boolean;
+  note: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
 export interface UserProfile {
   id: string;
   username: string;
@@ -1146,6 +1175,207 @@ export class ProfileManager {
       };
     } catch {
       return { ok: false, error: 'Không kết nối được máy chủ để nhận thưởng.' };
+    }
+  }
+
+  async fetchMailbox(): Promise<{
+    ok: boolean;
+    unreadCount?: number;
+    items?: MailItemDTO[];
+    error?: string;
+  }> {
+    if (!this.isAuthenticated()) {
+      return { ok: false, error: 'Vui lòng đăng nhập để xem hộp thư.' };
+    }
+    try {
+      const res = await fetch(buildApiUrl('/api/mail'), {
+        method: 'GET',
+        headers: this.authHeaders(),
+        credentials: 'include',
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        unreadCount?: number;
+        items?: MailItemDTO[];
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error || 'Không tải được hộp thư.' };
+      }
+      return {
+        ok: true,
+        unreadCount: Number(data.unreadCount) || 0,
+        items: Array.isArray(data.items) ? data.items : [],
+      };
+    } catch {
+      return { ok: false, error: 'Không kết nối được máy chủ hộp thư.' };
+    }
+  }
+
+  async mailAction(
+    action: 'read' | 'claim' | 'claim_all' | 'delete' | 'clear_read',
+    mailId?: string
+  ): Promise<{
+    ok: boolean;
+    coinsAdded?: number;
+    unlockedItems?: string[];
+    error?: string;
+  }> {
+    if (!this.isAuthenticated()) {
+      return { ok: false, error: 'Chưa đăng nhập.' };
+    }
+    try {
+      const res = await fetch(buildApiUrl('/api/mail/action'), {
+        method: 'POST',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify({ action, mailId }),
+      });
+      const data = (await res.json().catch(() => ({}))) as SessionResponse & {
+        unlockedItems?: string[];
+      };
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error || 'Không thể xử lý thư.' };
+      }
+      if (data.user) this.applyServerResponse(data);
+      return {
+        ok: true,
+        coinsAdded: Number(data.coinsAdded) || 0,
+        unlockedItems: Array.isArray(data.unlockedItems) ? data.unlockedItems : [],
+      };
+    } catch {
+      return { ok: false, error: 'Không kết nối được máy chủ.' };
+    }
+  }
+
+  async redeemGiftcode(code: string): Promise<{
+    ok: boolean;
+    code?: string;
+    coinsAdded?: number;
+    itemUnlocked?: string;
+    error?: string;
+  }> {
+    if (!this.isAuthenticated()) {
+      return { ok: false, error: 'Vui lòng đăng nhập tài khoản để nhập Giftcode.' };
+    }
+    try {
+      const res = await fetch(buildApiUrl('/api/giftcode/redeem'), {
+        method: 'POST',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify({ code }),
+      });
+      const data = (await res.json().catch(() => ({}))) as SessionResponse & {
+        code?: string;
+        itemUnlocked?: string;
+      };
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error || 'Mã Giftcode không hợp lệ.' };
+      }
+      if (data.user) this.applyServerResponse(data);
+      return {
+        ok: true,
+        code: data.code || code.trim().toUpperCase(),
+        coinsAdded: Number(data.coinsAdded) || 0,
+        itemUnlocked: data.itemUnlocked || '',
+      };
+    } catch {
+      return { ok: false, error: 'Không kết nối được máy chủ.' };
+    }
+  }
+
+  async adminSendMail(payload: {
+    target: string;
+    title: string;
+    body: string;
+    coins: number;
+    rewardType?: string;
+    rewardItemId?: string;
+  }): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const res = await fetch(buildApiUrl('/api/admin/mail/send'), {
+        method: 'POST',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      return res.ok && data.ok ? { ok: true } : { ok: false, error: data.error || 'Gửi thư thất bại.' };
+    } catch {
+      return { ok: false, error: 'Lỗi kết nối máy chủ.' };
+    }
+  }
+
+  async adminFetchGiftcodes(): Promise<{ ok: boolean; items?: GiftcodeItemDTO[]; error?: string }> {
+    try {
+      const res = await fetch(buildApiUrl('/api/admin/giftcodes'), {
+        method: 'GET',
+        headers: this.authHeaders(),
+        credentials: 'include',
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        items?: GiftcodeItemDTO[];
+        error?: string;
+      };
+      return res.ok && data.ok
+        ? { ok: true, items: Array.isArray(data.items) ? data.items : [] }
+        : { ok: false, error: data.error || 'Không tải được danh sách Giftcode.' };
+    } catch {
+      return { ok: false, error: 'Lỗi kết nối máy chủ.' };
+    }
+  }
+
+  async adminCreateGiftcode(payload: {
+    code: string;
+    coins: number;
+    rewardType?: string;
+    rewardItemId?: string;
+    maxUses?: number;
+    expiresInDays?: number;
+    note?: string;
+  }): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const res = await fetch(buildApiUrl('/api/admin/giftcodes/create'), {
+        method: 'POST',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      return res.ok && data.ok ? { ok: true } : { ok: false, error: data.error || 'Tạo Giftcode thất bại.' };
+    } catch {
+      return { ok: false, error: 'Lỗi kết nối máy chủ.' };
+    }
+  }
+
+  async adminToggleGiftcode(code: string, isActive: boolean): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const res = await fetch(buildApiUrl('/api/admin/giftcodes/toggle'), {
+        method: 'POST',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify({ code, isActive }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      return res.ok && data.ok ? { ok: true } : { ok: false, error: data.error || 'Cập nhật thất bại.' };
+    } catch {
+      return { ok: false, error: 'Lỗi kết nối máy chủ.' };
+    }
+  }
+
+  async adminDeleteGiftcode(code: string): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const res = await fetch(buildApiUrl('/api/admin/giftcodes/delete'), {
+        method: 'POST',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify({ code }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      return res.ok && data.ok ? { ok: true } : { ok: false, error: data.error || 'Xóa thất bại.' };
+    } catch {
+      return { ok: false, error: 'Lỗi kết nối máy chủ.' };
     }
   }
 

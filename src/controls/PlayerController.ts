@@ -63,6 +63,7 @@ export class PlayerController {
   private velocityZ = 0;
 
   aimAngle = 0;
+  cameraZoom = 1.0; // 0.55 (close dolly-in) .. 1.55 (wide dolly-out)
   tipOffsetX = 0;
   tipOffsetY = 0;
   elevationDeg = 5;
@@ -94,6 +95,8 @@ export class PlayerController {
   private dragStartY = 0;
   private dragMoved = false;
   private activePointerId: number | null = null;
+  private touchPointers = new Map<number, { x: number; y: number }>();
+  private pinchPrevDist: number | null = null;
   private intentionalPointerUnlock = false;
   private lastPointerLockEscAt = 0;
 
@@ -505,13 +508,21 @@ export class PlayerController {
   };
 
   private onWheel = (e: WheelEvent) => {
-    if (this.cameraMode !== 'walk' && this.cb.canLocalAct()) {
+    if (this.cb.isOverlayBlockingCamera?.()) return;
+    if (e.shiftKey && this.cameraMode !== 'walk' && this.cb.canLocalAct()) {
       e.preventDefault();
       this.cb.onAimInput?.();
-      const sens = this.fineAim ? 0.00045 : 0.0018;
-      this.aimAngle += e.deltaY * sens;
+      this.aimAngle += e.deltaY * 0.00045;
+      return;
     }
+    e.preventDefault();
+    const delta = Math.max(-180, Math.min(180, e.deltaY));
+    this.cameraZoom = Math.max(0.55, Math.min(1.55, this.cameraZoom + delta * 0.00085));
   };
+
+  resetCameraZoom() {
+    this.cameraZoom = 1.0;
+  }
 
   private toNDC(clientX: number, clientY: number) {
     const rect = this.canvas.getBoundingClientRect();
@@ -523,9 +534,22 @@ export class PlayerController {
 
   private onPointerDown = (e: PointerEvent) => {
     this.sound.unlock();
-    if (e.pointerType === 'touch' && this.isDesktop) {
-      this.isDesktop = false;
-      this.cb.onHudDirty();
+    if (e.pointerType === 'touch') {
+      if (this.isDesktop) {
+        this.isDesktop = false;
+        this.cb.onHudDirty();
+      }
+      this.touchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (this.touchPointers.size >= 2) {
+        // Enter 2-finger pinch Dolly Zoom; suspend single-finger camera drag or ball drag
+        this.draggingCanvas = false;
+        this.isDraggingCueBall = false;
+        this.activePointerId = null;
+        this.dragMoved = true;
+        const pts = Array.from(this.touchPointers.values());
+        this.pinchPrevDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        return;
+      }
     }
 
     // On PC with cursor hidden/locked: clicking canvas ensures pointer lock is active,
@@ -572,6 +596,20 @@ export class PlayerController {
   private onPointerMove = (e: PointerEvent) => {
     if (document.pointerLockElement === this.canvas) return;
 
+    if (e.pointerType === 'touch' && this.touchPointers.has(e.pointerId)) {
+      this.touchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (this.touchPointers.size >= 2) {
+        const pts = Array.from(this.touchPointers.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        if (this.pinchPrevDist !== null && this.pinchPrevDist > 12 && dist > 12) {
+          const ratio = this.pinchPrevDist / dist;
+          this.cameraZoom = Math.max(0.55, Math.min(1.55, this.cameraZoom * Math.pow(ratio, 0.92)));
+        }
+        this.pinchPrevDist = dist;
+        return;
+      }
+    }
+
     if (
       !this.draggingCanvas &&
       this.isDesktop &&
@@ -617,6 +655,12 @@ export class PlayerController {
   };
 
   private onPointerUp = (e: PointerEvent) => {
+    if (e.pointerType === 'touch') {
+      this.touchPointers.delete(e.pointerId);
+      if (this.touchPointers.size < 2) {
+        this.pinchPrevDist = null;
+      }
+    }
     if (this.lockedMouseCharging && e.button === 0) {
       this.lockedMouseCharging = false;
       const fired = this.releasePowerCharge();

@@ -69,12 +69,14 @@ interface RoomSeatRecord {
   left?: boolean;
   rankPoints?: number;
   teamIndex?: 0 | 1;
+  afkWarnings?: number;
 }
 
 interface RoomStateRecord {
   maxPlayers: number;
   admissions?: Record<string,number>;
   invitedUids?: Record<string, number>;
+  kickedUntil?: Record<string, number>;
   verifyFailures?: Record<string, { count: number; resetAt: number }>;
   seatDisconnects?: Record<string, number>;
   liveMatch?: {
@@ -164,6 +166,8 @@ interface WorldChatEntry {
 }
 
 interface RankQueueMember {
+  showCue?: boolean;
+  cue?: string;
   idleSinceMs?: number;
   ws: WebSocket;
   uid: string;
@@ -448,6 +452,8 @@ export default {
       !pathname.startsWith('/api/profile') &&
       !pathname.startsWith('/api/users/') &&
       !pathname.startsWith('/api/friends') &&
+      !pathname.startsWith('/api/mail') &&
+      !pathname.startsWith('/api/giftcode') &&
       !pathname.startsWith('/api/leaderboard') &&
       !pathname.startsWith('/api/shop/') &&
       !pathname.startsWith('/api/admin/')
@@ -466,6 +472,10 @@ export default {
         pathname.startsWith('/api/users/') ||
         pathname === '/api/friends' ||
         pathname.startsWith('/api/friends/') ||
+        pathname === '/api/mail' ||
+        pathname.startsWith('/api/mail/') ||
+        pathname === '/api/giftcode' ||
+        pathname.startsWith('/api/giftcode/') ||
         pathname === '/api/leaderboard' ||
         pathname.startsWith('/api/shop/') ||
         pathname.startsWith('/api/admin/') ||
@@ -1702,6 +1712,8 @@ export class LobbyHub extends DurableObject<Env> {
               ipHash: meta?.ipHash || '',
               displayName: summary.displayName,
               champion: summary.selectedChampion,
+              cue: summary.selectedCue,
+              showCue: true,
               rankPoints: summary.rankPoints,
               joinedAt: Date.now(),
             },
@@ -1766,6 +1778,8 @@ export class LobbyHub extends DurableObject<Env> {
           ipHash: meta?.ipHash || '',
           displayName: summary.displayName,
           champion: summary.selectedChampion,
+          cue: summary.selectedCue,
+          showCue: true,
           rankPoints: summary.rankPoints,
           joinedAt: Date.now(),
         });
@@ -1797,11 +1811,19 @@ export class LobbyHub extends DurableObject<Env> {
         return;
       }
 
-      if (parsed.__sys === 'rank_party_emote') {
+      if (parsed.__sys === 'rank_party_cue' || parsed.__sys === 'rank_party_emote') {
         const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
         const party = this.findRankPartyBySocketOrUid(ws, meta?.uid);
         if (!party) return;
         const slot = party.members.findIndex((m) => m.ws === ws || (meta?.uid && m.uid === meta.uid));
+        if (parsed.__sys === 'rank_party_cue') {
+          const member = party.members[slot];
+          if (!member || member.ws !== ws || typeof parsed.visible !== 'boolean') return;
+          if (member.showCue === parsed.visible) return;
+          member.showCue = parsed.visible;
+          this.broadcastRankPartyState(party);
+          return;
+        }
         const emote = sanitizeStr(parsed.emote, 24, '');
         if (slot < 0 || !emote) return;
         const idleSinceMs = party.members[slot].idleSinceMs = Date.now() + 5000;
@@ -2292,6 +2314,7 @@ export class LobbyHub extends DurableObject<Env> {
         uid: m.uid,
         displayName: m.displayName,
         champion: m.champion,
+        showCue: m.showCue, cue: m.cue,
         rankPoints: m.rankPoints,
         isLeader: idx === 0,
       })),
@@ -2615,9 +2638,16 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   private getPeerFlags(excludeWs?: WebSocket) {
-    const hostSockets = this.ctx.getWebSockets('host').filter((s) => s !== excludeWs && s.readyState === 1);
-    const guestSockets = this.ctx.getWebSockets('guest').filter((s) => s !== excludeWs && s.readyState === 1);
-    const spectatorSockets = this.ctx.getWebSockets('spectator').filter((s) => s !== excludeWs && s.readyState === 1);
+    const allOpen = this.ctx.getWebSockets().filter((s) => s !== excludeWs && s.readyState === 1);
+    const hostSockets: WebSocket[] = [];
+    const guestSockets: WebSocket[] = [];
+    const spectatorSockets: WebSocket[] = [];
+    for (const s of allOpen) {
+      const role = (s.deserializeAttachment() as WsMeta | null)?.role;
+      if (role === 'host') hostSockets.push(s);
+      else if (role === 'spectator') spectatorSockets.push(s);
+      else if (role === 'guest') guestSockets.push(s);
+    }
     const hasHost = hostSockets.length > 0;
     const hasGuest = guestSockets.length > 0;
     let guestClientId = '';
@@ -3041,15 +3071,191 @@ export class GameRoom extends DurableObject<Env> {
     }
   }
 
+  private async handleSeatEliminatedInMatch(
+    seatIdx: number,
+    departedName: string,
+    reason: string,
+    excludeClientId?: string
+  ) {
+    if (!this.room || !this.room.seats) return;
+    const endCheck = table.checkMatchForfeitEnd(this.room);
+    this.room.players = endCheck.activePlayers;
+
+    if (endCheck.ended) {
+      if (this.room.isRanked && !this.room.rankSettled) {
+        await this.settleRankedOutcome({
+          winnerSeat: endCheck.winnerSeat,
+          winnerTeam: endCheck.winnerTeam,
+          forfeitSeat: seatIdx,
+        });
+      }
+      const winMsg = JSON.stringify({
+        __sys: 'match_forfeit_win',
+        winnerSeat: endCheck.winnerSeat,
+        winnerTeam: endCheck.winnerTeam,
+        departedSeat: seatIdx,
+        departedName,
+        reason,
+      });
+      for (const peerWs of this.ctx.getWebSockets()) {
+        const meta = peerWs.deserializeAttachment() as WsMeta | null;
+        if (excludeClientId && meta?.clientId === excludeClientId) continue;
+        try {
+          peerWs.send(winMsg);
+        } catch {
+          // ignore
+        }
+      }
+      await this.persistRoom(true);
+      await this.syncLobbyDirectory();
+      await this.scheduleNextAlarm();
+      return;
+    }
+
+    const seatLeftMsg = JSON.stringify({
+      __sys: 'seat_left',
+      seat: seatIdx,
+      name: departedName,
+      activePlayers: endCheck.activePlayers,
+      reason,
+    });
+    for (const peerWs of this.ctx.getWebSockets()) {
+      const meta = peerWs.deserializeAttachment() as WsMeta | null;
+      if (excludeClientId && meta?.clientId === excludeClientId) continue;
+      try {
+        peerWs.send(seatLeftMsg);
+      } catch {
+        // ignore
+      }
+    }
+    await this.persistRoom(true);
+    await this.syncLobbyDirectory();
+    await this.scheduleNextAlarm();
+  }
+
+  private async promoteHostOrClose(departingHostId: string, emptyReason: string): Promise<{ migrated: boolean; oldHostSeat: number; oldHostName: string }> {
+    if (!this.room) return { migrated: false, oldHostSeat: -1, oldHostName: 'Chủ phòng' };
+    table.initialize(this.room);
+    const promoted = table.promoteNextHost(this.room, departingHostId);
+    if (!promoted) {
+      await this.closeRoomAndDestroy('host', emptyReason);
+      return { migrated: false, oldHostSeat: -1, oldHostName: 'Chủ phòng' };
+    }
+    // Update WebSocket attachment roles so promoted host socket is recognized as 'host'
+    for (const peerWs of this.ctx.getWebSockets()) {
+      const m = peerWs.deserializeAttachment() as WsMeta | null;
+      if (!m) continue;
+      if (m.clientId === promoted.newHostId) {
+        peerWs.serializeAttachment({ ...m, role: 'host' } satisfies WsMeta);
+      }
+    }
+    this.room.hostDisconnectedAt = null;
+    this.room.lastHostAliveAt = Date.now();
+    for (const peerWs of this.ctx.getWebSockets()) {
+      const m = peerWs.deserializeAttachment() as WsMeta | null;
+      if (!m || m.clientId === departingHostId) continue;
+      try {
+        peerWs.send(
+          JSON.stringify({
+            __sys: 'host_transferred',
+            newHostSeat: promoted.newHostSeat,
+            newHostName: promoted.newHostName,
+            oldHostName: promoted.oldHostName,
+            youAreHost: m.clientId === promoted.newHostId,
+          })
+        );
+      } catch {
+        // ignore
+      }
+    }
+    table.publish(this.room, this.toPublic(this.room), this.endpoints());
+    await this.persistRoom(true);
+    await this.syncLobbyDirectory();
+    return { migrated: true, oldHostSeat: promoted.oldHostSeat, oldHostName: promoted.oldHostName };
+  }
+
+  private async handleKickSeat(
+    requesterMeta: WsMeta,
+    targetSeatIdx: number,
+    opts: { isAfkAutoKick?: boolean; reason?: string } = {}
+  ) {
+    if (!this.room || requesterMeta.role !== 'host') return;
+    table.initialize(this.room);
+    const idx = Math.trunc(Number(targetSeatIdx));
+    if (!Number.isInteger(idx) || idx < 0 || idx >= (this.room.seats?.length ?? 0)) return;
+    const target = this.room.seats![idx];
+    if (!target || target.left) return;
+
+    const isWaiting = this.room.status === 'waiting';
+    if (!opts.isAfkAutoKick) {
+      if (this.room.isRanked) return;
+      if (target.id === this.room.hostClientId) return;
+      if (!isWaiting && (target.afkWarnings || 0) < 1) return;
+    }
+
+    const banMs = opts.isAfkAutoKick ? 0 : table.KICK_BAN_MS;
+    const kickReason =
+      opts.reason ||
+      (opts.isAfkAutoKick
+        ? 'Bạn đã bị mời khỏi phòng do AFK 2 lượt liên tiếp.'
+        : 'Bạn đã bị chủ phòng mời khỏi bàn (khóa vào lại 30 giây).');
+
+    const targetCid = target.id;
+    const targetName = target.name;
+    const wasHost = targetCid === this.room.hostClientId;
+
+    // Notify and close kicked client's WebSockets
+    this.voluntaryLeavers.add(targetCid);
+    try {
+      for (const s of this.ctx.getWebSockets()) {
+        const m = s.deserializeAttachment() as WsMeta | null;
+        if (m?.clientId !== targetCid) continue;
+        this.wsRateWindows.delete(s);
+        try {
+          s.send(JSON.stringify({ __sys: 'kicked', reason: kickReason }));
+          s.close(1000, 'kicked');
+        } catch {
+          // ignore
+        }
+      }
+
+      if (wasHost) {
+        const res = await this.promoteHostOrClose(targetCid, `${targetName} bị rời phòng do AFK 2 lượt liên tiếp.`);
+        if (res.migrated && !isWaiting) {
+          await this.handleSeatEliminatedInMatch(
+            idx,
+            targetName,
+            `${targetName} đã bị rời phòng do AFK 2 lượt liên tiếp.`,
+            targetCid
+          );
+        }
+        return;
+      }
+
+      const kicked = table.kickSeat(this.room, idx, banMs);
+      if (!kicked) return;
+
+      if (isWaiting) {
+        this.room.players = this.room.seats?.length ?? 1;
+        table.publish(this.room, this.toPublic(this.room), this.endpoints());
+        await this.persistRoom(true);
+        await this.syncLobbyDirectory();
+        return;
+      }
+
+      const publicReason = opts.isAfkAutoKick
+        ? `${targetName} đã bị rời phòng do AFK 2 lượt liên tiếp.`
+        : `${targetName} đã bị chủ phòng mời khỏi bàn do AFK.`;
+      await this.handleSeatEliminatedInMatch(idx, targetName, publicReason, targetCid);
+    } finally {
+      this.voluntaryLeavers.delete(targetCid);
+    }
+  }
+
   private async handleVoluntaryLeave(clientId: string) {
     if (!this.room || !clientId) return;
     this.voluntaryLeavers.add(clientId);
     try {
-      if (clientId === this.room.hostClientId) {
-        await this.closeRoomAndDestroy('host', 'Chủ phòng đã rời bàn.');
-        return;
-      }
-
       table.initialize(this.room);
 
       const leavingSockets = this.ctx
@@ -3062,6 +3268,20 @@ export class GameRoom extends DurableObject<Env> {
         } catch {
           // ignore
         }
+      }
+
+      if (clientId === this.room.hostClientId) {
+        const isPlaying = this.room.status === 'playing';
+        const res = await this.promoteHostOrClose(clientId, 'Chủ phòng đã rời bàn.');
+        if (res.migrated && isPlaying && res.oldHostSeat >= 0) {
+          await this.handleSeatEliminatedInMatch(
+            res.oldHostSeat,
+            res.oldHostName,
+            `${res.oldHostName} đã rời bàn.`,
+            clientId
+          );
+        }
+        return;
       }
 
       if (this.room.spectators?.some((sp) => sp.id === clientId)) {
@@ -3099,47 +3319,12 @@ export class GameRoom extends DurableObject<Env> {
       // Active match ('playing'): mark seat as forfeited without shifting indices
       const departedSeat = this.room.seats![seatIdx];
       departedSeat.left = true;
-      const activeSeats = this.room.seats!.filter((s) => !s.left);
-      this.room.players = activeSeats.length;
-
-      if (this.room.isRanked && !this.room.rankSettled) {
-        const isTeam = this.room.teamSize === 2 && this.room.seats!.length === 4;
-        const departedTeam = departedSeat.teamIndex ?? (seatIdx % 2);
-        const oppTeam = departedTeam === 0 ? 1 : 0;
-        const winnerSeat = activeSeats.length > 0 ? this.room.seats!.findIndex((s) => !s.left) : 0;
-        if (!isTeam || activeSeats.filter((s) => (s.teamIndex ?? 0) === departedTeam).length === 0) {
-          await this.settleRankedOutcome({
-            winnerSeat: Math.max(0, winnerSeat),
-            winnerTeam: oppTeam,
-            forfeitSeat: seatIdx,
-          });
-          await this.closeRoomAndDestroy('guest', `${departedSeat.name} đã thoát khỏi trận Rank.`);
-          return;
-        }
-      }
-
-      if (activeSeats.length <= 1) {
-        await this.closeRoomAndDestroy('guest', 'Đối thủ đã rời phòng — Bàn đấu kết thúc.');
-        return;
-      }
-
-      const seatLeftMsg = JSON.stringify({
-        __sys: 'seat_left',
-        seat: seatIdx,
-        name: departedSeat.name,
-        activePlayers: activeSeats.length,
-      });
-      for (const peerWs of this.ctx.getWebSockets()) {
-        if ((peerWs.deserializeAttachment() as WsMeta | null)?.clientId === clientId) continue;
-        try {
-          peerWs.send(seatLeftMsg);
-        } catch {
-          // ignore
-        }
-      }
-      await this.persistRoom(true);
-      await this.syncLobbyDirectory();
-      await this.scheduleNextAlarm();
+      await this.handleSeatEliminatedInMatch(
+        seatIdx,
+        departedSeat.name,
+        `${departedSeat.name} đã rời bàn.`,
+        clientId
+      );
     } finally {
       this.voluntaryLeavers.delete(clientId);
     }
@@ -3162,8 +3347,18 @@ export class GameRoom extends DurableObject<Env> {
         ? HOST_SOLO_WAITING_GRACE_MS
         : HOST_WAITING_GRACE_MS;
       if (now - this.room.hostDisconnectedAt > hostGrace) {
-        await this.closeRoomAndDestroy('host', 'Chủ phòng mất kết nối quá thời gian chờ.');
-        return false;
+        const oldHostId = this.room.hostClientId;
+        const res = await this.promoteHostOrClose(oldHostId, 'Chủ phòng mất kết nối quá thời gian chờ.');
+        if (!res.migrated) return false;
+        if (!isWaiting && res.oldHostSeat >= 0) {
+          await this.handleSeatEliminatedInMatch(
+            res.oldHostSeat,
+            res.oldHostName,
+            `${res.oldHostName} mất kết nối quá thời gian chờ.`,
+            oldHostId
+          );
+        }
+        return true;
       }
       const hostNeverConnected = (this.room.lastHostAliveAt || 0) <= this.room.createdAt;
       const soloExpiredVisibility =
@@ -3233,43 +3428,13 @@ export class GameRoom extends DurableObject<Env> {
           if (seatIdx >= 0 && this.room.seats) {
             const departedName = this.room.seats[seatIdx].name;
             this.room.seats[seatIdx].left = true;
-            const activeSeats = this.room.seats.filter((s) => !s.left);
-            this.room.players = activeSeats.length;
             this.room.guestDisconnectedAt = null;
-            if (this.room.isRanked && !this.room.rankSettled) {
-              const isTeam = this.room.teamSize === 2 && this.room.seats.length === 4;
-              const departedTeam = this.room.seats[seatIdx].teamIndex ?? (seatIdx % 2);
-              const oppTeam = departedTeam === 0 ? 1 : 0;
-              if (!isTeam || activeSeats.filter((s) => (s.teamIndex ?? 0) === departedTeam).length === 0) {
-                const winnerSeat = Math.max(0, this.room.seats.findIndex((s) => !s.left));
-                await this.settleRankedOutcome({
-                  winnerSeat,
-                  winnerTeam: oppTeam,
-                  forfeitSeat: seatIdx,
-                });
-                await this.closeRoomAndDestroy('guest', `${departedName} mất kết nối quá thời gian chờ.`);
-                return false;
-              }
-            }
-            if (activeSeats.length <= 1) {
-              await this.closeRoomAndDestroy('guest', 'Đối thủ mất kết nối quá thời gian chờ.');
-              return false;
-            }
-            const seatLeftMsg = JSON.stringify({
-              __sys: 'seat_left',
-              seat: seatIdx,
-              name: departedName,
-              activePlayers: activeSeats.length,
-            });
-            for (const peerWs of this.ctx.getWebSockets()) {
-              try {
-                peerWs.send(seatLeftMsg);
-              } catch {
-                // ignore
-              }
-            }
-            await this.persistRoom(true);
-            await this.syncLobbyDirectory();
+            await this.handleSeatEliminatedInMatch(
+              seatIdx,
+              departedName,
+              `${departedName} mất kết nối quá thời gian chờ.`,
+              cid
+            );
           }
         } else {
           if (this.room.isRanked) {
@@ -3511,7 +3676,7 @@ export class GameRoom extends DurableObject<Env> {
       let allowed =
         role === 'host'
           ? clientId === this.room.hostClientId
-          : table.canJoin(this.room, clientId, isSpec) &&
+          : table.canJoin(this.room, clientId, isSpec, verifiedUid || undefined) &&
             (!this.room.password || returning || (this.room.admissions?.[clientId] ?? 0) > Date.now());
 
       if (allowed && this.room.isRanked) {
@@ -3735,7 +3900,18 @@ export class GameRoom extends DurableObject<Env> {
         const roomFullOrPlaying =
           this.room.status === 'playing' || (this.room.seats?.length ?? 1) >= this.room.maxPlayers;
         const asSpectator = body.spectate === true || (!isSameGuestReturning && roomFullOrPlaying);
-        if (!table.canJoin(this.room, cid, asSpectator)) {
+        const verifiedInviteUid = sanitizeStr(request.headers.get('X-Verified-Uid'), 48, '');
+        const kickedRemSec = table.isKicked(this.room, cid, verifiedInviteUid || undefined);
+        if (kickedRemSec > 0) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: `Bạn vừa bị mời khỏi phòng. Vui lòng thử lại sau ${kickedRemSec} giây.`,
+            },
+            403
+          );
+        }
+        if (!table.canJoin(this.room, cid, asSpectator, verifiedInviteUid || undefined)) {
           return jsonResponse(
             {
               ok: false,
@@ -3746,7 +3922,6 @@ export class GameRoom extends DurableObject<Env> {
             409
           );
         }
-        const verifiedInviteUid = sanitizeStr(request.headers.get('X-Verified-Uid'), 48, '');
         const hasValidInviteGrant =
           Boolean(verifiedInviteUid) &&
           (this.room.invitedUids?.[verifiedInviteUid] ?? 0) > now;
@@ -3936,6 +4111,29 @@ export class GameRoom extends DurableObject<Env> {
       }
       if (sys.__sys === 'leave') {
         void this.handleVoluntaryLeave(meta.clientId);
+        return;
+      }
+      if (sys.__sys === 'kick_seat' && meta.role === 'host') {
+        const seatIdx = typeof sys.seat === 'number' ? Math.trunc(sys.seat) : -1;
+        void this.handleKickSeat(meta, seatIdx, { isAfkAutoKick: false });
+        return;
+      }
+      if (sys.__sys === 'seat_afk_warn' && meta.role === 'host') {
+        const seatIdx = typeof sys.seat === 'number' ? Math.trunc(sys.seat) : -1;
+        const warnings = typeof sys.warnings === 'number' ? Math.max(0, Math.min(5, Math.trunc(sys.warnings))) : 0;
+        if (this.room.seats && seatIdx >= 0 && seatIdx < this.room.seats.length) {
+          this.room.seats[seatIdx].afkWarnings = warnings;
+          table.publish(this.room, this.toPublic(this.room), this.endpoints());
+          void this.persistRoom(false);
+        }
+        return;
+      }
+      if (sys.__sys === 'afk_kick' && meta.role === 'host') {
+        const seatIdx = typeof sys.seat === 'number' ? Math.trunc(sys.seat) : -1;
+        void this.handleKickSeat(meta, seatIdx, {
+          isAfkAutoKick: true,
+          reason: 'Bạn đã bị rời phòng do AFK 2 lượt liên tiếp.',
+        });
         return;
       }
       if (sys.__sys === 'room_meta' && meta.role === 'host') {

@@ -71,6 +71,8 @@ export type ValidCueId =
   | 'tube'
   | 'ruler'
   | 'katana'
+  | 'recon'
+  | 'flux'
   | 'silverbolt'
   | 'goldpearl'
   | 'platcrystal'
@@ -228,6 +230,34 @@ const SESSION_TTL_SEC = 30 * 24 * 3600; // 30 days
 const WS_TICKET_TTL_SEC = 120;
 const PBKDF2_ITERATIONS = 100_000;
 const VALID_CHAMPIONS: ReadonlySet<string> = new Set(['braum', 'ekko', 'masteryi', 'nasus', 'spiderman', 'naruto']);
+const VALID_CUES: ReadonlySet<string> = new Set([
+  'classic', 'carbon', 'pvc', 'bamboo', 'mop', 'tube', 'ruler', 'katana', 'recon', 'flux',
+  'silverbolt', 'goldpearl', 'platcrystal', 'diamondice', 'mastercrimson',
+]);
+const VALID_CLOTHS: ReadonlySet<string> = new Set([
+  'navy', 'emerald', 'slate', 'burgundy', 'camel', 'charcoal',
+  'royalpurple', 'gitro_navy', 'gitro_wine', 'gitro_obsidian',
+]);
+function parseOwnedList<T extends string>(raw: unknown, valid: ReadonlySet<string>, fallback: T): T[] {
+  const out = new Set<T>([fallback]);
+  if (typeof raw === 'string' && raw) {
+    try {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          const s = String(item || '').trim().toLowerCase();
+          if (valid.has(s)) out.add(s as T);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return Array.from(out);
+}
+const parseOwnedChampions = (raw?: unknown) => parseOwnedList<ValidChampionId>(raw, VALID_CHAMPIONS, 'braum');
+const parseOwnedCues = (raw?: unknown) => parseOwnedList<ValidCueId>(raw, VALID_CUES, 'classic');
+const parseOwnedCloths = (raw?: unknown) => parseOwnedList<ValidClothId>(raw, VALID_CLOTHS, 'navy');
 const USERNAME_REGEX = /^[a-z0-9._-]{3,24}$/;
 export const SOLE_ADMIN_USERNAME = SHARED_SOLE_ADMIN_USERNAME;
 
@@ -928,6 +958,55 @@ export class ProfileAuthStore {
         created_at INTEGER NOT NULL
       )
     `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS mails (
+        id TEXT PRIMARY KEY,
+        target_user_id TEXT NOT NULL,
+        sender_name TEXT NOT NULL DEFAULT 'Hệ thống Gitro',
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        reward_coins INTEGER NOT NULL DEFAULT 0,
+        reward_type TEXT NOT NULL DEFAULT '',
+        reward_item_id TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS mail_states (
+        mail_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        read_at INTEGER NOT NULL DEFAULT 0,
+        claimed_at INTEGER NOT NULL DEFAULT 0,
+        deleted_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (mail_id, user_id)
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS giftcodes (
+        code TEXT PRIMARY KEY,
+        reward_coins INTEGER NOT NULL DEFAULT 0,
+        reward_type TEXT NOT NULL DEFAULT '',
+        reward_item_id TEXT NOT NULL DEFAULT '',
+        max_uses INTEGER NOT NULL DEFAULT 0,
+        used_count INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        note TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS giftcode_redemptions (
+        code TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        redeemed_at INTEGER NOT NULL,
+        PRIMARY KEY (code, user_id)
+      )
+    `);
+    this.sql.exec(
+      'CREATE INDEX IF NOT EXISTS idx_mails_target_created ON mails(target_user_id, created_at DESC)'
+    );
     this.sql.exec(
       'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username) WHERE username IS NOT NULL'
     );
@@ -1879,12 +1958,18 @@ export class ProfileAuthStore {
       pathname === '/api/friends' ||
       pathname === '/api/friends/search' ||
       pathname === '/api/friends/action' ||
+      pathname === '/api/mail' ||
+      pathname === '/api/mail/action' ||
+      pathname === '/api/giftcode/redeem' ||
       pathname === '/api/leaderboard' ||
       pathname === '/api/shop/catalog' ||
       pathname === '/api/shop/unlock' ||
       pathname === '/api/admin/overview' ||
       pathname === '/api/admin/shop' ||
       pathname === '/api/admin/discord' ||
+      pathname.startsWith('/api/admin/mail/') ||
+      pathname === '/api/admin/giftcodes' ||
+      pathname.startsWith('/api/admin/giftcodes/') ||
       pathname === '/api/admin/purge-suspects' ||
       pathname === '/api/admin/ips/ban' ||
       pathname.startsWith('/api/admin/ips/') ||
@@ -3893,6 +3978,550 @@ export class ProfileAuthStore {
         200,
         token
       );
+    }
+
+    // 4d. GET /api/mail & POST /api/mail/action — Personal & System Mailbox
+    if (pathname === '/api/mail' && request.method === 'GET') {
+      const user = await this.resolveAuthenticatedUser(request, secret);
+      if (!user || user.auth_provider === 'guest') {
+        return this.authJsonResponse(request, { ok: false, error: 'Chưa đăng nhập.' }, 401);
+      }
+      const now = Date.now();
+      const rows = this.sql
+        .exec(
+          `SELECT m.id, m.target_user_id, m.sender_name, m.title, m.body,
+                  m.reward_coins, m.reward_type, m.reward_item_id, m.created_at, m.expires_at,
+                  COALESCE(s.read_at, 0) AS read_at,
+                  COALESCE(s.claimed_at, 0) AS claimed_at,
+                  COALESCE(s.deleted_at, 0) AS deleted_at
+             FROM mails m
+        LEFT JOIN mail_states s ON s.mail_id = m.id AND s.user_id = ?
+            WHERE (m.target_user_id = ? OR m.target_user_id = '*')
+              AND COALESCE(s.deleted_at, 0) = 0
+              AND (m.expires_at = 0 OR m.expires_at > ?)
+         ORDER BY m.created_at DESC
+            LIMIT 60`,
+          user.id,
+          user.id,
+          now
+        )
+        .toArray() as Array<Record<string, unknown>>;
+      const items = rows.map((r) => {
+        const rewardCoins = Math.max(0, Math.floor(Number(r.reward_coins) || 0));
+        const rewardType = String(r.reward_type || '');
+        const rewardItemId = String(r.reward_item_id || '');
+        const hasReward = rewardCoins > 0 || (Boolean(rewardType) && Boolean(rewardItemId));
+        return {
+          id: String(r.id),
+          senderName: String(r.sender_name || 'Hệ thống Gitro'),
+          title: String(r.title || ''),
+          body: String(r.body || ''),
+          rewardCoins,
+          rewardType,
+          rewardItemId,
+          hasReward,
+          isBroadcast: String(r.target_user_id) === '*',
+          createdAt: Number(r.created_at) || 0,
+          expiresAt: Number(r.expires_at) || 0,
+          readAt: Number(r.read_at) || 0,
+          claimedAt: Number(r.claimed_at) || 0,
+        };
+      });
+      const unreadCount = items.filter((it) => it.readAt === 0 || (it.hasReward && it.claimedAt === 0)).length;
+      return this.authJsonResponse(request, { ok: true, unreadCount, items }, 200);
+    }
+
+    if (pathname === '/api/mail/action' && request.method === 'POST') {
+      const user = await this.resolveAuthenticatedUser(request, secret);
+      if (!user || user.auth_provider === 'guest') {
+        return this.authJsonResponse(request, { ok: false, error: 'Chưa đăng nhập.' }, 401);
+      }
+      if (Number(user.is_banned) === 1) {
+        return this.authJsonResponse(request, { ok: false, error: 'Tài khoản đã bị khóa.' }, 403);
+      }
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const action = String(body.action || '').trim();
+      const mailId = String(body.mailId || '').trim().slice(0, 80);
+      const now = Date.now();
+
+      const applyRewardGrant = (
+        curUser: UserRow,
+        coinsDelta: number,
+        rType: string,
+        rItem: string
+      ): { nextUser: UserRow; coinsAdded: number; itemUnlocked: string } => {
+        let nextCoins =
+          curUser.coins === null || curUser.coins === undefined ? INITIAL_COINS : sanitizeCoins(curUser.coins);
+        const addC = Math.max(0, Math.min(5_000_000, Math.floor(coinsDelta || 0)));
+        nextCoins = sanitizeCoins(nextCoins + addC);
+        const ownedChamps = new Set(parseOwnedChampions(curUser.owned_champions_json));
+        const ownedCues = new Set(parseOwnedCues(curUser.owned_cues_json));
+        const ownedCloths = new Set(parseOwnedCloths(curUser.owned_cloths_json));
+        let itemUnlocked = '';
+        if (rType === 'champion' && VALID_CHAMPIONS.has(rItem as ValidChampionId) && !ownedChamps.has(rItem as ValidChampionId)) {
+          ownedChamps.add(rItem as ValidChampionId);
+          itemUnlocked = `champion:${rItem}`;
+        } else if (rType === 'cue' && VALID_CUES.has(rItem as ValidCueId) && !ownedCues.has(rItem as ValidCueId)) {
+          ownedCues.add(rItem as ValidCueId);
+          itemUnlocked = `cue:${rItem}`;
+        } else if (rType === 'cloth' && VALID_CLOTHS.has(rItem as ValidClothId) && !ownedCloths.has(rItem as ValidClothId)) {
+          ownedCloths.add(rItem as ValidClothId);
+          itemUnlocked = `cloth:${rItem}`;
+        }
+        const nextChampJson = JSON.stringify(Array.from(ownedChamps));
+        const nextCueJson = JSON.stringify(Array.from(ownedCues));
+        const nextClothJson = JSON.stringify(Array.from(ownedCloths));
+        this.sql.exec(
+          `UPDATE users
+              SET coins = ?, owned_champions_json = ?, owned_cues_json = ?, owned_cloths_json = ?,
+                  last_seen_at = ?, updated_at = ?
+            WHERE id = ?`,
+          nextCoins,
+          nextChampJson,
+          nextCueJson,
+          nextClothJson,
+          now,
+          now,
+          curUser.id
+        );
+        return {
+          nextUser: {
+            ...curUser,
+            coins: nextCoins,
+            owned_champions_json: nextChampJson,
+            owned_cues_json: nextCueJson,
+            owned_cloths_json: nextClothJson,
+            last_seen_at: now,
+            updated_at: now,
+          },
+          coinsAdded: addC,
+          itemUnlocked,
+        };
+      };
+
+      let updatedUser = user;
+      let totalCoinsAdded = 0;
+      const unlockedItems: string[] = [];
+
+      if (action === 'read' && mailId) {
+        this.sql.exec(
+          `INSERT INTO mail_states (mail_id, user_id, read_at, claimed_at, deleted_at)
+           VALUES (?, ?, ?, 0, 0)
+           ON CONFLICT(mail_id, user_id) DO UPDATE SET read_at = CASE WHEN read_at = 0 THEN excluded.read_at ELSE read_at END`,
+          mailId,
+          user.id,
+          now
+        );
+      } else if (action === 'claim' && mailId) {
+        const mRow = this.sql
+          .exec(
+            `SELECT m.id, m.reward_coins, m.reward_type, m.reward_item_id,
+                    COALESCE(s.claimed_at, 0) AS claimed_at
+               FROM mails m
+          LEFT JOIN mail_states s ON s.mail_id = m.id AND s.user_id = ?
+              WHERE m.id = ?
+                AND (m.target_user_id = ? OR m.target_user_id = '*')
+                AND COALESCE(s.deleted_at, 0) = 0
+                AND (m.expires_at = 0 OR m.expires_at > ?)
+              LIMIT 1`,
+            user.id,
+            mailId,
+            user.id,
+            now
+          )
+          .toArray()[0] as Record<string, unknown> | undefined;
+        if (!mRow) {
+          return this.authJsonResponse(request, { ok: false, error: 'Thư không tồn tại hoặc đã hết hạn.' }, 404);
+        }
+        if (Number(mRow.claimed_at) === 0) {
+          const claimRes = this.sql.exec(
+            `INSERT INTO mail_states (mail_id, user_id, read_at, claimed_at, deleted_at)
+             VALUES (?, ?, ?, ?, 0)
+             ON CONFLICT(mail_id, user_id) DO UPDATE
+               SET read_at = CASE WHEN read_at = 0 THEN excluded.read_at ELSE read_at END,
+                   claimed_at = excluded.claimed_at
+             WHERE mail_states.claimed_at = 0`,
+            mailId,
+            user.id,
+            now,
+            now
+          );
+          if (claimRes.rowsWritten > 0) {
+            const g = applyRewardGrant(
+              updatedUser,
+              Number(mRow.reward_coins) || 0,
+              String(mRow.reward_type || ''),
+              String(mRow.reward_item_id || '')
+            );
+            updatedUser = g.nextUser;
+            totalCoinsAdded += g.coinsAdded;
+            if (g.itemUnlocked) unlockedItems.push(g.itemUnlocked);
+          }
+        }
+      } else if (action === 'claim_all') {
+        const claimables = this.sql
+          .exec(
+            `SELECT m.id, m.reward_coins, m.reward_type, m.reward_item_id
+               FROM mails m
+          LEFT JOIN mail_states s ON s.mail_id = m.id AND s.user_id = ?
+              WHERE (m.target_user_id = ? OR m.target_user_id = '*')
+                AND COALESCE(s.deleted_at, 0) = 0
+                AND COALESCE(s.claimed_at, 0) = 0
+                AND (m.expires_at = 0 OR m.expires_at > ?)
+                AND (m.reward_coins > 0 OR (m.reward_type != '' AND m.reward_item_id != ''))
+              LIMIT 60`,
+            user.id,
+            user.id,
+            now
+          )
+          .toArray() as Array<Record<string, unknown>>;
+        for (const mRow of claimables) {
+          const mid = String(mRow.id);
+          const claimRes = this.sql.exec(
+            `INSERT INTO mail_states (mail_id, user_id, read_at, claimed_at, deleted_at)
+             VALUES (?, ?, ?, ?, 0)
+             ON CONFLICT(mail_id, user_id) DO UPDATE
+               SET read_at = CASE WHEN read_at = 0 THEN excluded.read_at ELSE read_at END,
+                   claimed_at = excluded.claimed_at
+             WHERE mail_states.claimed_at = 0`,
+            mid,
+            user.id,
+            now,
+            now
+          );
+          if (claimRes.rowsWritten > 0) {
+            const g = applyRewardGrant(
+              updatedUser,
+              Number(mRow.reward_coins) || 0,
+              String(mRow.reward_type || ''),
+              String(mRow.reward_item_id || '')
+            );
+            updatedUser = g.nextUser;
+            totalCoinsAdded += g.coinsAdded;
+            if (g.itemUnlocked) unlockedItems.push(g.itemUnlocked);
+          }
+        }
+      } else if (action === 'delete' && mailId) {
+        const mRow = this.sql
+          .exec(
+            `SELECT m.reward_coins, m.reward_type, m.reward_item_id, COALESCE(s.claimed_at, 0) AS claimed_at
+               FROM mails m
+          LEFT JOIN mail_states s ON s.mail_id = m.id AND s.user_id = ?
+              WHERE m.id = ? LIMIT 1`,
+            user.id,
+            mailId
+          )
+          .toArray()[0] as Record<string, unknown> | undefined;
+        const hasUnclaimed =
+          mRow &&
+          Number(mRow.claimed_at) === 0 &&
+          (Number(mRow.reward_coins) > 0 || (String(mRow.reward_type || '') !== '' && String(mRow.reward_item_id || '') !== ''));
+        if (hasUnclaimed) {
+          return this.authJsonResponse(request, { ok: false, error: 'Hãy nhận quà trước khi xóa thư này.' }, 400);
+        }
+        this.sql.exec(
+          `INSERT INTO mail_states (mail_id, user_id, read_at, claimed_at, deleted_at)
+           VALUES (?, ?, ?, 0, ?)
+           ON CONFLICT(mail_id, user_id) DO UPDATE SET deleted_at = excluded.deleted_at, read_at = CASE WHEN read_at = 0 THEN excluded.read_at ELSE read_at END`,
+          mailId,
+          user.id,
+          now,
+          now
+        );
+      } else if (action === 'clear_read') {
+        const deletables = this.sql
+          .exec(
+            `SELECT m.id
+               FROM mails m
+          LEFT JOIN mail_states s ON s.mail_id = m.id AND s.user_id = ?
+              WHERE (m.target_user_id = ? OR m.target_user_id = '*')
+                AND COALESCE(s.deleted_at, 0) = 0
+                AND COALESCE(s.read_at, 0) > 0
+                AND (
+                  COALESCE(s.claimed_at, 0) > 0
+                  OR (m.reward_coins <= 0 AND (m.reward_type = '' OR m.reward_item_id = ''))
+                )`,
+            user.id,
+            user.id
+          )
+          .toArray() as Array<Record<string, unknown>>;
+        for (const row of deletables) {
+          this.sql.exec(
+            `UPDATE mail_states SET deleted_at = ? WHERE mail_id = ? AND user_id = ?`,
+            now,
+            String(row.id),
+            user.id
+          );
+        }
+      } else {
+        return this.authJsonResponse(request, { ok: false, error: 'Thao tác thư không hợp lệ.' }, 400);
+      }
+
+      const token = await issueSessionToken(updatedUser.id, secret, Number(updatedUser.token_version) || 1);
+      return this.authJsonResponse(
+        request,
+        {
+          ok: true,
+          coinsAdded: totalCoinsAdded,
+          unlockedItems,
+          authenticated: true,
+          user: rowToDTO(updatedUser),
+        },
+        200,
+        token
+      );
+    }
+
+    // 4e. POST /api/giftcode/redeem — Redeem Giftcode atomically
+    if (pathname === '/api/giftcode/redeem' && request.method === 'POST') {
+      const user = await this.resolveAuthenticatedUser(request, secret);
+      if (!user || user.auth_provider === 'guest') {
+        return this.authJsonResponse(
+          request,
+          { ok: false, error: 'Vui lòng đăng nhập tài khoản để nhập Giftcode.' },
+          401
+        );
+      }
+      if (Number(user.is_banned) === 1) {
+        return this.authJsonResponse(request, { ok: false, error: 'Tài khoản đã bị khóa.' }, 403);
+      }
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const code = String(body.code || '')
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9_-]/g, '')
+        .slice(0, 24);
+      if (code.length < 3) {
+        return this.authJsonResponse(request, { ok: false, error: 'Mã Giftcode không hợp lệ.' }, 400);
+      }
+      const now = Date.now();
+      const gc = this.sql
+        .exec('SELECT * FROM giftcodes WHERE code = ? LIMIT 1', code)
+        .toArray()[0] as Record<string, unknown> | undefined;
+      if (!gc || Number(gc.is_active) !== 1) {
+        return this.authJsonResponse(request, { ok: false, error: 'Mã Giftcode không tồn tại hoặc đã tạm đóng.' }, 404);
+      }
+      const expiresAt = Number(gc.expires_at) || 0;
+      if (expiresAt > 0 && expiresAt <= now) {
+        return this.authJsonResponse(request, { ok: false, error: 'Mã Giftcode đã hết hạn sử dụng.' }, 400);
+      }
+      const maxUses = Number(gc.max_uses) || 0;
+      const usedCount = Number(gc.used_count) || 0;
+      if (maxUses > 0 && usedCount >= maxUses) {
+        return this.authJsonResponse(request, { ok: false, error: 'Mã Giftcode đã hết lượt sử dụng.' }, 400);
+      }
+      const ins = this.sql.exec(
+        'INSERT OR IGNORE INTO giftcode_redemptions (code, user_id, redeemed_at) VALUES (?, ?, ?)',
+        code,
+        user.id,
+        now
+      );
+      if (ins.rowsWritten === 0) {
+        return this.authJsonResponse(request, { ok: false, error: 'Bạn đã sử dụng mã Giftcode này rồi.' }, 409);
+      }
+      this.sql.exec('UPDATE giftcodes SET used_count = used_count + 1 WHERE code = ?', code);
+
+      const rewardCoins = Math.max(0, Math.min(5_000_000, Math.floor(Number(gc.reward_coins) || 0)));
+      const rewardType = String(gc.reward_type || '');
+      const rewardItemId = String(gc.reward_item_id || '');
+      const curCoins =
+        user.coins === null || user.coins === undefined ? INITIAL_COINS : sanitizeCoins(user.coins);
+      const nextCoins = sanitizeCoins(curCoins + rewardCoins);
+      const ownedChamps = new Set(parseOwnedChampions(user.owned_champions_json));
+      const ownedCues = new Set(parseOwnedCues(user.owned_cues_json));
+      const ownedCloths = new Set(parseOwnedCloths(user.owned_cloths_json));
+      let itemUnlocked = '';
+      if (rewardType === 'champion' && VALID_CHAMPIONS.has(rewardItemId as ValidChampionId) && !ownedChamps.has(rewardItemId as ValidChampionId)) {
+        ownedChamps.add(rewardItemId as ValidChampionId);
+        itemUnlocked = `champion:${rewardItemId}`;
+      } else if (rewardType === 'cue' && VALID_CUES.has(rewardItemId as ValidCueId) && !ownedCues.has(rewardItemId as ValidCueId)) {
+        ownedCues.add(rewardItemId as ValidCueId);
+        itemUnlocked = `cue:${rewardItemId}`;
+      } else if (rewardType === 'cloth' && VALID_CLOTHS.has(rewardItemId as ValidClothId) && !ownedCloths.has(rewardItemId as ValidClothId)) {
+        ownedCloths.add(rewardItemId as ValidClothId);
+        itemUnlocked = `cloth:${rewardItemId}`;
+      }
+      const nextChampJson = JSON.stringify(Array.from(ownedChamps));
+      const nextCueJson = JSON.stringify(Array.from(ownedCues));
+      const nextClothJson = JSON.stringify(Array.from(ownedCloths));
+      this.sql.exec(
+        `UPDATE users
+            SET coins = ?, owned_champions_json = ?, owned_cues_json = ?, owned_cloths_json = ?,
+                last_seen_at = ?, updated_at = ?
+          WHERE id = ?`,
+        nextCoins,
+        nextChampJson,
+        nextCueJson,
+        nextClothJson,
+        now,
+        now,
+        user.id
+      );
+      const updated: UserRow = {
+        ...user,
+        coins: nextCoins,
+        owned_champions_json: nextChampJson,
+        owned_cues_json: nextCueJson,
+        owned_cloths_json: nextClothJson,
+        last_seen_at: now,
+        updated_at: now,
+      };
+      const token = await issueSessionToken(updated.id, secret, Number(updated.token_version) || 1);
+      return this.authJsonResponse(
+        request,
+        {
+          ok: true,
+          code,
+          coinsAdded: rewardCoins,
+          itemUnlocked,
+          authenticated: true,
+          user: rowToDTO(updated),
+        },
+        200,
+        token
+      );
+    }
+
+    // 4f. Admin Mail & Giftcode management endpoints
+    if (pathname === '/api/admin/mail/send' && request.method === 'POST') {
+      const caller = await this.resolveAuthenticatedUser(request, secret);
+      if (!isStrictAdminRow(caller)) {
+        return this.authJsonResponse(request, { ok: false, error: 'Không có quyền quản trị.' }, 403);
+      }
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const rawTarget = String(body.target || '*').trim();
+      const title = String(body.title || '').trim().slice(0, 80);
+      const msgBody = String(body.body || '').trim().slice(0, 600);
+      const rewardCoins = Math.max(0, Math.min(5_000_000, Math.floor(Number(body.coins) || 0)));
+      const rewardType = ['champion', 'cue', 'cloth'].includes(String(body.rewardType || ''))
+        ? String(body.rewardType)
+        : '';
+      const rewardItemId = rewardType ? String(body.rewardItemId || '').trim().slice(0, 40) : '';
+      if (!title || !msgBody) {
+        return this.authJsonResponse(request, { ok: false, error: 'Vui lòng nhập tiêu đề và nội dung thư.' }, 400);
+      }
+      let targetUserId = '*';
+      if (rawTarget && rawTarget !== '*') {
+        const cleanHandle = rawTarget.replace(/^@/, '').toLowerCase();
+        const found = this.sql
+          .exec('SELECT id FROM users WHERE id = ? OR LOWER(username) = ? LIMIT 1', rawTarget, cleanHandle)
+          .toArray()[0] as { id?: string } | undefined;
+        if (!found?.id) {
+          return this.authJsonResponse(request, { ok: false, error: `Không tìm thấy người chơi "${rawTarget}".` }, 404);
+        }
+        targetUserId = String(found.id);
+      }
+      const now = Date.now();
+      const mailId = `m_${now.toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      const expiresAt = now + 30 * 86400_000;
+      this.sql.exec(
+        `INSERT INTO mails (id, target_user_id, sender_name, title, body, reward_coins, reward_type, reward_item_id, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        mailId,
+        targetUserId,
+        'Hệ thống Gitro',
+        title,
+        msgBody,
+        rewardCoins,
+        rewardType,
+        rewardItemId,
+        now,
+        expiresAt
+      );
+      return this.authJsonResponse(request, { ok: true, mailId, targetUserId }, 200);
+    }
+
+    if (pathname === '/api/admin/giftcodes' && request.method === 'GET') {
+      const caller = await this.resolveAuthenticatedUser(request, secret);
+      if (!isStrictAdminRow(caller)) {
+        return this.authJsonResponse(request, { ok: false, error: 'Không có quyền quản trị.' }, 403);
+      }
+      const rows = this.sql
+        .exec('SELECT * FROM giftcodes ORDER BY created_at DESC LIMIT 80')
+        .toArray() as Array<Record<string, unknown>>;
+      const items = rows.map((r) => ({
+        code: String(r.code),
+        coins: Number(r.reward_coins) || 0,
+        rewardType: String(r.reward_type || ''),
+        rewardItemId: String(r.reward_item_id || ''),
+        maxUses: Number(r.max_uses) || 0,
+        usedCount: Number(r.used_count) || 0,
+        isActive: Number(r.is_active) === 1,
+        note: String(r.note || ''),
+        createdAt: Number(r.created_at) || 0,
+        expiresAt: Number(r.expires_at) || 0,
+      }));
+      return this.authJsonResponse(request, { ok: true, items }, 200);
+    }
+
+    if (pathname === '/api/admin/giftcodes/create' && request.method === 'POST') {
+      const caller = await this.resolveAuthenticatedUser(request, secret);
+      if (!isStrictAdminRow(caller)) {
+        return this.authJsonResponse(request, { ok: false, error: 'Không có quyền quản trị.' }, 403);
+      }
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const code = String(body.code || '')
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9_-]/g, '')
+        .slice(0, 24);
+      const coins = Math.max(0, Math.min(5_000_000, Math.floor(Number(body.coins) || 0)));
+      const rewardType = ['champion', 'cue', 'cloth'].includes(String(body.rewardType || ''))
+        ? String(body.rewardType)
+        : '';
+      const rewardItemId = rewardType ? String(body.rewardItemId || '').trim().slice(0, 40) : '';
+      const maxUses = Math.max(0, Math.min(1_000_000, Math.floor(Number(body.maxUses) || 0)));
+      const expiresInDays = Math.max(0, Math.min(365, Math.floor(Number(body.expiresInDays) || 0)));
+      const note = String(body.note || '').trim().slice(0, 120);
+      if (code.length < 3) {
+        return this.authJsonResponse(request, { ok: false, error: 'Mã Giftcode phải có từ 3–24 ký tự (A-Z, 0-9, -, _).' }, 400);
+      }
+      if (coins <= 0 && (!rewardType || !rewardItemId)) {
+        return this.authJsonResponse(request, { ok: false, error: 'Giftcode phải có ít nhất phần thưởng Xu hoặc vật phẩm.' }, 400);
+      }
+      const exists = this.sql.exec('SELECT code FROM giftcodes WHERE code = ? LIMIT 1', code).toArray()[0];
+      if (exists) {
+        return this.authJsonResponse(request, { ok: false, error: `Mã ${code} đã tồn tại.` }, 409);
+      }
+      const now = Date.now();
+      const expiresAt = expiresInDays > 0 ? now + expiresInDays * 86400_000 : 0;
+      this.sql.exec(
+        `INSERT INTO giftcodes (code, reward_coins, reward_type, reward_item_id, max_uses, used_count, is_active, note, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, 0, 1, ?, ?, ?)`,
+        code,
+        coins,
+        rewardType,
+        rewardItemId,
+        maxUses,
+        note,
+        now,
+        expiresAt
+      );
+      return this.authJsonResponse(request, { ok: true, code }, 200);
+    }
+
+    if (pathname === '/api/admin/giftcodes/toggle' && request.method === 'POST') {
+      const caller = await this.resolveAuthenticatedUser(request, secret);
+      if (!isStrictAdminRow(caller)) {
+        return this.authJsonResponse(request, { ok: false, error: 'Không có quyền quản trị.' }, 403);
+      }
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const code = String(body.code || '').trim().toUpperCase();
+      const isActive = body.isActive ? 1 : 0;
+      this.sql.exec('UPDATE giftcodes SET is_active = ? WHERE code = ?', isActive, code);
+      return this.authJsonResponse(request, { ok: true, code, isActive: isActive === 1 }, 200);
+    }
+
+    if (pathname === '/api/admin/giftcodes/delete' && request.method === 'POST') {
+      const caller = await this.resolveAuthenticatedUser(request, secret);
+      if (!isStrictAdminRow(caller)) {
+        return this.authJsonResponse(request, { ok: false, error: 'Không có quyền quản trị.' }, 403);
+      }
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const code = String(body.code || '').trim().toUpperCase();
+      this.sql.exec('DELETE FROM giftcodes WHERE code = ?', code);
+      this.sql.exec('DELETE FROM giftcode_redemptions WHERE code = ?', code);
+      return this.authJsonResponse(request, { ok: true, code }, 200);
     }
 
     // 5. POST /api/profile/match-result — record non-ranked match stats & award Xu coins

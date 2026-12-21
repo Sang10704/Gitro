@@ -39,7 +39,7 @@ export class ChampionPreview3D {
   }
   private portraits = new Map<ChampionId,string>();
   private shadow: THREE.Mesh;
-  private wardrobeCue?: CueId;
+  private cues: (CueId | undefined)[] = [];
   reduced = false;
   active = true;
 
@@ -88,13 +88,13 @@ export class ChampionPreview3D {
     return this.cache.get(key)!;
   }
 
-  async show(ids:ChampionId[], slots=1, wardrobeCue?: CueId) {
+  async show(ids:ChampionId[], slots=1, wardrobeCue?: CueId, cues:(CueId|undefined)[]=[wardrobeCue]) {
     const version = ++this.version;
     const rigs = await Promise.all(ids.map((id,i)=>this.model(id,ids.slice(0,i).filter(c=>c===id).length)));
     if (version !== this.version) return;
-    if (this.lineup[0] !== rigs[0] || !!this.wardrobeCue !== !!wardrobeCue) this.yaw = 0;
-    this.wardrobeCue = wardrobeCue;
-    if (wardrobeCue && rigs[0]) setChampionRigCue(rigs[0], wardrobeCue, this.assets.cueTemplates);
+    if (this.lineup[0] !== rigs[0] || !!this.cues[0] !== !!cues[0]) this.yaw = 0;
+    this.cues = cues;
+    rigs.forEach((rig,i)=>{ const id=cues[i]; if(id) setChampionRigCue(rig,id,this.assets.cueTemplates); });
     if (rigs.length !== this.lineup.length || rigs.some((rig,i)=>this.lineup[i]!==rig)) this.clearGestures();
     this.lineup = rigs;
     this.slots = slots;
@@ -151,7 +151,8 @@ export class ChampionPreview3D {
     const rows = Math.ceil(this.slots/columns);
     const width = w/columns, height = h/rows;
     const cam = this.camera;
-    const span = Math.max(2.02,1.38*height/width);
+    const longGrip = this.cues.some(id=>id==='katana' || id==='flux');
+    const span = Math.max(longGrip ? 2.32 : 2.02,1.38*height/width);
     cam.top = span/2; cam.bottom = -cam.top;
     cam.right = span*width/height/2; cam.left = -cam.right;
     cam.position.set(0,span*.45,4);
@@ -160,7 +161,7 @@ export class ChampionPreview3D {
       const row = Math.floor(i/columns);
       r.setViewport((i%columns)*width,h-(row+1)*height,width,height);
       rig.root.visible = true;
-      const facing = this.wardrobeCue ? -.24 : .25;
+      const facing = this.cues[i] ? -.24 : .25;
       rig.root.rotation.y = Math.PI + (this.slots===1 ? facing+this.yaw : .08*(i-1)) + Math.sin(this.time*.67+i)*.055;
       const gesture = this.gestures.get(i);
       const data = this.assets.mixamoData;
@@ -172,7 +173,7 @@ export class ChampionPreview3D {
       // Let the mixer finish fading back to idle even with reduced motion.
       if (playing && gesture.time >= duration + .22) this.gestures.delete(i);
       poseChampionAvatar(rig,{mode:'idle',walkSpeed:0,time:this.time+i,emote,
-        showCue:!!this.wardrobeCue, wardrobe:!!this.wardrobeCue, reducedMotion:this.reduced,
+        showCue:!!this.cues[i], wardrobe:!!this.cues[i], reducedMotion:this.reduced,
         idleClock:this.idleSmoking && !this.reduced ? now/1000 : undefined,
         syncedIdleAge:this.getIdleAge?.(i),
         dt:playing ? dt : this.reduced ? 0 : dt*(.9+i*.05)});

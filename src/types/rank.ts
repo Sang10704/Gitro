@@ -58,6 +58,8 @@ export const CUE_ORIGINAL_PRICES: Record<CueId, number> = {
   ruler: 420,
   mop: 450,
   katana: 750,
+  recon: 1599,
+  flux: 1999,
   carbon: 900,
   silverbolt: 0,
   goldpearl: 0,

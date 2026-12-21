@@ -4524,3 +4524,252 @@ body:has(#menu-root:not([hidden]) .club[data-page=wardrobe]) .perf-telemetry-bar
   font-weight: 500;
   color: #a1b5b3;
 }
+
+/* ── 5-second Shot Clock Critical Red Alert ───────────────────────── */
+.hud-turn-timer.is-critical .hud-turn-timer-fill {
+  background: linear-gradient(90deg, #dc2626 0%, #ef4444 65%, #f87171 100%) !important;
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.55);
+}
+.hud-turn-timer.is-critical .hud-turn-timer-val {
+  color: #f87171 !important;
+  font-weight: 700;
+  animation: hudClockPulse 0.5s ease-in-out infinite alternate;
+}
+@keyframes hudClockPulse {
+  from { opacity: 0.72; transform: scale(0.98); }
+  to { opacity: 1; transform: scale(1.06); }
+}
+
+/* ── AFK Tag, In-Match Kick Button & Eliminated Seat ──────────────── */
+.hud-player-card.is-eliminated {
+  opacity: 0.42;
+  filter: grayscale(0.65);
+}
+.hud-afk-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  background: rgba(217, 119, 6, 0.22);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  color: #fcd34d;
+  line-height: 1.3;
+  flex-shrink: 0;
+}
+.hud-afk-tag.is-out {
+  background: rgba(148, 163, 184, 0.16);
+  border-color: rgba(148, 163, 184, 0.3);
+  color: #94a3b8;
+}
+.hud-kick-afk-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  background: rgba(185, 28, 28, 0.75);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.35;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease;
+}
+.hud-kick-afk-btn:hover {
+  background: rgba(220, 38, 38, 0.95);
+}
+
+/* ── Combo Display (Anton, 4 Tiers, directly under Scorebar) ──────── */
+.hud-combo-host {
+  position: fixed;
+  top: 84px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 26;
+  pointer-events: none;
+  user-select: none;
+  opacity: 0;
+  transition: opacity 0.22s ease;
+}
+.hud-combo-host.is-visible {
+  opacity: 1;
+}
+@media (max-width: 900px) and (orientation: landscape) {
+  .hud-combo-host {
+    top: 66px;
+  }
+}
+
+.hud-combo-badge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 14px;
+}
+
+.hud-combo-num {
+  position: relative;
+  z-index: 2;
+  font-family: 'Anton', Impact, 'Arial Black', sans-serif;
+  font-style: italic;
+  font-weight: 400;
+  letter-spacing: 0.03em;
+  line-height: 1;
+  transform: skewX(-6deg);
+  display: inline-block;
+}
+
+/* Tier 1: x1 — Ivory white, gentle slide-in */
+.combo-tier-1 .hud-combo-num {
+  font-size: 32px;
+  color: #f5f0e6;
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+  animation: comboSlide1 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes comboSlide1 {
+  0% { opacity: 0; transform: translateX(-16px) skewX(-10deg) scale(0.88); }
+  100% { opacity: 1; transform: translateX(0) skewX(-6deg) scale(1); }
+}
+
+/* Tier 2: x2–x3 — Warm bronze-gold + diagonal slash behind number */
+.combo-tier-2 .hud-combo-num {
+  font-size: 38px;
+  color: #f3c46b;
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.65), 0 0 14px rgba(217, 155, 56, 0.35);
+  animation: comboPop2 0.38s cubic-bezier(0.18, 1.25, 0.32, 1) both;
+}
+@keyframes comboPop2 {
+  0% { opacity: 0; transform: scale(1.38) skewX(-12deg); }
+  100% { opacity: 1; transform: scale(1) skewX(-6deg); }
+}
+.combo-slash {
+  position: absolute;
+  left: -18px;
+  right: -18px;
+  top: 52%;
+  height: 3px;
+  z-index: 1;
+  background: linear-gradient(90deg, transparent 0%, rgba(243, 196, 107, 0.92) 48%, transparent 100%);
+  transform: translateY(-50%) rotate(-14deg) scaleX(0);
+  transform-origin: left center;
+  animation: comboSlashSweep 0.42s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+.combo-slash.is-hot {
+  height: 4px;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 232, 163, 0.95) 45%, rgba(239, 68, 68, 0.95) 75%, transparent 100%);
+}
+@keyframes comboSlashSweep {
+  0% { transform: translateY(-50%) rotate(-14deg) scaleX(0); opacity: 0; }
+  35% { opacity: 1; }
+  100% { transform: translateY(-50%) rotate(-14deg) scaleX(1.15); opacity: 0; }
+}
+
+/* Tier 3: x4–x6 — Orange-red + brief chromatic glitch + diagonal shards */
+.combo-tier-3 .hud-combo-num {
+  font-size: 44px;
+  color: #ff5c2b;
+  text-shadow: 0 2px 14px rgba(0, 0, 0, 0.72), 0 0 16px rgba(255, 92, 43, 0.42);
+  animation: comboGlitch3 0.48s cubic-bezier(0.2, 1, 0.3, 1) both;
+}
+@keyframes comboGlitch3 {
+  0% { opacity: 0; transform: scale(1.45) skewX(-14deg); text-shadow: -5px 0 #38bdf8, 5px 0 #ef4444; }
+  22% { opacity: 1; transform: translateX(-3px) scale(1.06) skewX(-4deg); text-shadow: 4px 0 #38bdf8, -4px 0 #facc15; }
+  44% { transform: translateX(3px) scale(0.98) skewX(-10deg); text-shadow: -3px 0 #ef4444, 3px 0 #38bdf8; }
+  70% { transform: translateX(-1px) scale(1.01) skewX(-6deg); text-shadow: 0 2px 14px rgba(0, 0, 0, 0.72), 0 0 16px rgba(255, 92, 43, 0.42); }
+  100% { opacity: 1; transform: translateX(0) scale(1) skewX(-6deg); }
+}
+.combo-shard {
+  position: absolute;
+  width: 12px;
+  height: 4px;
+  background: linear-gradient(90deg, #ff7b47, #fde047);
+  clip-path: polygon(0 50%, 100% 0, 82% 100%);
+  z-index: 1;
+  opacity: 0;
+}
+.combo-shard.s1 {
+  top: 12%;
+  left: 8%;
+  animation: shardFly1 0.52s ease-out forwards;
+}
+.combo-shard.s2 {
+  top: 70%;
+  right: 4%;
+  animation: shardFly2 0.54s ease-out forwards;
+}
+.combo-shard.s3 {
+  top: 22%;
+  right: 10%;
+  animation: shardFly3 0.48s ease-out forwards;
+}
+@keyframes shardFly1 {
+  0% { opacity: 1; transform: translate(0, 0) rotate(-25deg) scale(1); }
+  100% { opacity: 0; transform: translate(-28px, -14px) rotate(-42deg) scale(0.4); }
+}
+@keyframes shardFly2 {
+  0% { opacity: 1; transform: translate(0, 0) rotate(18deg) scale(1); }
+  100% { opacity: 0; transform: translate(30px, 12px) rotate(36deg) scale(0.4); }
+}
+@keyframes shardFly3 {
+  0% { opacity: 1; transform: translate(0, 0) rotate(-12deg) scale(0.9); }
+  100% { opacity: 0; transform: translate(24px, -16px) rotate(-30deg) scale(0.35); }
+}
+
+/* Tier 4: x7+ — Bright white with red/gold glow + double jolt + sharp ring */
+.combo-tier-4 .hud-combo-num {
+  font-size: 50px;
+  color: #ffffff;
+  text-shadow:
+    0 2px 14px rgba(0, 0, 0, 0.8),
+    0 0 12px rgba(250, 204, 21, 0.85),
+    0 0 26px rgba(239, 68, 68, 0.78);
+  animation: comboDoubleJolt4 0.56s cubic-bezier(0.2, 1, 0.3, 1) both;
+}
+@keyframes comboDoubleJolt4 {
+  0% { opacity: 0; transform: scale(1.6) skewX(-12deg); }
+  20% { opacity: 1; transform: translate(-3px, -2px) scale(1.08) skewX(-6deg); }
+  38% { transform: translate(3px, 1px) scale(0.96) skewX(-8deg); }
+  56% { transform: translate(-2px, 1px) scale(1.12) skewX(-5deg); }
+  78% { transform: translate(1px, 0) scale(0.99) skewX(-6deg); }
+  100% { opacity: 1; transform: translate(0, 0) scale(1) skewX(-6deg); }
+}
+.combo-ring {
+  position: absolute;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  border: 2px solid rgba(254, 240, 138, 0.9);
+  box-shadow: 0 0 12px rgba(239, 68, 68, 0.72), inset 0 0 8px rgba(250, 204, 21, 0.55);
+  z-index: 1;
+  animation: comboRingBurst 0.54s cubic-bezier(0.12, 0.88, 0.28, 1) forwards;
+}
+@keyframes comboRingBurst {
+  0% { opacity: 0.95; transform: scale(0.35); }
+  100% { opacity: 0; transform: scale(1.95); }
+}
+
+/* Keep settings legible while adjusting the match overlay behind them. */
+#hud-root .hud-settings-dialog {width:min(398px,100%);padding:16px;gap:12px;max-height:100%;overflow-y:auto;touch-action:pan-y}
+#hud-root .hud-settings-list {gap:8px}
+#hud-root .hud-settings-field {padding:6px 0;gap:2px;flex:none}
+#hud-root .hud-settings-field-head {min-height:32px;gap:12px;line-height:1.45}
+#hud-root .hud-settings-vol-btn {min-height:32px;min-block-size:32px;height:auto;gap:10px;padding:0}
+#hud-root .hud-settings-btn-left {gap:10px;line-height:1.4}
+#hud-root .hud-settings-val {color:var(--match-gold);flex:none}
+#hud-root .hud-range {touch-action:none;--slider-fill-color:var(--match-gold);--slider-thumb-color:#fff6df;block-size:30px;min-height:0;box-shadow:none}
+#hud-root .hud-settings-btn {min-height:42px;gap:12px;padding:8px 12px}
+#hud-root .hud-settings-btn.is-danger {color:#ffb2a8;border-color:#ffb2a840}
+#hud-root .hud-settings-btn.is-danger:hover {background:#512d2b}
+#hud-root :is(.hud-center-stack,.hud-bottom,.hud-pc-hints,.hud-chat-feed,.hud-tools) {opacity:var(--hud-opacity,1)}
+@media(max-height:500px) {
+  #hud-root .hud-settings-backdrop {padding:8px}
+  #hud-root .hud-settings-dialog {width:min(490px,100%);gap:6px;padding:10px 16px}
+  #hud-root .hud-settings-list {gap:5px}
+  #hud-root .hud-settings-field {display:grid;grid-template-columns:minmax(190px,1fr) 1fr;gap:14px;align-items:center;padding:4px 0}
+  #hud-root .hud-settings-head {padding-bottom:6px}
+}

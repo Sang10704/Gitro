@@ -109,6 +109,7 @@ export interface GameHUDCallbacks {
   onToggleVoicePeerMuted?: (seatIndex: number) => void;
   onUnlockVoiceAudio?: () => void;
   onQuickAddFriend?: (targetUid: string) => Promise<{ ok: boolean; relation?: string; error?: string }>;
+  onKickAfkPlayer?: (seatIndex: number) => void;
 }
 
 export class GameHUD {
@@ -133,6 +134,35 @@ export class GameHUD {
   private lastState: MatchState | null = null;
   private emoteMenuOpen = false;
   private settingsOpen = false;
+  private draggingSetting = false;
+
+  private bindSettingRange(slider: HTMLInputElement | null) {
+    if (!slider) return;
+    const move = (event: PointerEvent) => {
+      const rect = slider.getBoundingClientRect();
+      const inset = parseFloat(getComputedStyle(slider).getPropertyValue('--slider-thumb-size')) / 2 || 7;
+      const fraction = Math.min(1, Math.max(0,(event.clientX-rect.left-inset)/(rect.width-2*inset)));
+      slider.valueAsNumber = Number(slider.min) + fraction*(Number(slider.max)-Number(slider.min));
+      slider.dispatchEvent(new Event('input',{bubbles:true}));
+    };
+    slider.addEventListener('pointerdown', event=>{
+      if (!event.isPrimary || event.button!==0) return;
+      event.stopPropagation();
+      event.preventDefault();
+      slider.focus({preventScroll:true});
+      slider.setPointerCapture(event.pointerId);
+      this.draggingSetting=true;
+      move(event);
+    });
+    slider.addEventListener('pointermove', event=>{
+      if(slider.hasPointerCapture(event.pointerId)) move(event);
+    });
+    slider.addEventListener('lostpointercapture', ()=>{
+      this.draggingSetting=false;
+      slider.dispatchEvent(new Event('change',{bubbles:true}));
+      if (this.lastState && this.settingsOpen) this.render(this.lastState,this.lastCanLocalAct,this.lastBalls);
+    });
+  }
   private voicePanelOpen = false;
   private voiceSnap: VoiceSnapshot | null = null;
   private lastVoiceErr = '';
@@ -213,7 +243,11 @@ export class GameHUD {
     this.chalkSpinEl.setAttribute('aria-hidden', 'true');
     this.chalkSpinEl.hidden = true;
     this.chalkSpinEl.innerHTML = this.chalkCubeSvgHTML();
-    this.root.append(this.hudShellEl, this.chatHostEl, this.sofaPromptEl, this.chalkPromptEl, this.chalkSpinEl);
+    this.comboEl = document.createElement('div');
+    this.comboEl.id = 'hud-combo-host';
+    this.comboEl.className = 'hud-combo-host';
+    this.comboEl.setAttribute('aria-hidden', 'true');
+    this.root.append(this.hudShellEl, this.chatHostEl, this.sofaPromptEl, this.chalkPromptEl, this.chalkSpinEl, this.comboEl);
     try {
       const savedBgm = localStorage.getItem('bida3d_bgm_vol_pct');
       if (savedBgm !== null && Number.isFinite(Number(savedBgm))) {
@@ -392,6 +426,8 @@ export class GameHUD {
 
   private syncRangeVisual(el: HTMLInputElement | null) {
     if (!el) return;
+    const min=Number(el.min||0), max=Number(el.max||100);
+    el.style.setProperty('--slider-progress', ((el.valueAsNumber-min)*100/(max-min))+'%');
     el.style.setProperty('--attr-min', el.min || '0');
     el.style.setProperty('--attr-max', el.max || '100');
     el.style.setProperty('--control-value', el.value);
@@ -421,6 +457,9 @@ export class GameHUD {
   private chalkPromptVisible = false;
   private chalkPromptEl!: HTMLButtonElement;
   private chalkSpinEl!: HTMLElement;
+  private comboEl!: HTMLElement;
+  private comboHideTimer: number | null = null;
+  private isRoomHost = false;
   private chalkSpinHideTimer: number | null = null;
 
   private chalkCubeSvgHTML(): string {
@@ -1095,6 +1134,49 @@ export class GameHUD {
     this.showNoticeToast(`${senderName}: ${def?.label || emoteId}`, 2200);
   }
 
+  setRoomHost(isHost: boolean) {
+    this.isRoomHost = isHost;
+  }
+
+  showCombo(count: number) {
+    if (!this.comboEl) return;
+    if (count < 1) {
+      this.clearCombo();
+      return;
+    }
+    if (this.comboHideTimer !== null) {
+      window.clearTimeout(this.comboHideTimer);
+      this.comboHideTimer = null;
+    }
+    const tier = count >= 7 ? 4 : count >= 4 ? 3 : count >= 2 ? 2 : 1;
+    const fxHtml =
+      tier === 2
+        ? '<span class="combo-slash" aria-hidden="true"></span>'
+        : tier === 3
+        ? '<span class="combo-shard s1" aria-hidden="true"></span><span class="combo-shard s2" aria-hidden="true"></span><span class="combo-shard s3" aria-hidden="true"></span>'
+        : tier === 4
+        ? '<span class="combo-ring" aria-hidden="true"></span><span class="combo-slash is-hot" aria-hidden="true"></span>'
+        : '';
+    this.comboEl.innerHTML = `<div class="hud-combo-badge combo-tier-${tier}" data-text="x${count}">${fxHtml}<span class="hud-combo-num">x${count}</span></div>`;
+    this.comboEl.classList.add('is-visible');
+    const holdMs = tier >= 4 ? 2200 : tier >= 3 ? 1900 : 1650;
+    this.comboHideTimer = window.setTimeout(() => {
+      this.comboHideTimer = null;
+      this.comboEl.classList.remove('is-visible');
+    }, holdMs);
+  }
+
+  clearCombo() {
+    if (this.comboHideTimer !== null) {
+      window.clearTimeout(this.comboHideTimer);
+      this.comboHideTimer = null;
+    }
+    if (this.comboEl) {
+      this.comboEl.classList.remove('is-visible');
+      this.comboEl.innerHTML = '';
+    }
+  }
+
   updateTelemetry(next: HudTelemetryState) {
     this.telemetry = next;
 
@@ -1109,6 +1191,7 @@ export class GameHUD {
         const valEl = clockEl.querySelector('#hud-shot-clock-val');
         if (valEl) valEl.textContent = `${Math.ceil(sec)}s`;
         clockEl.classList.toggle('is-urgent', sec <= 10);
+        clockEl.classList.toggle('is-critical', sec > 0 && sec <= 5);
       } else {
         clockEl.hidden = true;
       }
@@ -1161,10 +1244,31 @@ export class GameHUD {
     return `<span class="hud-name" title="${safe}">${crown}<span class="hud-name-text">${safe}</span>${voiceInd}</span>`;
   }
 
+  private renderPlayerAfkControls(state: MatchState, player: PlayerProfile): string {
+    if (player.eliminated) {
+      return '<span class="hud-afk-tag is-out">Rời</span>';
+    }
+    const warns = Math.max(0, Math.floor(player.afkWarnings ?? 0));
+    if (warns < 1) return '';
+    const canKick =
+      this.isRoomHost &&
+      state.matchMode === 'online' &&
+      !state.isRanked &&
+      !state.gameOver &&
+      !this.isSpectator &&
+      player.index !== this.localPlayerIndex;
+    const kickBtn = canKick
+      ? `<button type="button" class="hud-kick-afk-btn" data-kick-afk-seat="${player.index}" title="Mời người chơi AFK khỏi bàn">Kick</button>`
+      : '';
+    return `<span class="hud-afk-tag">AFK ${Math.min(2, warns)}/2</span>${kickBtn}`;
+  }
+
   private renderPlayerScoreCard(state: MatchState, player: PlayerProfile, balls: BallState[]): string {
     const isActive = state.activePlayerIndex === player.index;
     const isPractice = state.matchMode === 'practice';
     const mode = state.gameMode;
+    const elimCls = player.eliminated ? 'is-eliminated' : '';
+    const afkHtml = this.renderPlayerAfkControls(state, player);
     const nameHtml = this.renderHudPlayerName(
       player.name,
       state.matchMode === 'online' ? player.index : undefined,
@@ -1176,10 +1280,11 @@ export class GameHUD {
       const cueMeta = this.getCaromCueBallClass(state, player.index);
       const chalkMini = this.renderPlayerChalkMini(state, player.index);
       return `
-        <div class="hud-player-card ${isActive ? 'is-active' : ''}">
+        <div class="hud-player-card ${isActive ? 'is-active' : ''} ${elimCls}">
           <div class="hud-player-top">
             <span class="hud-ball-dot ${cueMeta.cls}" title="${cueMeta.label}" aria-label="${cueMeta.label}"></span>
             ${nameHtml}
+            ${afkHtml}
             ${chalkMini}
             <span class="hud-score">${player.score}</span>
           </div>
@@ -1234,9 +1339,10 @@ export class GameHUD {
           : '';
 
       return `
-        <div class="hud-player-card is-pool ${isActive ? 'is-active' : ''}">
+        <div class="hud-player-card is-pool ${isActive ? 'is-active' : ''} ${elimCls}">
           <div class="hud-player-head">
             ${nameHtml}
+            ${afkHtml}
             ${this.renderPlayerChalkMini(state, player.index)}
             ${groupBadge}
           </div>
@@ -1262,9 +1368,10 @@ export class GameHUD {
         );
 
     return `
-      <div class="hud-player-card is-pool ${isActive ? 'is-active' : ''}">
+      <div class="hud-player-card is-pool ${isActive ? 'is-active' : ''} ${elimCls}">
         <div class="hud-player-head">
           ${nameHtml}
+          ${afkHtml}
           ${this.renderPlayerChalkMini(state, player.index)}
         </div>
         <div class="hud-player-balls" aria-label="Bi do ${player.name} đánh vào lỗ">
@@ -1282,6 +1389,8 @@ export class GameHUD {
     this.lastState = state;
     this.lastBalls = balls;
     this.lastCanLocalAct = canLocalAct;
+    if (this.draggingSetting && this.settingsOpen && !state.gameOver) return;
+    this.draggingSetting=false;
     if (state.gameOver) {
       this.emoteMenuOpen = false;
       this.settingsOpen = false;
@@ -1389,7 +1498,7 @@ export class GameHUD {
             !isPractice && !state.gameOver
               ? `<div id="hud-shot-clock" class="hud-turn-timer ${
                    clockSec !== null && clockSec <= 10 ? 'is-urgent' : ''
-                 }" ${clockSec === null ? 'hidden' : ''} role="timer" aria-label="Thời gian lượt đánh">
+                 } ${clockSec !== null && clockSec > 0 && clockSec <= 5 ? 'is-critical' : ''}" ${clockSec === null ? 'hidden' : ''} role="timer" aria-label="Thời gian lượt đánh">
                    <div class="hud-turn-timer-track">
                      <div id="hud-shot-clock-fill" class="hud-turn-timer-fill" style="width:${clockPct.toFixed(1)}%;"></div>
                    </div>
@@ -1971,7 +2080,17 @@ export class GameHUD {
 
     // Quick-open Voice Mixer by clicking the top scorebar in online matches
     if (state.matchMode === 'online' && !state.gameOver) {
+      this.hudShellEl.querySelectorAll<HTMLButtonElement>('[data-kick-afk-seat]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const seatIdx = Number(btn.dataset.kickAfkSeat);
+          if (Number.isInteger(seatIdx) && seatIdx >= 0) {
+            this.cb.onKickAfkPlayer?.(seatIdx);
+          }
+        });
+      });
       this.hudShellEl.querySelector('.hud-scorebar')?.addEventListener('click', (e) => {
+        if ((e.target as HTMLElement | null)?.closest('[data-kick-afk-seat]')) return;
         if (this.voicePanelOpen) return;
         toggleVoicePanel(e);
       });
@@ -2078,7 +2197,7 @@ export class GameHUD {
     const bgmSlider = this.root.querySelector('#hud-bgm-slider') as HTMLInputElement | null;
     const bgmVal = this.root.querySelector('#hud-bgm-val') as HTMLElement | null;
     this.syncRangeVisual(bgmSlider);
-    bgmSlider?.addEventListener('pointerdown', (e) => e.stopPropagation());
+    this.bindSettingRange(bgmSlider);
     const applyBgmSlider = () => {
       if (!bgmSlider) return;
       const pct = Math.max(0, Math.min(100, Math.round(Number(bgmSlider.value))));
@@ -2106,7 +2225,7 @@ export class GameHUD {
     const sfxSlider = this.root.querySelector('#hud-sfx-slider') as HTMLInputElement | null;
     const sfxVal = this.root.querySelector('#hud-sfx-val') as HTMLElement | null;
     this.syncRangeVisual(sfxSlider);
-    sfxSlider?.addEventListener('pointerdown', (e) => e.stopPropagation());
+    this.bindSettingRange(sfxSlider);
     const applySfxSlider = () => {
       if (!sfxSlider) return;
       const pct = Math.max(0, Math.min(100, Math.round(Number(sfxSlider.value))));
@@ -2146,7 +2265,7 @@ export class GameHUD {
     const opacitySlider = this.root.querySelector('#hud-opacity-slider') as HTMLInputElement | null;
     const opacityVal = this.root.querySelector('#hud-opacity-val') as HTMLElement | null;
     this.syncRangeVisual(opacitySlider);
-    opacitySlider?.addEventListener('pointerdown', (e) => e.stopPropagation());
+    this.bindSettingRange(opacitySlider);
     opacitySlider?.addEventListener('input', () => {
       const pct = Math.max(0, Math.min(85, Math.round(Number(opacitySlider.value))));
       this.hudTransparencyPct = pct;

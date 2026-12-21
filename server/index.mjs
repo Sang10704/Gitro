@@ -255,6 +255,7 @@ function serializeRankParty(party) {
       uid: m.uid,
       displayName: m.displayName,
       champion: m.champion,
+      showCue: m.showCue, cue: m.cue,
       rankPoints: m.rankPoints,
       isLeader: idx === 0,
     })),
@@ -917,17 +918,170 @@ function closeRoomAndNotify(code, roleWhoClosed = 'host', reason) {
 
 const voluntaryLeavers = new Set();
 
+function handleNodeSeatEliminatedInMatch(code, r, seatIdx, departedName, reason, excludeClientId = '') {
+  const endCheck = table.checkMatchForfeitEnd(r);
+  r.players = endCheck.activePlayers;
+  const peers = wsRooms.get(code);
+
+  if (endCheck.ended) {
+    if (r.isRanked && !r.rankSettled) {
+      settleNodeRankedRoom(r, {
+        winnerSeat: endCheck.winnerSeat,
+        winnerTeam: endCheck.winnerTeam,
+        forfeitSeat: seatIdx,
+      });
+    }
+    if (peers) {
+      for (const p of peers) {
+        if (excludeClientId && p.clientId === excludeClientId) continue;
+        sendWsJSON(p.socket, {
+          __sys: 'match_forfeit_win',
+          winnerSeat: endCheck.winnerSeat,
+          winnerTeam: endCheck.winnerTeam,
+          departedSeat: seatIdx,
+          departedName,
+          reason,
+        });
+      }
+    }
+    syncRoomToLobby(r);
+    return;
+  }
+
+  if (peers) {
+    for (const p of peers) {
+      if (excludeClientId && p.clientId === excludeClientId) continue;
+      sendWsJSON(p.socket, {
+        __sys: 'seat_left',
+        seat: seatIdx,
+        name: departedName,
+        activePlayers: endCheck.activePlayers,
+        reason,
+      });
+    }
+  }
+  syncRoomToLobby(r);
+}
+
+function promoteNodeHostOrClose(code, r, departingHostId, emptyReason) {
+  table.initialize(r);
+  const promoted = table.promoteNextHost(r, departingHostId);
+  if (!promoted) {
+    closeRoomAndNotify(code, 'host', emptyReason);
+    return { migrated: false, oldHostSeat: -1, oldHostName: 'Chủ phòng' };
+  }
+  const peers = wsRooms.get(code);
+  if (peers) {
+    for (const p of peers) {
+      if (p.clientId === promoted.newHostId) {
+        p.role = 'host';
+      }
+    }
+    for (const p of peers) {
+      if (p.clientId === departingHostId) continue;
+      sendWsJSON(p.socket, {
+        __sys: 'host_transferred',
+        newHostSeat: promoted.newHostSeat,
+        newHostName: promoted.newHostName,
+        oldHostName: promoted.oldHostName,
+        youAreHost: p.clientId === promoted.newHostId,
+      });
+    }
+    const endpoints = () =>
+      Array.from(peers, (p) => ({ id: p.clientId, send: (pkt) => sendWsJSON(p.socket, pkt) }));
+    table.publish(r, toPublicRoom(r), endpoints());
+  }
+  r.hostDisconnectedAt = null;
+  syncRoomToLobby(r);
+  return { migrated: true, oldHostSeat: promoted.oldHostSeat, oldHostName: promoted.oldHostName };
+}
+
+function handleNodeKickSeat(code, requesterCid, targetSeatIdx, opts = {}) {
+  const r = rooms.get(code);
+  if (!r || r.hostClientId !== requesterCid) return;
+  table.initialize(r);
+  const idx = Math.trunc(Number(targetSeatIdx));
+  if (!Number.isInteger(idx) || idx < 0 || idx >= r.seats.length) return;
+  const target = r.seats[idx];
+  if (!target || target.left) return;
+
+  const isWaiting = r.status === 'waiting';
+  if (!opts.isAfkAutoKick) {
+    if (r.isRanked) return;
+    if (target.id === r.hostClientId) return;
+    if (!isWaiting && (target.afkWarnings || 0) < 1) return;
+  }
+
+  const banMs = opts.isAfkAutoKick ? 0 : table.KICK_BAN_MS;
+  const kickReason =
+    opts.reason ||
+    (opts.isAfkAutoKick
+      ? 'Bạn đã bị mời khỏi phòng do AFK 2 lượt liên tiếp.'
+      : 'Bạn đã bị chủ phòng mời khỏi bàn (khóa vào lại 30 giây).');
+
+  const targetCid = target.id;
+  const targetName = target.name;
+  const wasHost = targetCid === r.hostClientId;
+  const key = `${code}:${targetCid}`;
+  voluntaryLeavers.add(key);
+  try {
+    const peers = wsRooms.get(code);
+    if (peers) {
+      for (const p of [...peers]) {
+        if (p.clientId === targetCid) {
+          sendWsJSON(p.socket, { __sys: 'kicked', reason: kickReason });
+          peers.delete(p);
+          try {
+            p.socket.end();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    if (wasHost) {
+      const res = promoteNodeHostOrClose(code, r, targetCid, `${targetName} bị rời phòng do AFK 2 lượt liên tiếp.`);
+      if (res.migrated && !isWaiting) {
+        handleNodeSeatEliminatedInMatch(
+          code,
+          r,
+          idx,
+          targetName,
+          `${targetName} đã bị rời phòng do AFK 2 lượt liên tiếp.`,
+          targetCid
+        );
+      }
+      return;
+    }
+
+    const kicked = table.kickSeat(r, idx, banMs);
+    if (!kicked) return;
+
+    if (isWaiting) {
+      r.players = r.seats.length;
+      const endpoints = () =>
+        peers ? Array.from(peers, (p) => ({ id: p.clientId, send: (pkt) => sendWsJSON(p.socket, pkt) })) : [];
+      table.publish(r, toPublicRoom(r), endpoints());
+      syncRoomToLobby(r);
+      return;
+    }
+
+    const publicReason = opts.isAfkAutoKick
+      ? `${targetName} đã bị rời phòng do AFK 2 lượt liên tiếp.`
+      : `${targetName} đã bị chủ phòng mời khỏi bàn do AFK.`;
+    handleNodeSeatEliminatedInMatch(code, r, idx, targetName, publicReason, targetCid);
+  } finally {
+    voluntaryLeavers.delete(key);
+  }
+}
+
 function handleVoluntaryLeave(code, clientId) {
   const r = rooms.get(code);
   if (!r || !clientId) return;
   const key = `${code}:${clientId}`;
   voluntaryLeavers.add(key);
   try {
-    if (clientId === r.hostClientId) {
-      closeRoomAndNotify(code, 'host', 'Chủ phòng đã rời bàn.');
-      return;
-    }
-
     table.initialize(r);
     const peers = wsRooms.get(code);
     if (peers) {
@@ -942,6 +1096,16 @@ function handleVoluntaryLeave(code, clientId) {
         }
       }
     }
+
+    if (clientId === r.hostClientId) {
+      const isPlaying = r.status === 'playing';
+      const res = promoteNodeHostOrClose(code, r, clientId, 'Chủ phòng đã rời bàn.');
+      if (res.migrated && isPlaying && res.oldHostSeat >= 0) {
+        handleNodeSeatEliminatedInMatch(code, r, res.oldHostSeat, res.oldHostName, `${res.oldHostName} đã rời bàn.`, clientId);
+      }
+      return;
+    }
+
     const endpoints = () =>
       peers ? Array.from(peers, (p) => ({ id: p.clientId, send: (pkt) => sendWsJSON(p.socket, pkt) })) : [];
 
@@ -972,37 +1136,7 @@ function handleVoluntaryLeave(code, clientId) {
 
     const departedSeat = r.seats[seatIdx];
     departedSeat.left = true;
-    const activeSeats = r.seats.filter((s) => !s.left);
-    r.players = activeSeats.length;
-
-    if (r.isRanked && !r.rankSettled) {
-      const isTeam = r.teamSize === 2 && r.seats.length === 4;
-      const departedTeam = departedSeat.teamIndex ?? (seatIdx % 2);
-      const oppTeam = departedTeam === 0 ? 1 : 0;
-      const winnerSeat = Math.max(0, r.seats.findIndex((s) => !s.left));
-      if (!isTeam || activeSeats.filter((s) => (s.teamIndex ?? 0) === departedTeam).length === 0) {
-        settleNodeRankedRoom(r, { winnerSeat, winnerTeam: oppTeam, forfeitSeat: seatIdx });
-        closeRoomAndNotify(code, 'guest', `${departedSeat.name} đã thoát khỏi trận Rank.`);
-        return;
-      }
-    }
-
-    if (activeSeats.length <= 1) {
-      closeRoomAndNotify(code, 'guest', 'Đối thủ đã rời phòng — Bàn đấu kết thúc.');
-      return;
-    }
-
-    if (peers) {
-      for (const p of peers) {
-        sendWsJSON(p.socket, {
-          __sys: 'seat_left',
-          seat: seatIdx,
-          name: departedSeat.name,
-          activePlayers: activeSeats.length,
-        });
-      }
-    }
-    syncRoomToLobby(r);
+    handleNodeSeatEliminatedInMatch(code, r, seatIdx, departedSeat.name, `${departedSeat.name} đã rời bàn.`, clientId);
   } finally {
     voluntaryLeavers.delete(key);
   }
@@ -1639,7 +1773,16 @@ function handleApi(req, res, urlObj) {
         const isSameGuestReturning = r.seats.some(s => s.id === cid && !s.left);
         const roomFullOrPlaying = r.status === 'playing' || r.seats.length >= r.maxPlayers;
         const asSpectator = body.spectate === true || (!isSameGuestReturning && roomFullOrPlaying);
-        if (!table.canJoin(r, cid, asSpectator)) {
+        const authCallerForKick = resolveWsAuthUser(req);
+        const kickedRemSec = table.isKicked(r, cid, authCallerForKick?.id);
+        if (kickedRemSec > 0) {
+          sendJSON(res, 403, {
+            ok: false,
+            error: `Bạn vừa bị mời khỏi phòng. Vui lòng thử lại sau ${kickedRemSec} giây.`,
+          });
+          return;
+        }
+        if (!table.canJoin(r, cid, asSpectator, authCallerForKick?.id)) {
           sendJSON(res, 409, {
             ok: false,
             error: asSpectator
@@ -2034,6 +2177,8 @@ server.on('upgrade', (req, socket) => {
                       ipHash: meta?.ipHash || '',
                       displayName: summary.displayName,
                       champion: summary.selectedChampion,
+                      cue: summary.selectedCue,
+                      showCue: true,
                       rankPoints: summary.rankPoints,
                       joinedAt: Date.now(),
                     },
@@ -2095,6 +2240,8 @@ server.on('upgrade', (req, socket) => {
                   ipHash: meta?.ipHash || '',
                   displayName: summary.displayName,
                   champion: summary.selectedChampion,
+                  cue: summary.selectedCue,
+                  showCue: true,
                   rankPoints: summary.rankPoints,
                   joinedAt: Date.now(),
                 });
@@ -2119,11 +2266,19 @@ server.on('upgrade', (req, socket) => {
                   sendWsJSON(kicked.socket, { __sys: 'rank_notice', error: 'Trưởng nhóm đã mời bạn rời tổ đội.' });
                 }
                 broadcastRankPartyState(party);
-              } else if (parsed.__sys === 'rank_party_emote') {
+              } else if (parsed.__sys === 'rank_party_cue' || parsed.__sys === 'rank_party_emote') {
                 const meta = lobbyPresenceMeta.get(socket);
                 const party = findRankPartyBySocketOrUid(socket, meta?.uid);
                 if (!party) return;
                 const slot = party.members.findIndex((m) => m.socket === socket || (meta?.uid && m.uid === meta.uid));
+                if (parsed.__sys === 'rank_party_cue') {
+                  const member = party.members[slot];
+                  if (!member || member.socket !== socket || typeof parsed.visible !== 'boolean') return;
+                  if (member.showCue === parsed.visible) return;
+                  member.showCue = parsed.visible;
+                  broadcastRankPartyState(party);
+                  return;
+                }
                 const emote = sanitizeStr(parsed.emote, 24, '');
                 if (slot < 0 || !emote) return;
                 const idleSinceMs = party.members[slot].idleSinceMs = Date.now() + 5000;
@@ -2728,7 +2883,29 @@ server.on('upgrade', (req, socket) => {
             handleVoluntaryLeave(roomCode, clientId);
             return;
           }
-          if (sys.__sys === 'room_meta' && role === 'host' && r) {
+          if (sys.__sys === 'kick_seat' && client.role === 'host' && r) {
+            const seatIdx = typeof sys.seat === 'number' ? Math.trunc(sys.seat) : -1;
+            handleNodeKickSeat(roomCode, clientId, seatIdx, { isAfkAutoKick: false });
+            return;
+          }
+          if (sys.__sys === 'seat_afk_warn' && client.role === 'host' && r) {
+            const seatIdx = typeof sys.seat === 'number' ? Math.trunc(sys.seat) : -1;
+            const warnings = typeof sys.warnings === 'number' ? Math.max(0, Math.min(5, Math.trunc(sys.warnings))) : 0;
+            if (r.seats && seatIdx >= 0 && seatIdx < r.seats.length) {
+              r.seats[seatIdx].afkWarnings = warnings;
+              table.publish(r, toPublicRoom(r), endpoints());
+            }
+            return;
+          }
+          if (sys.__sys === 'afk_kick' && client.role === 'host' && r) {
+            const seatIdx = typeof sys.seat === 'number' ? Math.trunc(sys.seat) : -1;
+            handleNodeKickSeat(roomCode, clientId, seatIdx, {
+              isAfkAutoKick: true,
+              reason: 'Bạn đã bị rời phòng do AFK 2 lượt liên tiếp.',
+            });
+            return;
+          }
+          if (sys.__sys === 'room_meta' && client.role === 'host' && r) {
             applyRoomMetaPatch(r, sys);
             return;
           }

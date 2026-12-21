@@ -1,3 +1,4 @@
+import { disposeStroke } from './StrokeInk';
 import { buildGitroClub } from './GitroClub';
 import { buildGitroTable } from './GitroTables';
 import { createTableSpec } from '../physics/BilliardsPhysics';
@@ -844,7 +845,7 @@ export function poseChampionAvatar(
   const activeEmoteHidesCue = Boolean(emote && mode !== 'aim');
   rig.cueAnchor.visible = showCue && !activeEmoteHidesCue && mode !== 'sit';
   if (!rig.cueAnchor.visible) return;
-  updateCueEffects(rig.cueSlot.children[0], rig.cueId, performance.now(), opts.reducedMotion);
+  updateCueEffects(rig.cueSlot.children[0], rig.cueId, performance.now(), opts.reducedMotion, mode==='aim'?pullback:0, mode==='aim'?strikeThrust:0);
 
   const action = rig.nativeMixamoAnim?.actions.aim;
   const blend = action?.enabled && action.isScheduled() ? action.getEffectiveWeight() : 0;
@@ -881,12 +882,17 @@ export function poseChampionAvatar(
   _carryTipDir.set(0.08, 0.97, -0.22 + swing).normalize();
   if (opts.wardrobe) _carryTipDir.copy(wardrobeTip);
   _carryButtDir.copy(_carryTipDir).negate();
-  const gripFromTip = THREE.MathUtils.lerp(0.90, rig.lastAim.grip, blend);
+  // Seat the palm on the wrapped handle, clear of the guard, emitter and optic.
+  const carryGrip = rig.cueId === 'katana' ? 1.202 : rig.cueId === 'flux' ? 1.218 : rig.cueId === 'recon' ? .975 : .90;
+  const gripFromTip = THREE.MathUtils.lerp(carryGrip, rig.lastAim.grip, blend);
   _carryButtDir.lerp(rig.lastAim.direction, blend).normalize();
   updateExtension(rig, gripFromTip);
 
   rig.cueAnchor.position.copy(_handRig).addScaledVector(_carryButtDir, -gripFromTip);
   rig.cueAnchor.quaternion.setFromUnitVectors(_cueZAxis, _carryButtDir);
+  if (rig.cueId === 'katana' || rig.cueId === 'recon') {
+    rig.cueAnchor.rotateZ((1 - blend) * 1.25);
+  }
 }
 
 export function setChampionRigCue(
@@ -897,6 +903,7 @@ export function setChampionRigCue(
   const targetId = normalizeCueId(cueIdRaw);
   if (rig.cueId === targetId && rig.cueSlot.children.length > 0) return;
   const tpl = cueTemplates[targetId] ?? cueTemplates.classic;
+  disposeStroke(rig.cueSlot.children[0]);
   rig.cueSlot.clear();
   rig.cueSlot.add(tpl.clone());
   rig.cueId = targetId;

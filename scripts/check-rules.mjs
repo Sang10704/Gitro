@@ -277,7 +277,7 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
   assert.ok(sentHost.some(p => p.type === 'request_resync' && p.requesterSeat === 1));
 }
 
-// 4. Procedural 3D Cues (13 models, including Silver-Master Rank cues) & High-Contrast Tournament Ball Set (19 balls)
+// 4. Procedural 3D Cues (15 models, including Silver-Master Rank cues) & High-Contrast Tournament Ball Set (19 balls)
 {
   const dummyEnv = new THREE.Texture();
   const { ballGeometry, ballMaterials } = buildTournamentBalls(dummyEnv);
@@ -287,12 +287,14 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
   }
   const cueTemplates = buildProceduralCueTemplates(dummyEnv);
   assert.deepEqual(Object.keys(cueTemplates).sort(), [...CUE_IDS].sort());
-  assert.equal(CUE_IDS.length, 13);
+  assert.equal(CUE_IDS.length, 15);
   assert.equal(CUES.pvc.name, 'Ống nước');
   assert.equal(CUES.bamboo.name, 'Cây tre');
   assert.equal(CUES.mop.name, 'Cây lau');
   assert.equal(CUES.tube.name, 'Bóng đèn tuýp');
   assert.equal(CUES.ruler.name, 'Thước gỗ giáo viên');
+  assert.equal(CUES.recon.name,'Trinh Sát');
+  assert.equal(CUES.flux.name,'Quang Kiếm');
   assert.equal(CUES.katana.name, 'Kiếm Katana');
   assert.equal(CUES.silverbolt.name, 'Ngân Tiễn Bạch Ngân');
   assert.equal(CUES.goldpearl.name, 'Hoàng Kim Khảm Xà Cừ');
@@ -307,6 +309,8 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
   assert.equal(defCatalog.cues.ruler.finalPrice, 420);
   assert.equal(defCatalog.cues.mop.finalPrice, 450);
   assert.equal(defCatalog.cues.katana.finalPrice, 750);
+  assert.equal(defCatalog.cues.recon.finalPrice, 1599);
+  assert.equal(defCatalog.cues.flux.finalPrice, 1999);
   for (const rc of ['silverbolt', 'goldpearl', 'platcrystal', 'diamondice', 'mastercrimson']) {
     assert.equal(defCatalog.cues[rc].finalPrice, 0);
   }
@@ -357,21 +361,30 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
   const flickerDipIntensity = tubeGlass.material.emissiveIntensity;
   applyTubeCueFlicker(cueTemplates.tube, false, 10);
   assert.notEqual(flickerDipIntensity, tubeGlass.material.emissiveIntensity);
-  const patterns = new Set();
-  for (const id of CUE_IDS.filter(id => getCueRankRequirement(id))) {
+  for (const id of ['tube','flux','katana','carbon','silverbolt','goldpearl','platcrystal','diamondice','mastercrimson']) {
     const cue = cueTemplates[id].clone();
-    const lights = ['jointLight', 'gripLight'].map(name => cue.getObjectByName(name));
-    const samples = [];
-    for (let t = 0; t < 4500; t += 100) {
-      updateCueEffects(cue, id, t);
-      samples.push(...lights.map(light => light.visible ? light.scale.x : 0));
+    updateCueEffects(cue,id,0);
+    const halo = cue.getObjectByName('stroke-light');
+    const { position, section } = halo.geometry.attributes;
+    const { strength, falloff } = halo.material.uniforms;
+    const idle = strength.value;
+    assert.ok(falloff.value <= .008);
+    cue.traverse(o => assert.ok(!o.isSprite, id));
+    for (let i = 0; i < position.count; i += 2) {
+      assert.ok(position.getZ(i) >= 0 && position.getZ(i) <= 1.47, id);
+      assert.equal(position.getZ(i), position.getZ(i+1));
+      assert.ok(section.getX(i) > 0 && section.getX(i) <= .022);
+      assert.equal(section.getZ(i), -1);
+      assert.equal(section.getZ(i+1), 1);
     }
-    assert.ok(Math.max(...samples) > .05 && Math.max(...samples) <= .15, id);
-    patterns.add(samples.join(','));
-    updateCueEffects(cue, id, 900, true);
-    assert.ok(lights.every(light => !light.visible));
+    for (const [load, thrust] of [[.85,0],[0,.7]]) {
+      updateCueEffects(cue,id,0,false,load,thrust);
+      assert.ok(strength.value > idle && strength.value < 1, id);
+      assert.equal(cue.getObjectByName('stroke-light'), halo);
+    }
+    updateCueEffects(cue,id,400,true);
+    assert.equal(halo.visible,false);
   }
-  assert.equal(patterns.size, 5);
   for (const cueId of CUE_IDS) {
     const group = cueTemplates[cueId];
     group.updateMatrixWorld(true);
@@ -673,14 +686,14 @@ assert.equal(isAdminAccount('Người Chơi Thường', 'player01'), false);
   }
 }
 
-// 9. Chalk Mechanism (Ranked forced ON, Casual toggleable, AI/Practice forced OFF, pocket-safe rail spots, 3 safe charges & miscue physics)
+// 9. Chalk Mechanism (Ranked forced ON, Casual toggleable, AI ON, Practice OFF, pocket-safe rail spots, 3 safe charges & miscue physics)
 {
   assert.equal(INITIAL_CHALK_CHARGES, 3);
   assert.equal(MAX_CHALK_CHARGES, 3);
   assert.equal(isChalkMechanismEnabled({ matchMode: 'online', isRanked: true, autoChalk: true }), true, 'Ranked must force chalk ON');
   assert.equal(isChalkMechanismEnabled({ matchMode: 'online', isRanked: false, autoChalk: false }), true, 'Casual default chalk ON');
   assert.equal(isChalkMechanismEnabled({ matchMode: 'online', isRanked: false, autoChalk: true }), false, 'Casual host can toggle chalk OFF');
-  assert.equal(isChalkMechanismEnabled({ matchMode: 'ai', isRanked: false, autoChalk: false }), false, 'AI must force chalk OFF');
+  assert.equal(isChalkMechanismEnabled({ matchMode: 'ai', isRanked: false, autoChalk: false }), true, 'AI matches must enable miscues');
   assert.equal(isChalkMechanismEnabled({ matchMode: 'practice', isRanked: false, autoChalk: false }), false, 'Practice must force chalk OFF');
 
   const poolSpec = createTableSpec('pool8');
@@ -724,6 +737,13 @@ assert.equal(isAdminAccount('Người Chơi Thường', 'player01'), false);
     strokeStyle: 'pullRelease',
     autoChalk: true, // Even if autoChalk=true passed, Ranked forces chalk ON
   };
+  const ai = createInitialMatchState({...rankedCfg,isRanked:false,matchMode:'ai'});
+  assert.ok(ai.chalkSpot && !ai.autoChalk);
+  for (const seat of [0,1]) {
+    assert.equal(rollShotChalkMiscue(ai,seat,.4,.3,()=>0).miscued,false);
+    ai.players[seat].chalkCharges=0;
+    assert.equal(rollShotChalkMiscue(ai,seat,.4,.3,()=>0).miscued,true);
+  }
   const ms = createInitialMatchState(rankedCfg);
   assert.equal(ms.players[0].chalkCharges, 3);
   assert.equal(ms.players[1].chalkCharges, 3);
@@ -787,4 +807,22 @@ assert.equal(isAdminAccount('Người Chơi Thường', 'player01'), false);
   assert.ok(Math.abs(miscueBalls[0].vel.z) > 0.05, 'Miscue yaw deflection must push cue ball off-line (vel.z != 0)');
 }
 
+// A lobby toggle must affect only its sender and survive the next table snapshot.
+{
+  const { initialize, arrive, route, publish } = await import('../server/table.mjs');
+  const room = {hostClientId:'a',hostCue:'tube',gameMode:'pool8',maxPlayers:2,status:'waiting'};
+  initialize(room);
+  arrive(room,'b');
+  assert.equal(room.chalkEnabled,true);
+  const peers = ['a','b'].map(id=>({id,send(msg){this.msg=msg;}}));
+  for (const [seat,peer] of peers.entries()) for (const visible of [false,true]) {
+    assert.equal(route(room,peer.id,JSON.stringify({type:'lobby_cue',visible}),peers),true);
+    publish(room,{},peers);
+    for (const viewer of peers) {
+      assert.equal(viewer.msg.seats[seat].showCue,visible);
+      assert.equal(viewer.msg.seats[1-seat].showCue,true);
+      assert.equal(viewer.msg.seats[0].cue,'tube');
+    }
+  }
+}
 console.log('Passed pool group, free-for-all, seat rotation, carom cue, 3D jump-off-table, anti-deadlock, chalk mechanism & Admin identity tests.');

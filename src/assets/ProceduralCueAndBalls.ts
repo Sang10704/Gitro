@@ -1,3 +1,5 @@
+import {buildBlade,buildFlux,buildRecon} from './SignatureCues';
+import { drawStroke } from './StrokeInk';
 import * as THREE from 'three';
 import type { CueId } from '../types/game';
 
@@ -1373,90 +1375,23 @@ export function applyTubeCueFlicker(cueRoot: THREE.Object3D, active: boolean, no
   if (!active) return;
   const mat = glass.material;
   const t = nowMs * .001;
-  const phase = t % 3.8;
-  const dip = .74 * pulse(phase, .09, .095) + .50 * pulse(phase, .29, .075)
-    + .34 * pulse(phase, 2.08, .10);
+  const phase = (t + .24*Math.sin(t*.91) + .1*Math.sin(t*1.77)) % 3.8;
+  const dip = .19 * pulse(phase, .09, .095) + .12 * pulse(phase, .29, .075)
+    + .09 * pulse(phase, 2.08, .10);
   // Also dim the diffuse layer so the dip survives bright room lighting.
   mat.color.set('#f3f9ff').multiplyScalar(1 - dip * .8);
-  mat.emissiveIntensity = (1.12 + .055 * Math.sin(t * 26)) * (1 - dip);
+  mat.emissiveIntensity = (1.18 + .025 * Math.sin(t * 6)) * (1 - dip);
+  return dip;
 }
 
 function pulse(time: number, center: number, width: number) {
   return 1 - THREE.MathUtils.smoothstep(Math.abs(time - center), 0, width);
 }
 
-const accentColors: Partial<Record<CueId, number>> = {
-  silverbolt: 0xc3eaff, goldpearl: 0xffcd72, platcrystal: 0xb4a5ff,
-  diamondice: 0x79e8ff, mastercrimson: 0xff3e42,
-};
-
-// Two tiny soft highlights per reward cue, attached to the ferrules.
-// Clones share the texture/material, only their transforms are animated.
-function addCueHighlights(cues: Record<CueId, THREE.Group>) {
-  const size = 64;
-  const pixels = new Uint8Array(size * size * 4);
-  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
-    const u = (x + .5) / size * 2 - 1, v = (y + .5) / size * 2 - 1;
-    const glow = Math.max(0, 1 - Math.hypot(u,v));
-    const star = Math.max(0, 1 - 16 * Math.min(Math.abs(u), Math.abs(v)));
-    pixels.set([255,255,255, Math.round(255 * glow * (.65 * glow * glow + .35 * star))], (y*size+x)*4);
-  }
-  const texture = new THREE.DataTexture(pixels, size, size);
-  texture.magFilter = THREE.LinearFilter;
-  texture.needsUpdate = true;
-  for (const id of Object.keys(accentColors) as CueId[]) {
-    const material = new THREE.SpriteMaterial({
-      map: texture, color: accentColors[id], blending: THREE.AdditiveBlending,
-      transparent: true, depthWrite: false, toneMapped: false,
-    });
-    for (const z of [.555, 1.269]) {
-      const spark = new THREE.Sprite(material);
-      spark.position.z = z;
-      spark.scale.setScalar(.001);
-      spark.visible = false;
-      spark.name = z < 1 ? 'jointLight' : 'gripLight';
-      cues[id].add(spark);
-    }
-  }
-}
-
-export function updateCueEffects(cue: THREE.Object3D | undefined, id: CueId, nowMs: number, reduced = false) {
+export function updateCueEffects(cue: THREE.Object3D | undefined, id: CueId, nowMs: number, reduced = false, pull = 0, thrust = 0) {
   if (!cue) return;
-  if (id === 'tube') return applyTubeCueFlicker(cue, !reduced, nowMs);
-  if (!accentColors[id]) return;
-  const joint = cue.getObjectByName('jointLight');
-  const grip = cue.getObjectByName('gripLight');
-  if (!joint || !grip) return;
-  joint.visible = grip.visible = !reduced;
-  if (reduced) return;
-  const t = nowMs * .001;
-  let a = 0, b = 0;
-  switch (id) {
-    case 'silverbolt':
-      a = pulse(t % 4, 1, .32);
-      break;
-    case 'goldpearl':
-      a = .48 + .30 * Math.sin(t * 1.65);
-      b = .48 + .30 * Math.sin(t * 1.65 - .85);
-      break;
-    case 'platcrystal':
-      a = pulse(t % 3.7, 1, .72);
-      b = pulse(t % 3.7, 1.75, .72);
-      break;
-    case 'diamondice':
-      a = pulse(t % 3.2, .7, .28) + .65 * pulse(t % 3.2, 2.2, .26);
-      b = pulse(t % 3.2, 1.5, .34);
-      break;
-    case 'mastercrimson':
-      a = .32 + .68 * pulse(t % 2.8, .9, .4) + .40 * pulse(t % 2.8, 1.45, .3);
-      b = a * .86;
-      break;
-  }
-  // Keep the glow close to the metal even when the camera is near the grip.
-  joint.visible = a > .04;
-  grip.visible = b > .04;
-  joint.scale.set(.13 * a, .09 * a, 1);
-  grip.scale.set(.14 * b, .10 * b, 1);
+  const dip = id === 'tube' ? applyTubeCueFlicker(cue, !reduced, nowMs) : 0;
+  drawStroke(cue,id,nowMs,reduced,pull,thrust,dip ?? 0);
 }
 
 function makeTeacherRulerFaceTexture(): THREE.Texture {
@@ -1701,22 +1636,6 @@ function buildKatanaCue(envTexture: THREE.Texture): THREE.Group {
     envMapIntensity: 1.15,
   });
 
-  const deepCrimsonAccentMat = new THREE.MeshPhysicalMaterial({
-    color: '#721320',
-    roughness: 0.24,
-    metalness: 0.1,
-    clearcoat: 0.9,
-    clearcoatRoughness: 0.12,
-    envMap: envTexture,
-    envMapIntensity: 0.85,
-  });
-
-  const sageoCordMat = new THREE.MeshStandardMaterial({
-    color: '#881928',
-    roughness: 0.82,
-    metalness: 0.04,
-  });
-
   const forgedBronzeMat = new THREE.MeshStandardMaterial({
     color: '#caa049',
     roughness: 0.3,
@@ -1735,90 +1654,22 @@ function buildKatanaCue(envTexture: THREE.Texture): THREE.Group {
     envMapIntensity: 0.3,
   });
 
-  // Compact chalk cue tip + kojiri chape metal tip collar (0.000 .. 0.042)
-  cue.add(
-    makeStandardTipAndFerrule(envTexture, {
-      ferruleLen: 0.015,
-      ferruleColor: '#caa049',
-      tipChalkColor: '#1e78b4',
-    })
-  );
-  cue.add(
-    makeCueLatheSegment(
-      [
-        [0.025, 0.0064],
-        [0.042, 0.0094],
-      ],
-      forgedBronzeMat,
-      36
-    )
-  );
-
-  // Straight black lacquered Katana scabbard (saya, z = 0.042 .. 1.064) with crisp oval section
-  const sayaMesh = makeCueLatheSegment(
-    [
-      [0.042, 0.0094],
-      [0.54, 0.0112],
-      [1.064, 0.0124],
-    ],
-    lacquerBlackSayaMat,
-    40
-  );
-  sayaMesh.scale.set(0.84, 1.12, 1);
-  cue.add(sayaMesh);
-
-  // Crimson lacquer collar + wrapped sageo cord band on upper saya (0.86 .. 0.96)
-  const kurikataMesh = makeCueLatheSegment(
-    [
-      [0.855, 0.012],
-      [0.864, 0.0132],
-      [0.952, 0.0133],
-      [0.96, 0.0121],
-    ],
-    sageoCordMat,
-    36
-  );
-  kurikataMesh.scale.set(0.88, 1.14, 1);
-  cue.add(kurikataMesh);
-
-  const sayaBandMesh = makeCueLatheSegment(
-    [
-      [1.036, 0.0123],
-      [1.058, 0.0127],
-    ],
-    deepCrimsonAccentMat,
-    36
-  );
-  sayaBandMesh.scale.set(0.86, 1.13, 1);
-  cue.add(sayaBandMesh);
-
-  // Habaki bronze collar & compact symmetric tsuba handguard placed near grip (z = 1.066..1.078)
-  // Kept compact & far back so 1st-person aiming camera view over cue ball stays completely clear
-  const habaki = makeCueLatheSegment(
-    [
-      [1.058, 0.0126],
-      [1.07, 0.0128],
-    ],
-    forgedBronzeMat,
-    36
-  );
-  habaki.scale.set(0.86, 1.14, 1);
-  cue.add(habaki);
-
-  const tsubaOuterGeo = new THREE.CylinderGeometry(0.02, 0.02, 0.0048, 32);
-  tsubaOuterGeo.rotateX(Math.PI / 2);
-  const tsubaMesh = new THREE.Mesh(tsubaOuterGeo, forgedBronzeMat);
-  tsubaMesh.scale.set(0.84, 1.08, 1);
-  tsubaMesh.position.set(0, 0, 1.073);
-  cue.add(tsubaMesh);
-
-  const tsubaInlayGeo = new THREE.CylinderGeometry(0.016, 0.016, 0.0054, 28);
-  tsubaInlayGeo.rotateX(Math.PI / 2);
-  const tsubaInlay = new THREE.Mesh(tsubaInlayGeo, lacquerBlackSayaMat);
-  tsubaInlay.scale.set(0.84, 1.08, 1);
-  tsubaInlay.position.set(0, 0, 1.073);
-  cue.add(tsubaInlay);
-
+  cue.add(makeStandardTipAndFerrule(envTexture,{ferruleLen:.007,ferruleColor:'#a8bac9'}));
+  cue.add(buildBlade(envTexture));
+  const collar=makeCueLatheSegment([[1.031,.018],[1.059,.021],[1.064,.022]],forgedBronzeMat);
+  collar.scale.set(.49,1.13,1);
+  cue.add(collar);
+  for(const [z,r,h,mat] of [
+    [1.065,.032,.003,forgedBronzeMat],
+    [1.070,.043,.008,lacquerBlackSayaMat],
+    [1.070,.044,.003,forgedBronzeMat],
+    [1.075,.029,.003,forgedBronzeMat],
+  ] as const){
+    const guard=new THREE.Mesh(new THREE.CylinderGeometry(r,r,h,48).rotateX(Math.PI/2),mat);
+    guard.scale.x=.81;
+    guard.position.z=z;
+    cue.add(guard);
+  }
   // Fuchi hilt collar (1.076 .. 1.094) + cross-wrapped cloth tsuka hilt (1.094 .. 1.452)
   const fuchiMesh = makeCueLatheSegment(
     [
@@ -2764,13 +2615,14 @@ export function buildProceduralCueTemplates(
     tube: buildFluorescentTubeCue(envTexture),
     ruler: buildTeacherRulerCue(envTexture),
     katana: buildKatanaCue(envTexture),
+    recon: buildRecon(envTexture).add(makeStandardTipAndFerrule(envTexture,{ferruleLen:.027})),
+    flux: buildFlux(envTexture).add(makeStandardTipAndFerrule(envTexture,{ferruleLen:.005,tipChalkColor:'#008ddd'})),
     silverbolt: buildSilverBoltCue(envTexture),
     goldpearl: buildGoldPearlRankCue(envTexture),
     platcrystal: buildPlatinumCrystalCue(envTexture),
     diamondice: buildDiamondIceCue(envTexture),
     mastercrimson: buildMasterCrimsonCue(envTexture),
   };
-  addCueHighlights(cues);
   return cues;
 }
 
@@ -2799,6 +2651,8 @@ export function getCueCardThumbnailDataUrl(id: CueId): string {
     mop: 'rgba(20, 184, 166, 0.26)',
     tube: 'rgba(191, 230, 255, 0.3)',
     ruler: 'rgba(234, 179, 8, 0.26)',
+    recon: 'rgba(157,154,97,.26)',
+    flux: 'rgba(30,217,255,.27)',
     katana: 'rgba(225, 29, 72, 0.26)',
     silverbolt: 'rgba(203, 213, 225, 0.28)',
     goldpearl: 'rgba(245, 158, 11, 0.32)',
@@ -2937,22 +2791,30 @@ export function getCueCardThumbnailDataUrl(id: CueId): string {
     ctx.fill();
     drawTaper(116, 125, 6.2, 4.3, '#d9b56c');
     drawTaper(125, 130, 4.2, 3.7, '#1e78b4');
+  } else if (id === 'recon') {
+    drawTaper(-129,126,6,2,'#73745b');
+    drawTaper(-43,57,6,4,'#424951');
+    ctx.fillStyle='#10151a';ctx.fillRect(-102,-4,51,5);ctx.fillRect(-23,-2,77,2);
+    ctx.fillRect(-41,-6,28,12);ctx.fillRect(3,-13,9,9);ctx.fillRect(-5,-16,27,6);
+    ctx.fillStyle='#727569';ctx.fillRect(16,-18,10,10);ctx.fillRect(-121,3,5,13);
+    ctx.fillRect(-120,13,18,4);ctx.fillRect(-104,4,4,12);ctx.fillRect(-79,4,14,12);
+    ctx.fillStyle='#31373b';ctx.fillRect(-91,5,6,14);
+    ctx.fillStyle='#f9edcf';ctx.fillRect(123,-2,6,4);ctx.fillStyle='#218cce';ctx.fillRect(129,-2,2,4);
+  } else if (id === 'flux') {
+    drawTaper(-132,-50,8,9,'#495767');drawTaper(-120,-90,8,8,'#10161f');
+    drawTaper(-87,-62,8,9,'#a2adb9');
+    ctx.shadowBlur=10;ctx.shadowColor='#25dbff';
+    drawTaper(-50,126,6,3,'#34dff8');drawTaper(-50,126,2.6,1.5,'#ccffff');
+    ctx.fillStyle='#72ffff';ctx.fillRect(-124,-9,2,18);ctx.shadowBlur=0;
+    drawTaper(125,131,3,3,'#829db1');
   } else if (id === 'katana') {
-    // Lacquered black & crimson katana with compact bronze tsuba and diamond cross-wrapped tsuka
-    drawTaper(-130, -124, 9.0, 9.2, '#caa049');
-    drawTaper(-124, -46, 9.2, 8.9, '#ddd6c7');
-    ctx.fillStyle = '#7f1622';
-    for (let kx = -120; kx < -52; kx += 12) {
-      ctx.fillRect(kx, -8.9, 6, 17.8);
-    }
-    // Compact bronze tsuba oval at hilt junction
-    ctx.fillStyle = '#caa049';
-    ctx.fillRect(-48, -14.5, 4.5, 29);
-    // Straight lacquered black saya scabbard + crimson sageo wrap + tip
-    drawTaper(-44, 120, 8.6, 6.2, '#131419');
-    drawTaper(-16, 4, 8.9, 8.9, '#881928');
-    drawTaper(120, 126, 6.1, 4.2, '#caa049');
-    drawTaper(126, 130, 4.1, 3.6, '#1e78b4');
+    drawTaper(-132,-56,6,6,'#781d2c');
+    ctx.fillStyle='#fff1ce';
+    for(let x=-125;x<-60;x+=10){ctx.save();ctx.translate(x,0);ctx.rotate(Math.PI/4);ctx.fillRect(-2,-2,4,4);ctx.restore();}
+    ctx.fillStyle='#c79a49';ctx.fillRect(-59,-15,4,30);ctx.fillRect(-55,-7,6,14);
+    ctx.beginPath();ctx.moveTo(-49,-6);ctx.quadraticCurveTo(44,1,130,-2);
+    ctx.lineTo(119,5);ctx.quadraticCurveTo(43,10,-49,6);ctx.fillStyle='#a4b4c6';ctx.fill();
+    ctx.strokeStyle='#f2fbff';ctx.lineWidth=1.6;ctx.stroke();
   } else if (id === 'goldpearl') {
     // Obsidian ebony + iridescent dragon-pearl inlays + wine-red leather wrap + forged gold rings
     drawTaper(-130, -121, 9.4, 9.3, '#e8b948');

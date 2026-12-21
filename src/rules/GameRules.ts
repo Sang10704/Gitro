@@ -18,7 +18,8 @@ export function isChalkMechanismEnabled(
   state: Pick<MatchState, 'autoChalk' | 'matchMode' | 'isRanked'>
 ): boolean {
   if (state.isRanked) return true;
-  if (state.matchMode === 'ai' || state.matchMode === 'practice') return false;
+  if (state.matchMode === 'ai') return true;
+  if (state.matchMode === 'practice') return false;
   return !state.autoChalk;
 }
 
@@ -157,9 +158,9 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
       ? 'Bida 3 Băng (3-Cushion)'
       : 'Bida Phăng / Líp (Libre)';
 
-  const effectiveAutoChalk = config.isRanked
+  const effectiveAutoChalk = config.isRanked || config.matchMode === 'ai'
     ? false
-    : config.matchMode === 'ai' || config.matchMode === 'practice'
+    : config.matchMode === 'practice'
     ? true
     : Boolean(config.autoChalk);
 
@@ -430,6 +431,16 @@ export function getLegalTargetBallIds(
 /**
  * Evaluates shot outcome against official Pool 8-Ball, 9-Ball, 3-Cushion, or Libre rules.
  */
+export function getNextActivePlayerIndex(state: Pick<MatchState, 'players'>, fromIndex: number): number {
+  const n = state.players.length;
+  if (n <= 1) return 0;
+  for (let step = 1; step <= n; step++) {
+    const idx = (fromIndex + step) % n;
+    if (!state.players[idx]?.eliminated) return idx;
+  }
+  return (fromIndex + 1) % n;
+}
+
 export function evaluateShotRules(
   state: MatchState,
   balls: BallState[],
@@ -438,7 +449,7 @@ export function evaluateShotRules(
   ballsBefore: BallState[]
 ): void {
   const active = state.players[state.activePlayerIndex];
-  const opponentIndex = (state.activePlayerIndex + 1) % state.players.length;
+  const opponentIndex = getNextActivePlayerIndex(state, state.activePlayerIndex);
   const opponent = state.players[opponentIndex];
   const isPractice = state.matchMode === 'practice';
 

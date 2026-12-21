@@ -123,6 +123,14 @@ class BilliardsGameApp {
   // Competitive HUD state: 45s Shot Clock (+15s once/rack), Quick-Chat throttle & 240Hz Instant Replay
   private shotClockRemaining = SHOT_CLOCK_SECONDS;
   private shotClockTurnKey = '';
+  private lastShotClockTickSec = -1;
+  private liveComboCount = 0;
+  private liveComboShooterIdx = -1;
+  private liveComboCaromTriggered = false;
+  private liveComboCaromHitBalls = new Set<number>();
+  private liveComboCaromCushions = 0;
+  private liveComboMiscued = false;
+  private liveComboPocketedThisShot = new Set<number>();
   private clockExtensionsUsed = new Set<number>();
   private lastQuickChatAt = 0;
   private aiChatReplyTimer: number | null = null;
@@ -537,6 +545,11 @@ class BilliardsGameApp {
         this.voice?.unlockAudioPlayback();
       },
       onQuickAddFriend: (targetUid) => this.profileMgr.friendAction(targetUid, 'request'),
+      onKickAfkPlayer: (seatIdx) => {
+        if (this.net.getRole() === 'host' && this.matchState?.matchMode === 'online' && !this.matchState.isRanked) {
+          this.net.kickSeat(seatIdx);
+        }
+      },
     });
     this.hud.setLocalUserId(this.profileMgr.isAuthenticated() ? this.profileMgr.getProfile().id : '');
     this.profileMgr.subscribe((u, authed) => {
@@ -585,18 +598,59 @@ class BilliardsGameApp {
         }
       },
       onPacket: (pkt) => this.handleNetPacket(pkt),
-      onSeatLeft: (seatIdx, departedName, activePlayers) => {
-        if (activePlayers <= 1) {
-          this.exitOnlineMatchToLobby('Đối thủ đã rời phòng — Bàn đấu kết thúc.');
-          return;
-        }
+      onSeatLeft: (seatIdx, departedName, activePlayers, reason) => {
         if (seatIdx >= 0) {
           this.departedSeats.add(seatIdx);
+          if (this.matchState?.players[seatIdx]) {
+            this.matchState.players[seatIdx].eliminated = true;
+          }
         }
         if (!this.inMenu) {
-          this.hud.showNoticeToast(`${departedName} đã rời bàn (${activePlayers} người chơi còn lại)`);
+          this.hud.showNoticeToast(
+            reason || `${departedName} đã rời bàn (${activePlayers} người chơi còn lại)`
+          );
           this.skipDepartedActiveTurnIfHost();
+          this.refreshHUD();
         }
+      },
+      onHostTransferred: (_newHostSeat, newHostName, youAreHost) => {
+        this.hud.setRoomHost(youAreHost);
+        const msg = youAreHost
+          ? 'Bạn đã trở thành chủ phòng.'
+          : `Quyền chủ phòng đã chuyển cho ${newHostName}.`;
+        if (!this.inMenu) {
+          this.hud.showNoticeToast(msg, 3200);
+          if (youAreHost) {
+            this.skipDepartedActiveTurnIfHost();
+          }
+          this.refreshHUD();
+        } else {
+          this.menu?.showExitNotice(msg);
+        }
+      },
+      onMatchForfeitWin: ({ winnerSeat, departedSeat, reason }) => {
+        if (this.inMenu || !this.matchState) {
+          this.exitOnlineMatchToLobby(reason);
+          return;
+        }
+        if (departedSeat >= 0) {
+          this.departedSeats.add(departedSeat);
+          if (this.matchState.players[departedSeat]) {
+            this.matchState.players[departedSeat].eliminated = true;
+          }
+        }
+        this.stopInstantReplay(true);
+        this.shotRecorder = null;
+        this.resetShotSimulationBuffers();
+        this.matchState.gameOver = true;
+        this.matchState.winnerIndex = Math.max(0, Math.min(this.matchState.players.length - 1, winnerSeat));
+        this.matchState.phase = 'gameOver';
+        this.matchState.winReason = reason;
+        this.matchState.statusBanner = reason;
+        this.hud.clearCombo();
+        this.sound.playCombo(7);
+        this.recordCompletedMatchIfAny();
+        this.refreshHUD();
       },
       onPeerClosed: (role, reason, roomClosed) => {
         if (!this.inMenu && this.matchState?.gameOver) {
@@ -757,6 +811,10 @@ class BilliardsGameApp {
           }
         },
         onKickRankPartyMember: (uid) => this.net.kickRankPartyMember(uid),
+        onKickRoomSeat: (seatIdx) => {
+          this.net.kickSeat(seatIdx);
+        },
+        onPartyCue:visible=>this.net.sendPartyCue(visible),
         onSendRankPartyEmote: (emote) => this.net.sendRankPartyEmote(emote),
         onConnectMatchedRank: (payload) => this.net.connectMatchedRankRoom(payload),
         onToggleMic: () => {
@@ -1697,9 +1755,9 @@ class BilliardsGameApp {
           : (['pvc', 'bamboo', 'mop'] as const)[Math.floor(Math.random() * 3)];
     }
 
-    const enforcedAutoChalk = runCfg.isRanked
+    const enforcedAutoChalk = runCfg.isRanked || runCfg.matchMode === 'ai'
       ? false
-      : runCfg.matchMode === 'ai' || runCfg.matchMode === 'practice'
+      : runCfg.matchMode === 'practice'
       ? true
       : Boolean(runCfg.autoChalk);
     runCfg.autoChalk = enforcedAutoChalk;
@@ -1847,6 +1905,12 @@ class BilliardsGameApp {
     this.activeReplay = null;
     this.clockExtensionsUsed.clear();
     this.departedSeats.clear();
+    this.ctrl.resetCameraZoom();
+    this.hud.clearCombo();
+    this.hud.setRoomHost(this.net.getRole() === 'host');
+    this.liveComboCount = 0;
+    this.liveComboShooterIdx = -1;
+    this.lastShotClockTickSec = -1;
     this.shotClockRemaining = SHOT_CLOCK_SECONDS;
     this.shotClockTurnKey = '';
     this.lastStuckClockResyncAt = 0;
@@ -1914,6 +1978,12 @@ class BilliardsGameApp {
     this.localApproach = null;
     this.shotAnchorPos = null;
     this.departedSeats.clear();
+    this.ctrl.resetCameraZoom();
+    this.hud.clearCombo();
+    this.hud.setRoomHost(this.net.getRole() === 'host');
+    this.liveComboCount = 0;
+    this.liveComboShooterIdx = -1;
+    this.lastShotClockTickSec = -1;
     this.voice?.setContext({ kind: 'none', localSeat: -1, isSpectator: false, seatNames: [] });
     this.hud?.setNetModal(null);
     this.hud?.setNetWarning('');
@@ -2780,6 +2850,29 @@ class BilliardsGameApp {
     this.recordShotTickSnapshot(0);
     this.lastLiveBallsSentAt = 0;
 
+    // Reset AFK warning streak on real shot & initialize real-time combo tracker
+    const shooterIdx = this.matchState.activePlayerIndex;
+    const shooterPl = this.matchState.players[shooterIdx];
+    if (shooterPl && (shooterPl.afkWarnings ?? 0) > 0) {
+      shooterPl.afkWarnings = 0;
+      if (this.matchState.matchMode === 'online' && this.net.getRole() === 'host') {
+        this.net.reportSeatAfkWarning(shooterIdx, 0);
+      }
+    }
+    if (this.liveComboShooterIdx !== shooterIdx) {
+      this.liveComboShooterIdx = shooterIdx;
+      this.liveComboCount = shooterPl?.currentRun ?? 0;
+    }
+    this.liveComboCaromTriggered = false;
+    this.liveComboCaromHitBalls.clear();
+    this.liveComboCaromCushions = 0;
+    this.liveComboPocketedThisShot.clear();
+    this.liveComboMiscued = miscued;
+    if (miscued) {
+      this.liveComboCount = 0;
+      this.hud.clearCombo();
+    }
+
     try {
       const shooterCue = this.matchState.players[this.matchState.activePlayerIndex]?.cue;
       this.sound.playCueStrike(p.power, miscued, shooterCue);
@@ -2908,6 +3001,20 @@ class BilliardsGameApp {
     this.refreshHUD();
 
     const plannedShot = computeAIShot(this.matchState, this.balls, this.spec);
+    const bot = this.matchState.players[1];
+    // After one unchalked attempt the bot replenishes before its next visit.
+    if (isChalkMechanismEnabled(this.matchState) && (bot.noChalkStreak ?? 0) > 0) {
+      bot.chalkCharges = this.matchState.chalkRemaining = MAX_CHALK_CHARGES;
+      bot.noChalkStreak = 0;
+      const spot = this.matchState.chalkSpot;
+      if (spot) {
+        const next = pickRandomChalkRailSpot(this.matchState.gameMode, spot);
+        this.matchState.chalkSpot = next;
+        this.scene3d.playChalkSpinVisual(this.matchState.gameMode, spot, next);
+      }
+    }
+    Object.assign(plannedShot, {autoChalk:this.matchState.autoChalk},
+      rollShotChalkMiscue(this.matchState, 1, plannedShot.tipOffsetX, plannedShot.tipOffsetY));
     const cueId = getActiveCueBallId(this.matchState);
     const cue = this.balls.find((b) => b.id === cueId) ?? this.balls[0];
     const stand = computeStandingPosBehindCueBall(cue.pos, plannedShot.aimAngle, this.spec);
@@ -3142,6 +3249,7 @@ class BilliardsGameApp {
     if (turnKey !== this.shotClockTurnKey) {
       this.shotClockTurnKey = turnKey;
       this.shotClockRemaining = SHOT_CLOCK_SECONDS;
+      this.lastShotClockTickSec = -1;
     }
 
     // Preserve the existing 1.6s shot clock grace period on longer walks.
@@ -3155,6 +3263,14 @@ class BilliardsGameApp {
     if (!ticking) return;
 
     this.shotClockRemaining = Math.max(0, this.shotClockRemaining - dt);
+    // 5-second warning subtle tick sound (plays once per second at 5, 4, 3, 2, 1)
+    if (this.shotClockRemaining > 0 && this.shotClockRemaining <= 5) {
+      const secInt = Math.ceil(this.shotClockRemaining);
+      if (secInt !== this.lastShotClockTickSec) {
+        this.lastShotClockTickSec = secInt;
+        this.sound.playClockTick(secInt);
+      }
+    }
     if (this.shotClockRemaining > 0) return;
 
     // Authoritative turn-timeout enforcement (local in AI mode, Host in Online mode)
@@ -3177,13 +3293,33 @@ class BilliardsGameApp {
     this.aiTimeline = null;
     const timedOutIdx = this.matchState.activePlayerIndex;
     const timedOutPlayer = this.matchState.players[timedOutIdx];
+    let afkWarnings = 1;
     if (timedOutPlayer) {
       timedOutPlayer.fouls += 1;
       timedOutPlayer.currentRun = 0;
+      timedOutPlayer.afkWarnings = (timedOutPlayer.afkWarnings ?? 0) + 1;
+      afkWarnings = timedOutPlayer.afkWarnings;
     }
+    if (this.liveComboShooterIdx === timedOutIdx) {
+      this.liveComboCount = 0;
+      this.hud.clearCombo();
+    }
+
+    // 2 consecutive AFK timeouts in Online mode -> auto-kick player from room
+    if (this.matchState.matchMode === 'online' && this.net.getRole() === 'host' && afkWarnings >= 2) {
+      this.shotClockRemaining = SHOT_CLOCK_SECONDS;
+      this.lastShotClockTickSec = -1;
+      this.net.reportSeatAfkKick(timedOutIdx);
+      return;
+    }
+
+    if (this.matchState.matchMode === 'online' && this.net.getRole() === 'host') {
+      this.net.reportSeatAfkWarning(timedOutIdx, afkWarnings);
+    }
+
     let nextIdx = (timedOutIdx + 1) % this.matchState.players.length;
     for (let step = 0; step < this.matchState.players.length; step++) {
-      if (!this.departedSeats.has(nextIdx)) break;
+      if (!this.departedSeats.has(nextIdx) && !this.matchState.players[nextIdx]?.eliminated) break;
       nextIdx = (nextIdx + 1) % this.matchState.players.length;
     }
     this.matchState.activePlayerIndex = nextIdx;
@@ -3193,9 +3329,11 @@ class BilliardsGameApp {
     this.matchState.ballInHandBehindHeadString = false;
     this.matchState.isBreakShot = false;
     this.matchState.phase = !isCarom ? 'ballPlacement' : 'aiming';
-    this.matchState.statusBanner = `Hết 45s ra cơ — Chuyển lượt sang ${this.matchState.players[nextIdx]?.name || 'cơ thủ kế'}`;
+    const timedOutName = timedOutPlayer?.name || 'Cơ thủ';
+    this.matchState.statusBanner = `AFK (${Math.min(2, afkWarnings)}/2) — Bỏ qua lượt của ${timedOutName}, chuyển lượt sang ${this.matchState.players[nextIdx]?.name || 'cơ thủ kế'}`;
     this.shotClockTurnKey = `${this.matchState.turnNumber}:${this.matchState.shotCount}:${nextIdx}`;
     this.shotClockRemaining = SHOT_CLOCK_SECONDS;
+    this.lastShotClockTickSec = -1;
     this.ctrl.resetTipOffset();
 
     if (this.matchState.matchMode === 'online' && this.net.getRole() === 'host') {
@@ -3510,9 +3648,59 @@ class BilliardsGameApp {
         }
       }
 
+      const triggerComboStep = (delta = 1) => {
+        this.liveComboCount += delta;
+        this.hud.showCombo(this.liveComboCount);
+        this.sound.playCombo(this.liveComboCount);
+        if (this.liveComboCount >= 7) {
+          this.scene3d.triggerCameraShake(0.018, 0.26);
+        }
+      };
+
+      const isLegalComboPocketBall = (ballId: number): boolean => {
+        if (!this.matchState || ballId <= 0) return false;
+        const gm = this.matchState.gameMode;
+        if (gm === 'pool9') return ballId >= 1 && ballId <= 9;
+        if (gm === 'pool8') {
+          const pl = this.matchState.players[this.matchState.activePlayerIndex];
+          const grp = pl?.poolGroup ?? 'none';
+          if (ballId === 8) {
+            if (grp === 'solid') {
+              return !this.balls.some((b) => b.id >= 1 && b.id <= 7 && !b.pocketed);
+            }
+            if (grp === 'stripe') {
+              return !this.balls.some((b) => b.id >= 9 && b.id <= 15 && !b.pocketed);
+            }
+            return false;
+          }
+          if (grp === 'solid') return ballId >= 1 && ballId <= 7;
+          if (grp === 'stripe') return ballId >= 9 && ballId <= 15;
+          return ballId >= 1 && ballId <= 15;
+        }
+        return false;
+      };
+
       const physCallbacks: PhysicsCallbacks = {
-        onBallHit: (_a, _b, speed) => {
+        onBallHit: (a, b, speed) => {
           this.sound.playBallHit(speed);
+          if (
+            !this.liveComboMiscued &&
+            !this.liveComboCaromTriggered &&
+            (this.matchState.gameMode === 'carom3c' || this.matchState.gameMode === 'libre')
+          ) {
+            const cueId = this.shotRecorder?.cueBallId ?? getActiveCueBallId(this.matchState);
+            if (a === cueId && b !== cueId) this.liveComboCaromHitBalls.add(b);
+            else if (b === cueId && a !== cueId) this.liveComboCaromHitBalls.add(a);
+            if (this.liveComboCaromHitBalls.size >= 2) {
+              const validCarom =
+                this.matchState.gameMode === 'libre' ||
+                (this.shotRecorder ? this.shotRecorder.cushionsBeforeSecondBall >= 3 : this.liveComboCaromCushions >= 3);
+              if (validCarom) {
+                this.liveComboCaromTriggered = true;
+                triggerComboStep(1);
+              }
+            }
+          }
           if (
             !isOnlineGuest &&
             this.shotRecorder &&
@@ -3525,6 +3713,10 @@ class BilliardsGameApp {
         },
         onCushionHit: (ballId, _rail, speed) => {
           this.sound.playCushionHit(speed);
+          const cueId = this.shotRecorder?.cueBallId ?? getActiveCueBallId(this.matchState);
+          if (ballId === cueId && this.liveComboCaromHitBalls.size < 2) {
+            this.liveComboCaromCushions += 1;
+          }
           if (
             !isOnlineGuest &&
             ballId === this.shotRecorder?.cueBallId &&
@@ -3534,8 +3726,21 @@ class BilliardsGameApp {
             this.refreshHUD();
           }
         },
-        onPocketDrop: (_ballId, _pocketId, speed) => {
+        onPocketDrop: (ballId, _pocketId, speed) => {
           this.sound.playPocketDrop(speed);
+          if (
+            !this.liveComboMiscued &&
+            (this.matchState.gameMode === 'pool8' || this.matchState.gameMode === 'pool9') &&
+            !this.liveComboPocketedThisShot.has(ballId)
+          ) {
+            this.liveComboPocketedThisShot.add(ballId);
+            if (ballId === 0) {
+              this.liveComboCount = 0;
+              this.hud.clearCombo();
+            } else if (isLegalComboPocketBall(ballId)) {
+              triggerComboStep(1);
+            }
+          }
           this.refreshHUD();
         },
       };
@@ -3644,7 +3849,15 @@ class BilliardsGameApp {
         this.localStrikeThrust = 0;
         this.oppVisual.pullback = 0;
         this.oppVisual.strikeThrust = 0;
+        const shooterBeforeEval = this.matchState.activePlayerIndex;
         evaluateShotRules(this.matchState, this.balls, outcome, this.spec, this.ballsBeforeShot);
+        const shooterAfterEval = this.matchState.players[shooterBeforeEval];
+        if (!shooterAfterEval || shooterAfterEval.currentRun <= 0 || outcome.miscued) {
+          this.liveComboCount = 0;
+          this.hud.clearCombo();
+        } else {
+          this.liveComboCount = shooterAfterEval.currentRun;
+        }
         this.recordCompletedMatchIfAny();
         this.scene3d.syncBalls(this.balls, this.spec);
 
@@ -3891,7 +4104,7 @@ class BilliardsGameApp {
         chalked: true,
         autoChalk: true,
       },
-      cueVisualOffset
+      cueVisualOffset, animPullNorm, this.localStrikeThrust
     );
 
     this.scene3d.updateAimGuides(
@@ -4065,6 +4278,7 @@ class BilliardsGameApp {
         eyeHeight: localChamp.eyeHeight,
         anchorBallPos: anchorPos,
         aimAngle: anchorAngle,
+        cameraZoom: this.ctrl.cameraZoom,
         elevationDeg: this.ctrl.elevationDeg,
         crouchedLow: this.ctrl.crouchedLow,
         peekUp: this.ctrl.peekUp,

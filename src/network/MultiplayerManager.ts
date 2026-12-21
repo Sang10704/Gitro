@@ -81,6 +81,8 @@ export interface RankQueueStatePayload {
 }
 
 export interface RankPartyMemberPayload {
+  cue?: string;
+  showCue?: boolean;
   idleSinceMs?: number;
   uid: string;
   displayName: string;
@@ -114,7 +116,15 @@ export interface MultiplayerEvents {
   onStatusChange: (status: string, connected: boolean) => void;
   onPacket: (packet: NetPacket) => void;
   onPeerClosed: (who: 'host' | 'guest', reason?: string, roomClosed?: boolean) => void;
-  onSeatLeft?: (seatIndex: number, name: string, activePlayers: number) => void;
+  onSeatLeft?: (seatIndex: number, name: string, activePlayers: number, reason?: string) => void;
+  onHostTransferred?: (newHostSeat: number, newHostName: string, youAreHost: boolean, oldHostName?: string) => void;
+  onMatchForfeitWin?: (payload: {
+    winnerSeat: number;
+    winnerTeam?: number;
+    departedSeat: number;
+    departedName: string;
+    reason: string;
+  }) => void;
   onHealthChange?: (health: NetHealthSnapshot) => void;
   onLobbyUpdated?: () => void;
   onLobbyRoomsPush?: (rooms: RoomListing[], backendOnline: boolean) => void;
@@ -512,6 +522,40 @@ export class MultiplayerManager {
 
   getRole(): NetRole {
     return this.role;
+  }
+
+  kickSeat(seatIndex: number): boolean {
+    if (this.role !== 'host' || !this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      this.ws.send(JSON.stringify({ __sys: 'kick_seat', seat: Math.trunc(seatIndex) }));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  reportSeatAfkWarning(seatIndex: number, warnings: number): void {
+    if (this.role !== 'host' || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(
+        JSON.stringify({
+          __sys: 'seat_afk_warn',
+          seat: Math.trunc(seatIndex),
+          warnings: Math.max(0, Math.trunc(warnings)),
+        })
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  reportSeatAfkKick(seatIndex: number): void {
+    if (this.role !== 'host' || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(JSON.stringify({ __sys: 'afk_kick', seat: Math.trunc(seatIndex) }));
+    } catch {
+      // ignore
+    }
   }
 
   getRoomCode(): string {
@@ -1101,6 +1145,11 @@ export class MultiplayerManager {
         // ignore
       }
     }
+  }
+
+  sendPartyCue(visible:boolean) {
+    if(this.lobbyWs?.readyState===WebSocket.OPEN)
+      this.lobbyWs.send(JSON.stringify({__sys:'rank_party_cue',visible}));
   }
 
   sendRankPartyEmote(emote: string) {
@@ -2331,10 +2380,66 @@ export class MultiplayerManager {
               this.maybeScheduleRtcFastPath();
               return;
             }
+            if (msg?.__sys === 'kicked') {
+              const reason =
+                typeof msg.reason === 'string' && msg.reason
+                  ? msg.reason
+                  : 'Bạn đã bị mời khỏi phòng.';
+              this.manualDisconnect = true;
+              this.clearSavedSession();
+              if (!settled) {
+                done({ ok: false, rejectedReason: reason });
+              }
+              this.disconnect({ notifyServer: false });
+              this.events.onPeerClosed('guest', reason, true);
+              return;
+            }
+            if (msg?.__sys === 'host_transferred') {
+              const newHostSeat = typeof msg.newHostSeat === 'number' ? msg.newHostSeat : 0;
+              const newHostName = typeof msg.newHostName === 'string' ? msg.newHostName : 'Chủ phòng mới';
+              const oldHostName = typeof msg.oldHostName === 'string' ? msg.oldHostName : undefined;
+              const youAreHost = Boolean(msg.youAreHost);
+              if (youAreHost) {
+                this.role = 'host';
+                if (this.roomCode) {
+                  this.saveActiveSession(this.roomCode, 'host', this.hostPassword);
+                }
+              }
+              if (this.currentRoom) {
+                this.currentRoom = { ...this.currentRoom, hostName: newHostName };
+              }
+              this.events.onHostTransferred?.(newHostSeat, newHostName, youAreHost, oldHostName);
+              return;
+            }
+            if (msg?.__sys === 'match_forfeit_win') {
+              if (this.peerGraceTimer !== null) {
+                window.clearTimeout(this.peerGraceTimer);
+                this.peerGraceTimer = null;
+              }
+              this.setHealth({
+                kind: 'healthy',
+                attempt: 0,
+                deadlineAtMs: null,
+                title: '',
+                detail: '',
+              });
+              this.events.onMatchForfeitWin?.({
+                winnerSeat: typeof msg.winnerSeat === 'number' ? msg.winnerSeat : 0,
+                winnerTeam: typeof msg.winnerTeam === 'number' ? msg.winnerTeam : undefined,
+                departedSeat: typeof msg.departedSeat === 'number' ? msg.departedSeat : -1,
+                departedName: typeof msg.departedName === 'string' ? msg.departedName : 'Đối thủ',
+                reason:
+                  typeof msg.reason === 'string' && msg.reason
+                    ? msg.reason
+                    : 'Đối thủ đã rời bàn — Bạn thắng!',
+              });
+              return;
+            }
             if (msg?.__sys === 'seat_left') {
               const seatIdx = typeof msg.seat === 'number' ? msg.seat : -1;
               const departedName = typeof msg.name === 'string' ? msg.name : 'Đối thủ';
               const activePlayers = typeof msg.activePlayers === 'number' ? msg.activePlayers : 2;
+              const reason = typeof msg.reason === 'string' ? msg.reason : undefined;
               if (this.peerGraceTimer !== null) {
                 window.clearTimeout(this.peerGraceTimer);
                 this.peerGraceTimer = null;
@@ -2348,7 +2453,7 @@ export class MultiplayerManager {
                   detail: '',
                 });
               }
-              this.events.onSeatLeft?.(seatIdx, departedName, activePlayers);
+              this.events.onSeatLeft?.(seatIdx, departedName, activePlayers, reason);
               return;
             }
             if (msg?.__sys === 'peer_reconnecting') {
@@ -2614,6 +2719,7 @@ export class MultiplayerManager {
       case 'shot_clock_extend':
       case 'guest_join':
       case 'guest_pick':
+      case 'lobby_cue':
         return true;
       default:
         return false;

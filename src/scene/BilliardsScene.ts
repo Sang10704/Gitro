@@ -1,3 +1,4 @@
+import { disposeStroke } from '../assets/StrokeInk';
 import { applyTableCloth } from '../assets/GitroTables';
 import { railTopY } from '../physics/TableDimensions';
 import { cueLine, type WorldCueLine } from './CueStroke';
@@ -794,6 +795,7 @@ export class BilliardsScene {
     if (this.aimCueMesh && this.currentAimCueId === normalized) return;
     const prevVisible = this.aimCueMesh ? this.aimCueMesh.visible : true;
     if (this.aimCueMesh) {
+      disposeStroke(this.aimCueMesh);
       this.aimCueGroup.remove(this.aimCueMesh);
     }
     const tpl = this.assets.cueTemplates?.[normalized] ?? this.assets.cueTemplate;
@@ -1270,12 +1272,13 @@ export class BilliardsScene {
     visible: boolean,
     cueBall: BallState | undefined,
     params: ShotParams,
-    pullbackDistance: number
+    pullbackDistance: number,
+    pull = 0, thrust = 0
   ) {
     if (this.aimCueMesh) this.aimCueMesh.visible = true;
     this.aimCueGroup.visible = visible && !!cueBall && !cueBall.pocketed;
     if (this.aimCueMesh && this.aimCueGroup.visible) {
-      updateCueEffects(this.aimCueMesh, this.currentAimCueId, performance.now());
+      updateCueEffects(this.aimCueMesh, this.currentAimCueId, performance.now(), false, pull, thrust);
     }
     this.aimLine = this.aimCueGroup.visible && cueBall ? cueLine(cueBall, params, pullbackDistance) : null;
     if (!this.aimLine) return;
@@ -1562,6 +1565,17 @@ export class BilliardsScene {
     this.camInitialized = false;
   }
 
+  private currentCameraZoom = 1.0;
+  private shakeTime = 0;
+  private shakeDuration = 0;
+  private shakeIntensity = 0;
+
+  triggerCameraShake(intensity = 0.018, duration = 0.26) {
+    this.shakeIntensity = Math.max(this.shakeIntensity, intensity);
+    this.shakeDuration = Math.max(this.shakeDuration, duration);
+    this.shakeTime = Math.max(this.shakeTime, duration);
+  }
+
   updateCamera(opts: {
     cameraMode: CameraMode;
     thirdPerson: boolean;
@@ -1574,6 +1588,7 @@ export class BilliardsScene {
     eyeHeight: number;
     anchorBallPos: { x: number; y: number; z: number };
     aimAngle: number;
+    cameraZoom?: number;
     elevationDeg: number;
     crouchedLow: boolean;
     peekUp: boolean;
@@ -1593,6 +1608,7 @@ export class BilliardsScene {
       eyeHeight,
       anchorBallPos,
       aimAngle,
+      cameraZoom = 1.0,
       elevationDeg,
       crouchedLow,
       peekUp,
@@ -1601,6 +1617,17 @@ export class BilliardsScene {
       time,
       dt,
     } = opts;
+
+    const targetZoom = Math.max(0.55, Math.min(1.55, cameraZoom));
+    this.currentCameraZoom += (targetZoom - this.currentCameraZoom) * (1 - Math.exp(-12 * dt));
+    const zoom = this.currentCameraZoom;
+
+    // Dolly Zoom perspective compensation: moving camera in slightly widens FOV, pulling out narrows slightly
+    const targetFov = Math.max(40, Math.min(62, 50 + (1 - zoom) * 14));
+    if (Math.abs(this.camera.fov - targetFov) > 0.02) {
+      this.camera.fov = targetFov;
+      this.camera.updateProjectionMatrix();
+    }
 
     this.overheadLampGroup.visible =
       this.activeMapDef.showOverheadLamp && !(placementTopView && cameraMode !== 'walk' && !isSimulating);
@@ -1630,7 +1657,7 @@ export class BilliardsScene {
 
       if (thirdPerson) {
         // Over-the-shoulder Third-Person follow behind walking/seated champion
-        const camBack = opts.seated ? 1.55 : 1.85;
+        const camBack = (opts.seated ? 1.55 : 1.85) * zoom;
         const cx = Math.max(-clampX, Math.min(clampX, walkPos.x - forwardX * camBack));
         const cz = Math.max(-clampZ, Math.min(clampZ, walkPos.z - forwardZ * camBack));
         this.camTargetPos.set(cx, (opts.seated ? 1.48 : 1.82) - walkPos.pitch * 0.45, cz);
@@ -1645,7 +1672,10 @@ export class BilliardsScene {
           !opts.seated && walkPos.speed > 0.08
             ? Math.sin(time * 8.5 * 2) * 0.016 * Math.min(1, walkPos.speed / 2.1)
             : 0;
-        this.camTargetPos.set(walkPos.x, standEye + bobY, walkPos.z);
+        const dollyOffset = (1 - zoom) * 0.42;
+        const fx = Math.max(-clampX, Math.min(clampX, walkPos.x + forwardX * dollyOffset));
+        const fz = Math.max(-clampZ, Math.min(clampZ, walkPos.z + forwardZ * dollyOffset));
+        this.camTargetPos.set(fx, standEye + bobY, fz);
         this.camTargetLook.set(
           walkPos.x + forwardX * 2.5,
           standEye + bobY + forwardY * 2.5,
@@ -1656,14 +1686,16 @@ export class BilliardsScene {
       const stand = computeStandingPosBehindCueBall(anchorBallPos, aimAngle, spec);
       if (isSimulating) {
         // Elevated clear shot-observation view from behind shooter's side so full table, ball paths & pockets are clear
-        const camX = Math.max(-clampX, Math.min(clampX, stand.x - dirX * (thirdPerson ? 1.35 : 0.95)));
-        const camZ = Math.max(-clampZ, Math.min(clampZ, stand.z - dirZ * (thirdPerson ? 1.35 : 0.95)));
-        this.camTargetPos.set(camX, thirdPerson ? 2.18 : 2.02, camZ);
+        const simDist = (thirdPerson ? 1.35 : 0.95) * zoom;
+        const camX = Math.max(-clampX, Math.min(clampX, stand.x - dirX * simDist));
+        const camZ = Math.max(-clampZ, Math.min(clampZ, stand.z - dirZ * simDist));
+        this.camTargetPos.set(camX, (thirdPerson ? 2.18 : 2.02) * (0.82 + zoom * 0.18), camZ);
         this.camTargetLook.set(0, spec.bedY + 0.03, 0);
       } else if (placementTopView) {
         // Clear elevated bird's-eye view safely below room ceiling & lamp fixture
         const focusX = behindHeadString ? spec.headStringX * 0.32 : 0;
-        this.camTargetPos.set(focusX, 2.26, 1.26);
+        const topZoom = Math.max(0.75, Math.min(1.22, zoom));
+        this.camTargetPos.set(focusX, 2.26 * topZoom, 1.26 * topZoom);
         this.camTargetLook.set(focusX, spec.bedY + 0.02, 0);
       } else if (thirdPerson) {
         // Third-Person over-shoulder aiming camera: rises smoothly as cue butt elevates for jump shots
@@ -1671,9 +1703,10 @@ export class BilliardsScene {
         const dragBoost = isDraggingCueBall ? 0.34 : 0;
         const rightX = -dirZ;
         const rightZ = dirX;
-        const camX = Math.max(-clampX, Math.min(clampX, stand.x - dirX * (1.38 + dragBoost * 0.65 - elevNorm * 0.22) + rightX * 0.34));
-        const camZ = Math.max(-clampZ, Math.min(clampZ, stand.z - dirZ * (1.38 + dragBoost * 0.65 - elevNorm * 0.22) + rightZ * 0.34));
-        this.camTargetPos.set(camX, (crouchedLow ? 1.36 : 1.56) + elevNorm * 0.38 + dragBoost, camZ);
+        const camBack = 1.38 * zoom + dragBoost * 0.65 - elevNorm * 0.22;
+        const camX = Math.max(-clampX, Math.min(clampX, stand.x - dirX * camBack + rightX * 0.34));
+        const camZ = Math.max(-clampZ, Math.min(clampZ, stand.z - dirZ * camBack + rightZ * 0.34));
+        this.camTargetPos.set(camX, (crouchedLow ? 1.36 : 1.56) + elevNorm * 0.38 + dragBoost + (zoom - 1) * 0.16, camZ);
         this.camTargetLook.set(
           anchorBallPos.x + dirX * (0.55 - elevNorm * 0.25),
           anchorBallPos.y + 0.06 - elevNorm * 0.03,
@@ -1684,9 +1717,9 @@ export class BilliardsScene {
         const elevNorm = Math.max(0, Math.min(1, (elevationDeg - 5) / 60));
         const elevBoost = Math.max(0, (elevationDeg - 5) * 0.0115);
         const dragBoost = isDraggingCueBall ? 0.34 : 0;
-        const baseBack = (crouchedLow ? 0.82 : peekUp ? 1.28 : 0.98) + (isDraggingCueBall ? 0.26 : 0);
+        const baseBack = ((crouchedLow ? 0.82 : peekUp ? 1.28 : 0.98) + (isDraggingCueBall ? 0.26 : 0)) * zoom;
         const backDist = baseBack * (1 - elevNorm * 0.26);
-        const heightOffset = (crouchedLow ? 0.14 : peekUp ? 0.62 : 0.24) + dragBoost;
+        const heightOffset = (crouchedLow ? 0.14 : peekUp ? 0.62 : 0.24) * (0.8 + zoom * 0.2) + dragBoost;
         const lookDist = (peekUp ? 1.2 : 0.85) * (1 - elevNorm * 0.52);
         this.camTargetPos.set(
           anchorBallPos.x - dirX * backDist,
@@ -1718,6 +1751,21 @@ export class BilliardsScene {
     }
     const currentLook = this.camera.userData.currentLook as THREE.Vector3;
     currentLook.lerp(this.camTargetLook, lerpAlpha);
+    if (this.shakeTime > 0) {
+      this.shakeTime = Math.max(0, this.shakeTime - dt);
+      const decay = this.shakeDuration > 0 ? this.shakeTime / this.shakeDuration : 0;
+      const amp = this.shakeIntensity * decay * decay;
+      const sx = Math.sin(time * 58) * amp;
+      const sy = Math.cos(time * 73) * amp * 0.7;
+      const sz = Math.sin(time * 47 + 1.3) * amp;
+      this.camera.position.x += sx;
+      this.camera.position.y += sy;
+      this.camera.position.z += sz;
+      if (this.shakeTime === 0) {
+        this.shakeIntensity = 0;
+        this.shakeDuration = 0;
+      }
+    }
     this.camera.lookAt(currentLook);
   }
 

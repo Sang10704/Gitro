@@ -52,13 +52,14 @@ body:has(.club[data-page="room"],.club[data-page="ranked-stage"],.club[data-page
 .club .event-corner-ribbon{position:absolute;top:14px;right:-28px;width:108px;padding:3px 0;transform:rotate(45deg);text-align:center;background:linear-gradient(113deg,#ffe1aa,#d5ac68);color:#17130b;border-top:1px solid #fff6df80;border-bottom:1px solid #9f793980;font-size:9.5px;font-weight:800;letter-spacing:.05em;line-height:1.2;font-variant-numeric:tabular-nums;box-shadow:0 2px 8px #0008;pointer-events:none;z-index:2}
 .club .event-corner-ribbon.is-claimed{background:#122726eb;color:#86efac;border-color:#34d3994d}
 .club .event-caption{position:absolute;left:10px;right:10px;bottom:9px;display:flex;flex-direction:column;gap:3px;text-shadow:0 2px 8px #000}
-.club .event-caption strong{font-size:13px;font-weight:700;line-height:1.22;color:#fff9ed;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.club .event-caption-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:nowrap;min-width:0}
+.club .event-caption strong{font-size:12.5px;font-weight:700;line-height:1.22;color:#fff9ed;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .club .event-caption small{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:#cbd8d5}
 .club .event-caption small>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.club .event-caption small>b{display:inline-flex;align-items:center;gap:3px;padding:2.5px 8.5px;border-radius:999px;background:var(--gold);color:#18140d;font-size:10.5px;font-weight:750;flex-shrink:0;text-shadow:none;box-shadow:0 2px 8px #0006}
-.club .event-caption small>b.is-verifying{background:#16292ef2;color:#fde68a;border:1px solid #f4d39559}
-.club .event-caption small>b.is-claimed{background:#0f2924eb;color:#86efac;border:1px solid #34d39959}
-.club .event-caption small>b svg{width:11px;height:11px}
+.club .event-caption-row>b,.club .event-caption small>b{display:inline-flex;align-items:center;gap:3px;padding:2.5px 8.5px;border-radius:999px;background:var(--gold);color:#18140d;font-size:10.5px;font-weight:750;flex-shrink:0;white-space:nowrap;text-shadow:none;box-shadow:0 2px 8px #0006}
+.club .event-caption-row>b.is-verifying,.club .event-caption small>b.is-verifying{background:#16292ef2;color:#fde68a;border:1px solid #f4d39559}
+.club .event-caption-row>b.is-claimed,.club .event-caption small>b.is-claimed{background:#0f2924eb;color:#86efac;border:1px solid #34d39959}
+.club .event-caption-row>b svg,.club .event-caption small>b svg{width:11px;height:11px}
 .club .discord-mark{width:19px;height:19px;display:block;flex-shrink:0}
 .club .auth-discord-link{margin:10px auto 0;display:flex;width:fit-content;align-items:center;gap:7px;padding:6px 13px;border-radius:999px;background:#071417cc;border:1px solid #ffffff1c;color:#c2d1ce;font-size:12px;font-weight:500;text-decoration:none;transition:border-color .15s ease,color .15s ease,background-color .15s ease}
 .club .auth-discord-link .discord-mark{width:14px;height:14px;color:#a5b4fc}
@@ -733,10 +734,12 @@ body:has(.club[data-page="room"],.club[data-page="ranked-stage"],.club[data-page
 .club .kit-cues .kit-sale{left:0;right:auto}
 .club .kit-cues .kit-item img{object-fit:contain;object-position:center;top:-9%}
 .club .kit-cues.kit-cloths .kit-item img{inset:10% 9% 26% 9%;width:82%;height:64%;object-fit:contain;object-position:center;transform-origin:50% 50%}
-.club .kit-cloth-note{margin:-6px 18px 0;max-width:440px;text-align:center;font-size:clamp(12px,1.45vh,14px);color:#c7d6d2;text-shadow:0 1px 8px #000}
+.club .kit-cloth-note{margin:0;max-width:420px;text-align:center;font-size:clamp(11.5px,1.35vh,13.5px);line-height:1.38;color:#c7d6d2;text-shadow:0 1px 8px #000}
 .club .kit-selection{
-  position:absolute;inset:auto 0 0 var(--split);height:var(--foot);
-  display:flex;flex-direction:column;align-items:center;gap:clamp(6px,1.7vh,20px);
+  position:absolute;inset:auto 0 0 var(--split);height:auto;min-height:var(--foot);
+  display:flex;flex-direction:column;align-items:center;justify-content:flex-end;
+  gap:clamp(6px,1.4vh,14px);
+  padding:8px 18px max(14px,2vh,env(safe-area-inset-bottom));
 }
 .club .kit-selection h3{margin:0;font:500 clamp(24px,min(3.1vw,4.8vh),58px)/1.25 'Noto Serif Variable',serif;text-shadow:0 2px 12px #000}
 .club .kit-current,.club .kit-selection .gold{min-width:clamp(180px,18vw,320px);min-height:clamp(42px,6vh,64px);padding:0 1em;justify-content:center}
@@ -751,7 +754,10 @@ body:has(.club[data-page="room"],.club[data-page="ranked-stage"],.club[data-page
 @media(orientation:landscape) and (max-height:560px){
   .club[data-page=wardrobe]{--bar:48px;--foot:78px;--gutter:4vw;--split:49%}
   .club .kit-library{padding:4px 0 10px;gap:8px}
-  .club .kit-tabs button,.club .kit-current,.club .kit-selection .gold{min-height:34px}
+  .club .kit-selection{padding:6px 14px max(10px,env(safe-area-inset-bottom));gap:5px}
+  .club .kit-selection h3{font-size:clamp(18px,4.4vh,25px);line-height:1.18}
+  .club .kit-cloth-note{font-size:11.5px;line-height:1.32}
+  .club .kit-tabs button,.club .kit-current,.club .kit-selection .gold{min-height:36px}
   .club .kit-check{font-size:12px}
   .club .kit-grid{grid-auto-rows:clamp(84px,29vh,150px)}
   .club .kit-cues{grid-auto-rows:max(76px,19vh)}
@@ -1100,4 +1106,425 @@ body:has(.club[data-page="room"],.club[data-page="ranked-stage"],.club[data-page
   .club .stage footer{font-size:13px}
   .club .stage-tools .rank-pill{font-size:10px}
   .club .stage :is(.seat-team-tag,.seat-host-tag){padding-inline:3px;margin-right:2px}
+}
+
+/* Waiting-room host Kick button */
+.seat-kick-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-left: 5px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(248, 113, 113, 0.38);
+  background: rgba(127, 29, 29, 0.48);
+  color: #fca5a5;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.seat-kick-btn:hover {
+  background: rgba(220, 38, 38, 0.78);
+  border-color: rgba(248, 113, 113, 0.8);
+  color: #ffffff;
+}
+.seat-kick-btn svg {
+  width: 11px;
+  height: 11px;
+}
+
+/* ── Pinned Headers & Inner-Only Scroll for All Sheets & Popups ───── */
+.club[data-page=profile] main,
+.club[data-page=settings] main,
+.club[data-page=setup] main,
+.club[data-page=online] main,
+.club[data-page=leaderboard] main,
+.club[data-page=admin] main {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden !important;
+  padding-bottom: max(12px, 2vh, env(safe-area-inset-bottom));
+}
+
+.club[data-page=profile] main > header,
+.club[data-page=settings] main > header,
+.club[data-page=setup] main > header {
+  flex: 0 0 auto;
+  position: relative;
+  z-index: 6;
+}
+
+.club[data-page=profile] main > .controls,
+.club[data-page=settings] main > .controls,
+.club[data-page=setup] main > .controls {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  margin-top: clamp(10px, 1.8vh, 20px);
+  padding: clamp(16px, 2.2vw, 24px);
+  gap: clamp(10px, 1.5vh, 16px);
+}
+
+@media (max-height: 540px) and (orientation: landscape) {
+  .club[data-page=profile] main > .controls,
+  .club[data-page=settings] main > .controls,
+  .club[data-page=setup] main > .controls {
+    margin-top: 8px;
+    padding: 14px 18px;
+    gap: 10px;
+  }
+}
+
+/* Popups (<dialog>): keep <header> (title + Close button) permanently pinned; scroll only .dialog-scroll */
+.club dialog {
+  overflow: hidden !important;
+  padding: 0;
+  max-height: 92dvh !important;
+}
+.club dialog[open]:not(:has(> #create + .cast)) {
+  display: flex;
+  flex-direction: column;
+}
+.club dialog > form.controls {
+  display: flex;
+  flex-direction: column;
+  max-height: 92dvh;
+  min-height: 0;
+  overflow: hidden;
+  padding: clamp(16px, 2.2vw, 24px);
+  gap: 12px;
+}
+.club dialog > form.controls > header {
+  flex: 0 0 auto;
+  position: relative;
+  z-index: 4;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--rule);
+}
+.club dialog > form.controls > .dialog-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 4px 6px 4px 2px;
+}
+.club dialog > form.controls > button.gold {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+.club dialog[open]:has(> #create + .cast) {
+  padding: clamp(16px, 2.2vw, 24px);
+}
+.club dialog[open]:has(> #create + .cast) > form.controls {
+  padding: 0;
+  max-height: calc(92dvh - 40px);
+}
+
+.club .cue-toggle {display:inline-flex;align-items:center;justify-content:center;gap:7px;border:1px solid #fff3;border-radius:7px;padding:0 12px;min-height:36px;background:#0b181be0;color:#d2ddda}
+.club .cue-toggle[aria-pressed=true]{color:var(--gold);border-color:#f4d19466}
+.club .cue-toggle svg{width:17px;height:17px}
+.club footer .cue-toggle{padding:0;min-width:36px}
+.club footer .cue-toggle span{display:none}
+@media(max-width:760px){.club .stage footer{gap:4px;flex-wrap:wrap}.club .stage footer small:empty{display:none}}
+
+/* ── Mailbox & Giftcode Popups + Admin Mail/Code Panel ────────────── */
+.club dialog:has(#mailbox-dialog),
+.club dialog:has(#giftcode-dialog) {
+  width: min(492px, 94vw);
+  max-width: 492px;
+}
+.club .mail-shell,
+.club .giftcode-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.club .mail-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--rule);
+}
+.club .mail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+.club .mail-row {
+  padding: 10px 2px;
+  border-bottom: 1px solid var(--rule);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.club .mail-row:last-child {
+  border-bottom: 0;
+}
+.club .mail-row.is-unread .mail-row-head strong {
+  color: var(--gold);
+}
+.club .mail-row-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+.club .mail-row-head strong {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: #fff9ed;
+}
+.club .mail-row-head small {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.club .mail-row-body {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #cbd8d5;
+  white-space: pre-wrap;
+}
+.club .mail-row-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
+.club .mail-sender {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.club .mail-sender b {
+  color: var(--gold);
+  font-weight: 650;
+}
+.club .mail-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.club .mail-claim-btn {
+  min-width: auto;
+  min-height: 30px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+.club .mail-claimed-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: #86efac;
+}
+.club .mail-claimed-tag svg {
+  width: 13px;
+  height: 13px;
+}
+.club .mail-del-btn {
+  min-height: 28px;
+  min-width: 28px;
+  padding: 0;
+  color: var(--muted);
+}
+.club .giftcode-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.club .giftcode-input {
+  width: 100% !important;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  text-align: center;
+  padding: 10px 14px;
+}
+.club .giftcode-ok {
+  margin: 0;
+  font-size: 12.5px;
+  color: #86efac;
+  text-align: center;
+}
+.club .admin-mail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 14px;
+}
+.club .admin-mail-block {
+  border-top: 1px solid var(--rule);
+  padding-top: 10px;
+}
+.club .admin-mail-block h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--gold);
+}
+.club .admin-mail-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.club .admin-mail-form label {
+  font-size: 12px;
+  color: #cbd8d5;
+}
+.club .admin-mail-form input {
+  width: 60%;
+  min-height: 36px;
+  font-size: 12.5px;
+}
+.club .admin-gc-list {
+  display: flex;
+  flex-direction: column;
+}
+.club .admin-gc-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 2px;
+  border-bottom: 1px solid var(--rule);
+}
+.club .admin-gc-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.club .admin-gc-meta strong {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 13px;
+  color: #fff9ed;
+}
+.club .admin-gc-meta span {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.club .admin-gc-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.club .front-foot .cue-toggle{position:fixed;bottom:max(12px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);pointer-events:auto;white-space:nowrap}
+.club .front-foot .cue-toggle:active{transform:translateX(-50%) scale(.97)}
+@media(max-width:900px){.club .front-foot .cue-toggle{left:55%;min-height:32px;padding-inline:8px}}
+
+/* Compact mobile landscape Home footer & Discord card fit (no bottom clip) */
+@media (max-height: 460px) and (orientation: landscape) {
+  .club[data-page=home] main {
+    padding-top: max(12px, env(safe-area-inset-top));
+    padding-bottom: max(10px, env(safe-area-inset-bottom));
+    overflow: hidden;
+  }
+  .club .front {
+    padding: 4px 0 8px 1.2vw;
+    min-height: calc(100dvh - 24px);
+    max-height: calc(100dvh - 24px);
+  }
+  .club .front-brand {
+    gap: 4px;
+  }
+  .club .front h1 {
+    font-size: clamp(32px, 9.2vh, 44px);
+  }
+  .club .front nav {
+    margin: 2px 0;
+    gap: 0;
+  }
+  .club .front nav button {
+    font-size: clamp(16px, 4.2vh, 21px);
+    min-height: 28px;
+    padding: 1px 2px;
+  }
+  .club .event-caption strong {
+    font-size: 11.5px;
+  }
+  .club .event-caption-row > b {
+    font-size: 10px;
+    padding: 2px 7px;
+  }
+}
+
+/* ── Clean Icon-Only Home Utility Buttons (Bạn bè, Hộp thư, Giftcode) ─ */
+.club .front-icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  min-height: 38px;
+  padding: 0;
+  border-radius: 999px;
+  background: #071417d9;
+  border: 1px solid #ffffff22;
+  color: #dbe7e4;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+.club .front-icon-btn:hover {
+  border-color: #f4d39580;
+  color: var(--gold);
+  background: #0b1c20eb;
+}
+.club .front-icon-btn svg {
+  width: 17px;
+  height: 17px;
+}
+.club .front-icon-btn .wchat-badge.is-friend-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  font-size: 10px;
+}
+.club .kit-header-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+.club .kit-header-right > .cue-toggle {
+  position: static !important;
+  transform: none !important;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: #071417cc;
+  border: 1px solid #ffffff22;
+  font-size: 12.5px;
+}
+@media (max-height: 460px) and (orientation: landscape) {
+  .club .front-icon-btn {
+    width: 33px;
+    height: 33px;
+    min-height: 33px;
+  }
+  .club .front-icon-btn svg {
+    width: 15px;
+    height: 15px;
+  }
 }

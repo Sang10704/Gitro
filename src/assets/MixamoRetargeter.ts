@@ -2,6 +2,7 @@ import { cueTravel, type WorldCueLine } from '../scene/CueStroke';
 import * as THREE from 'three';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import type { EmoteId } from '../types/game';
 
 export interface ActiveEmotePose {
@@ -13,6 +14,7 @@ export interface ActiveEmotePose {
 export interface MixamoManifest {
   champions: Record<string, string>;
   anims: Record<string, string>;
+  animsBundle?: string;
 }
 
 export type SharedAnimKey = 'idle' | 'walk' | 'aim' | 'shoot' | EmoteId;
@@ -693,12 +695,13 @@ export function loadMixamoManifest(): Promise<MixamoManifest> {
   if (mixamoManifestPromise) return mixamoManifestPromise;
   mixamoManifestPromise = (async () => {
     try {
-      const res = await fetch('./assets/mixamo-champions/manifest.json');
+      const res = await fetch('./assets/mixamo-champions/manifest.json', { cache: 'no-cache' });
       if (!res.ok) throw new Error(`manifest ${res.status}`);
       const data = await res.json();
       return {
         champions: data?.champions && typeof data.champions === 'object' ? data.champions : {},
         anims: data?.anims && typeof data.anims === 'object' ? data.anims : {},
+        animsBundle: typeof data?.animsBundle === 'string' && data.animsBundle ? data.animsBundle : undefined,
       };
     } catch {
       // Allow a retry on a later call if the first fetch failed transiently.
@@ -722,6 +725,7 @@ async function loadExternalSourceClip(url: string): Promise<LoadedSourceClip | n
       return null;
     }
     const gltfLoader = new GLTFLoader();
+    gltfLoader.setMeshoptDecoder(MeshoptDecoder);
     const gltf = await new Promise<{ scene: THREE.Group; animations: THREE.AnimationClip[] }>(
       (resolve, reject) => {
         gltfLoader.load(url, resolve, undefined, reject);
@@ -740,6 +744,7 @@ async function loadExternalSourceClip(url: string): Promise<LoadedSourceClip | n
 export async function loadMixamoAssets(): Promise<MixamoAssetData> {
   const manifest = await loadMixamoManifest();
   const gltfLoader = new GLTFLoader();
+  gltfLoader.setMeshoptDecoder(MeshoptDecoder);
   const xbotGltf = await new Promise<{ scene: THREE.Group; animations: THREE.AnimationClip[] }>(
     (resolve, reject) => {
       gltfLoader.load('./assets/mixamo/xbot_mixamo.glb', resolve, undefined, reject);
@@ -753,13 +758,34 @@ export async function loadMixamoAssets(): Promise<MixamoAssetData> {
 
   const billiards = buildBilliardsClipsOnXbot(xbotGltf.scene);
 
-  // Fast-boot: only block startup on core locomotion/aim clips (`idle`, `walk`, optional custom `aim`/`shoot`).
-  // The 6 heavy emote FBX files (~2.8 MB) stream non-blockingly in the background after the lobby opens.
+  // Fast-boot: load single compressed Meshopt animation bundle (`gitro_anims.glb`) if available.
+  const bundleClips = new Map<string, LoadedSourceClip>();
+  if (manifest.animsBundle) {
+    try {
+      const bGltf = await new Promise<{ scene: THREE.Group; animations: THREE.AnimationClip[] }>(
+        (resolve, reject) => {
+          gltfLoader.load(manifest.animsBundle!, resolve, undefined, reject);
+        }
+      );
+      for (const clip of bGltf.animations) {
+        bundleClips.set(clip.name.toLowerCase(), { sourceGroup: bGltf.scene, clip });
+      }
+    } catch (err) {
+      console.warn('[Mixamo] Failed to load animsBundle, falling back to individual clips:', err);
+    }
+  }
+
+  const resolveClip = (key: string): Promise<LoadedSourceClip | null> => {
+    const bundled = bundleClips.get(key.toLowerCase());
+    if (bundled) return Promise.resolve(bundled);
+    return manifest.anims[key] ? loadExternalSourceClip(manifest.anims[key]) : Promise.resolve(null);
+  };
+
   const [extIdle, extWalk, extAim, extShoot] = await Promise.all([
-    manifest.anims.idle ? loadExternalSourceClip(manifest.anims.idle) : Promise.resolve(null),
-    manifest.anims.walk ? loadExternalSourceClip(manifest.anims.walk) : Promise.resolve(null),
-    manifest.anims.aim ? loadExternalSourceClip(manifest.anims.aim) : Promise.resolve(null),
-    manifest.anims.shoot ? loadExternalSourceClip(manifest.anims.shoot) : Promise.resolve(null),
+    resolveClip('idle'),
+    resolveClip('walk'),
+    resolveClip('aim'),
+    resolveClip('shoot'),
   ]);
 
   const idle = extIdle || byName.get('idle') || { sourceGroup: xbotGltf.scene, clip: xbotGltf.animations[0] };
@@ -779,22 +805,22 @@ export async function loadMixamoAssets(): Promise<MixamoAssetData> {
       sadPose: byName.get('sad_pose'),
       aim: extAim || billiards.aim,
       shoot: extShoot || billiards.shoot,
-      laugh: byName.get('agree'),
-      clap: byName.get('agree'),
-      jump: byName.get('run'),
-      wave: byName.get('agree'),
-      flex: byName.get('agree'),
-      shrug: byName.get('headshake'),
+      laugh: bundleClips.get('laugh') || byName.get('agree'),
+      clap: bundleClips.get('clap') || byName.get('agree'),
+      jump: bundleClips.get('jump') || byName.get('run'),
+      wave: bundleClips.get('wave') || byName.get('agree'),
+      flex: bundleClips.get('flex') || byName.get('agree'),
+      shrug: bundleClips.get('shrug') || byName.get('headshake'),
     },
     bakedClipCache: new Map(),
     bakedClipSources: new Map(),
     hasCustomAimClip: Boolean(extAim),
   };
 
-  // Fetch independently of startup. Do not bake a temporary nod/run as the
-  // selected gesture or replace its action halfway through playback.
+  // Only stream individual FBX fallbacks for any emote missing from the bundle.
   const emoteKeys: EmoteId[] = ['laugh', 'clap', 'jump', 'wave', 'flex', 'shrug'];
   for (const key of emoteKeys) {
+    if (bundleClips.has(key)) continue;
     const url = manifest.anims[key];
     if (!url) continue;
     mixamoData.pendingEmotes.add(key);
@@ -1018,7 +1044,28 @@ const aimPoses = new WeakMap<THREE.Object3D, AimPose>();
 function curlFingers(
   hand: THREE.Object3D, bridge: boolean, remember: (bone: THREE.Object3D) => void, weight=1
 ) {
+  const isLeft = /left/i.test(hand.name);
   for (const finger of hand.children) {
+    if (/Thumb1$/i.test(finger.name)) {
+      if (!bridge) {
+        remember(finger);
+        const t1Q = new THREE.Quaternion().setFromEuler(
+          new THREE.Euler(0.55, 0, isLeft ? -0.42 : 0.42, 'XYZ')
+        );
+        if (weight === 1) finger.quaternion.copy(t1Q);
+        else finger.quaternion.slerp(t1Q, weight);
+        let tJoint: THREE.Object3D | undefined = finger.children[0];
+        for (const tAng of [0.52, 0.42]) {
+          if (!tJoint) break;
+          remember(tJoint);
+          const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), tAng);
+          if (weight === 1) tJoint.quaternion.copy(q);
+          else tJoint.quaternion.slerp(q, weight);
+          tJoint = tJoint.children[0];
+        }
+      }
+      continue;
+    }
     if (!/(Index|Middle|Ring|Pinky)1$/i.test(finger.name)) continue;
     let joint: THREE.Object3D | undefined = finger;
     for (const angle of !bridge ? [0.95, 1.18, 0.62] : [0.22, 0.23, 0.1]) {
@@ -1265,15 +1312,27 @@ function applySittingPose(
   root.updateWorldMatrix(true, true);
   root.getWorldQuaternion(_sitRootQ);
 
-  // Measure actual standing pelvis height so every champion sits flush ON TOP of the 0.44m cushion
+  // Measure actual hip-joint height (lHip/rHip) so thighs/glutes rest flush on the 0.44m cushion
+  // regardless of each character's Hips-to-UpLeg vertical offset.
   let targetDropY = -0.22;
-  const pelvis = bones.pelvis ?? bones.root;
-  if (pelvis) {
-    pelvis.getWorldPosition(_sitPelvisPos);
-    const standingPelvisY = _sitPelvisPos.y - root.position.y;
-    if (standingPelvisY > 0.45 && standingPelvisY < 1.25) {
-      // Cushion top (~0.42m) + pelvis-center-to-seat offset (~0.155m) = 0.575m
-      targetDropY = Math.min(-0.08, Math.max(isGentleman ? -0.5 : -0.32, (isGentleman ? 0.54 : 0.575) - standingPelvisY));
+  if (bones.lHip && bones.rHip) {
+    const pL = new THREE.Vector3();
+    const pR = new THREE.Vector3();
+    bones.lHip.getWorldPosition(pL);
+    bones.rHip.getWorldPosition(pR);
+    const standingHipY = 0.5 * (pL.y + pR.y) - root.position.y;
+    if (standingHipY > 0.45 && standingHipY < 1.25) {
+      const targetHipY = isGentleman ? 0.474 : 0.495;
+      targetDropY = Math.min(-0.08, Math.max(-0.55, targetHipY - standingHipY));
+    }
+  } else {
+    const pelvis = bones.pelvis ?? bones.root;
+    if (pelvis) {
+      pelvis.getWorldPosition(_sitPelvisPos);
+      const standingPelvisY = _sitPelvisPos.y - root.position.y;
+      if (standingPelvisY > 0.45 && standingPelvisY < 1.25) {
+        targetDropY = Math.min(-0.08, Math.max(-0.55, (isGentleman ? 0.54 : 0.575) - standingPelvisY));
+      }
     }
   }
 
@@ -1298,6 +1357,57 @@ function applySittingPose(
  * Updates a Mixamo-rigged champion via native THREE.AnimationMixer + world-baked clips.
  * Advances cross-fade blending even when scrubbing the billiards `aim` clip (`timeScale = 0, paused = false`).
  */
+function flareIdleArmOutward(
+  root: THREE.Group,
+  clavicle: THREE.Object3D | undefined,
+  upperArm: THREE.Object3D | undefined,
+  hand: THREE.Object3D | undefined,
+  degTotal: number,
+  remember: (bone: THREE.Object3D) => void
+) {
+  if (!upperArm || !hand || degTotal === 0) return;
+  root.updateMatrixWorld(true);
+  const rootQ = root.getWorldQuaternion(new THREE.Quaternion());
+  const upWorld = new THREE.Vector3(0, 1, 0).applyQuaternion(rootQ).normalize();
+  const rootPos = root.getWorldPosition(new THREE.Vector3());
+  const shPos = upperArm.getWorldPosition(new THREE.Vector3());
+  const hdPos = hand.getWorldPosition(new THREE.Vector3());
+  const armDir = hdPos.sub(shPos);
+  if (armDir.lengthSq() < 1e-6) return;
+  armDir.normalize();
+  // Only adjust arms that are hanging downward.
+  if (armDir.dot(upWorld) > -0.55) return;
+
+  const outDir = shPos.sub(rootPos);
+  outDir.addScaledVector(upWorld, -outDir.dot(upWorld));
+  if (outDir.lengthSq() < 1e-6) return;
+  outDir.normalize();
+
+  const swingAxisWorld = new THREE.Vector3().crossVectors(outDir, upWorld);
+  if (swingAxisWorld.lengthSq() < 1e-6) return;
+  swingAxisWorld.normalize();
+
+  const totalRad = THREE.MathUtils.degToRad(degTotal);
+  const rotateWorld = (bone: THREE.Object3D, rad: number) => {
+    remember(bone);
+    const parentQ = bone.parent
+      ? bone.parent.getWorldQuaternion(new THREE.Quaternion())
+      : new THREE.Quaternion();
+    const worldQ = bone.getWorldQuaternion(new THREE.Quaternion());
+    const deltaQ = new THREE.Quaternion().setFromAxisAngle(swingAxisWorld, rad);
+    bone.quaternion.copy(parentQ.invert().multiply(deltaQ.multiply(worldQ)));
+    bone.updateWorldMatrix(true, true);
+  };
+
+  // Scapulohumeral rhythm: 22% clavicle + 78% upper arm keeps the deltoid round with no crease.
+  if (clavicle) {
+    rotateWorld(clavicle, totalRad * 0.22);
+    rotateWorld(upperArm, totalRad * 0.78);
+  } else {
+    rotateWorld(upperArm, totalRad);
+  }
+}
+
 export function updateNativeMixamoRig(opts: {
   root: THREE.Group;
   modelHolder: THREE.Group;
@@ -1306,6 +1416,7 @@ export function updateNativeMixamoRig(opts: {
   armMetrics: ArmMetrics;
   restFrames: Map<THREE.Object3D, BoneRestFrame>;
   wardrobe?: boolean;
+  showCue?: boolean;
   matchCarry?: MatchCarry;
   mode: 'idle' | 'walk' | 'aim' | 'sit';
   walkSpeed: number;
@@ -1408,20 +1519,30 @@ export function updateNativeMixamoRig(opts: {
       aimPoses.delete(root);
     }
     if (mode === 'sit') {
-      applySittingPose(root, modelHolder, bones, anim.championId === 'gentleman' || anim.championId === 'banhkha' || anim.championId === 'male' || anim.championId === 'female');
+      applySittingPose(root, modelHolder, bones, true);
       return null;
     }
     if (mode !== 'aim') {
-      if (bones.rHand && !emote && !aimPoses.has(root)) {
+      if (!emote && !aimPoses.has(root)) {
         const base = carry ?? new Map<THREE.Object3D, THREE.Quaternion>();
         carryPoses.set(root, base);
         const remember = (bone: THREE.Object3D) => {
-          const original = base.get(bone) ?? new THREE.Quaternion();
-          base.set(bone, original.copy(bone.quaternion));
+          if (!base.has(bone)) base.set(bone, bone.quaternion.clone());
         };
-        if(opts.matchCarry) holdMatchCue(root,bones,opts.armMetrics,opts.matchCarry,remember);
-        else if (opts.wardrobe) holdWardrobeCue(root, bones, opts.armMetrics, remember);
-        curlFingers(bones.rHand, false, remember);
+        if (bones.rHand) {
+          if (opts.matchCarry) holdMatchCue(root, bones, opts.armMetrics, opts.matchCarry, remember);
+          else if (opts.wardrobe) holdWardrobeCue(root, bones, opts.armMetrics, remember);
+          curlFingers(bones.rHand, false, remember);
+        }
+        const flareDeg = mode === 'idle' ? 9.5 : 5.0;
+        const leftBusy = Boolean(opts.matchCarry && opts.matchCarry.across > 0.2);
+        const rightBusy = Boolean(opts.matchCarry || opts.wardrobe || opts.showCue);
+        if (!leftBusy) {
+          flareIdleArmOutward(root, bones.lClavicle, bones.lShoulder, bones.lHand, flareDeg, remember);
+        }
+        if (!rightBusy) {
+          flareIdleArmOutward(root, bones.rClavicle, bones.rShoulder, bones.rHand, flareDeg, remember);
+        }
       }
       return null;
     }

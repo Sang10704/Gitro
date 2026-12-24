@@ -4,7 +4,7 @@ export type AIDifficulty = 'easy' | 'medium' | 'pro';
 export type AssistLevel = 'full' | 'short' | 'realistic';
 export type StrokeStyle = 'pullRelease' | 'realStroke';
 export type CameraMode = 'walk' | 'aim';
-export type ChampionId = 'male' | 'female' | 'gentleman' | 'banhkha';
+export type ChampionId = 'redflame' | 'streetman';
 export type CueId =
   | 'classic'
   | 'carbon'
@@ -527,68 +527,34 @@ export interface ChampionInfo {
 }
 
 export const CHAMPIONS: Record<ChampionId, ChampionInfo> = {
-  male: {
-    id: 'male',
-    name: 'Cơ Thủ Nam',
+  redflame: {
+    id: 'redflame',
+    name: 'Tử Quang',
     title: 'Cơ thủ',
     region: 'Việt Nam',
-    accentColor: '#38bdf8',
-    badgeText: 'Cơ Thủ Nam',
+    accentColor: '#e11d48',
+    badgeText: 'Tử Quang',
     tagline: '',
     heightMeters: 1.56,
     eyeHeight: 1.42,
-    modelPath: './assets/mixamo-champions/base_male.glb',
+    modelPath: './assets/mixamo-champions/redflame.glb?v=4',
     cueHandOffset: { x: 0.22, y: 0.86, z: 0.20 },
     scaleFactor: 1,
     facingYawOffset: Math.PI,
     hasSkeleton: true,
     isNativeMixamo: true,
   },
-  female: {
-    id: 'female',
-    name: 'Cơ Thủ Nữ',
+  streetman: {
+    id: 'streetman',
+    name: 'Phố Thị',
     title: 'Cơ thủ',
     region: 'Việt Nam',
-    accentColor: '#f472b6',
-    badgeText: 'Cơ Thủ Nữ',
-    tagline: '',
-    heightMeters: 1.50,
-    eyeHeight: 1.36,
-    modelPath: './assets/mixamo-champions/base_female.glb',
-    cueHandOffset: { x: 0.21, y: 0.84, z: 0.20 },
-    scaleFactor: 1,
-    facingYawOffset: Math.PI,
-    hasSkeleton: true,
-    isNativeMixamo: true,
-  },
-  gentleman: {
-    id: 'gentleman',
-    name: 'Công Tử',
-    title: 'Cơ thủ',
-    region: 'Việt Nam',
-    accentColor: '#bf4658',
-    badgeText: 'Công Tử',
+    accentColor: '#94a3b8',
+    badgeText: 'Phố Thị',
     tagline: '',
     heightMeters: 1.56,
     eyeHeight: 1.42,
-    modelPath: './assets/mixamo-champions/gentleman.glb?v=3',
-    cueHandOffset: { x: 0.22, y: 0.86, z: 0.20 },
-    scaleFactor: 1,
-    facingYawOffset: Math.PI,
-    hasSkeleton: true,
-    isNativeMixamo: true,
-  },
-  banhkha: {
-    id: 'banhkha',
-    name: 'Bánh Khả',
-    title: 'Cơ thủ',
-    region: 'Việt Nam',
-    accentColor: '#88afce',
-    badgeText: 'Bánh Khả',
-    tagline: '',
-    heightMeters: 1.56,
-    eyeHeight: 1.42,
-    modelPath: './assets/mixamo-champions/banhkha.glb?v=3',
+    modelPath: './assets/mixamo-champions/streetman.glb?v=4',
     cueHandOffset: { x: 0.22, y: 0.86, z: 0.20 },
     scaleFactor: 1,
     facingYawOffset: Math.PI,

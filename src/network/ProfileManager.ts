@@ -469,8 +469,9 @@ function writeStorage(key: string, val: string) {
   }
 }
 
-function validChampion(raw: unknown, fallback: ChampionId = 'male'): ChampionId {
-  const s = String(raw ?? '').trim().toLowerCase() as ChampionId;
+function validChampion(raw: unknown, fallback: ChampionId = 'redflame'): ChampionId {
+  const mapped = String(raw ?? '').trim().toLowerCase();
+  const s = (mapped === 'banhkha' ? 'streetman' : mapped) as ChampionId;
   return s in CHAMPIONS ? s : fallback;
 }
 
@@ -478,7 +479,8 @@ function sanitizeUnlockedList(raw: unknown, selected: ChampionId): ChampionId[] 
   const out = new Set<ChampionId>(FREE_CHAMPIONS);
   if (Array.isArray(raw)) {
     for (const item of raw) {
-      const id = String(item ?? '').trim().toLowerCase() as ChampionId;
+      const mapped = String(item ?? '').trim().toLowerCase();
+      const id = (mapped === 'banhkha' ? 'streetman' : mapped) as ChampionId;
       if (id in CHAMPIONS) out.add(id);
     }
   }
@@ -601,7 +603,7 @@ function buildInitialCachedProfile(): { user: UserProfile; authenticated: boolea
       email: '',
       displayName: (readStorage(NICK_KEY) || 'Cơ thủ').slice(0, 22),
       avatarUrl: '',
-      selectedChampion: validChampion(readStorage(CHAMP_KEY), 'male'),
+      selectedChampion: validChampion(readStorage(CHAMP_KEY), 'redflame'),
       selectedCue: validCue(readStorage(CUE_KEY), 'classic'),
       selectedCloth: DEFAULT_CLOTH_ID,
       authProvider: 'guest',
@@ -739,7 +741,7 @@ export class ProfileManager {
         if(u.selectedCue===id)u.selectedCue='classic';
       }else if(kind==='champion'){
         u.unlockedChampions=u.unlockedChampions.filter(v=>v!==id);
-        if(u.selectedChampion===id)u.selectedChampion='male';
+        if(u.selectedChampion===id)u.selectedChampion='redflame';
       }else if(kind==='cloth'){
         u.unlockedCloths=u.unlockedCloths.filter(v=>v!==id);
         if(u.selectedCloth===id)u.selectedCloth='navy';
@@ -868,7 +870,7 @@ export class ProfileManager {
       email: '',
       displayName: (readStorage(NICK_KEY) || 'Cơ thủ').slice(0, 22),
       avatarUrl: '',
-      selectedChampion: validChampion(readStorage(CHAMP_KEY), 'male'),
+      selectedChampion: validChampion(readStorage(CHAMP_KEY), 'redflame'),
       selectedCue: validCue(readStorage(CUE_KEY), 'classic'),
       selectedCloth: DEFAULT_CLOTH_ID,
       authProvider: 'guest',
@@ -1107,7 +1109,7 @@ export class ProfileManager {
           username: params.username.trim().toLowerCase(),
           displayName: params.displayName.trim(),
           password: params.password,
-          selectedChampion: params.selectedChampion || this.user.selectedChampion || 'male',
+          selectedChampion: params.selectedChampion || this.user.selectedChampion || 'redflame',
           challengeToken: chData.challengeToken,
           challengeNonce,
           ...(pendingRef ? { referredBy: pendingRef } : {}),

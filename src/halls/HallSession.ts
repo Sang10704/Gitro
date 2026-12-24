@@ -28,6 +28,7 @@ import {
   AssetLoader,
   poseChampionAvatar,
   setChampionRigCue,
+  setChampionRigLod,
   type ChampionRig,
   type LoadedGameAssets,
 } from '../assets/AssetLoader';
@@ -74,7 +75,7 @@ import { halls, move, type Hall, type Point, type Rack } from './layout';
 import './tour.css';
 import { getDeviceTier } from '../perf/DeviceTier';
 import { getLocale, setLocale, t } from '../i18n';
-import { graphicsPixelRatio, loadGraphicsSettings } from '../perf/GraphicsSettings';
+import { graphicsPixelRatio, loadGraphicsSettings, onGraphicsSettingsChange, type GraphicsSettings } from '../perf/GraphicsSettings';
 
 export interface HallAudioControls {
   getBgmVolume: () => number;
@@ -724,12 +725,23 @@ export class HallSession {
     const equipBtn = closetEl.querySelector<HTMLButtonElement>('.ht-equip')!;
 
     const deviceTier = getDeviceTier();
-    const gfx = loadGraphicsSettings();
+    let gfx: GraphicsSettings = loadGraphicsSettings();
+    let hallQualityScale = 1.0;
+    let hallFrameDtAccum = 0;
+    let hallFrameCount = 0;
+    let hallQualityCooldown = 0;
+    const camForward = new T.Vector3();
+    const toRem = new T.Vector3();
     const renderer = new T.WebGLRenderer({
       antialias: gfx.antialias,
       powerPreference: gfx.preset === 'low' || deviceTier.lowEnd ? 'default' : 'high-performance',
     });
     const aaPass = TableBloom.create(renderer, gfx.preset === 'ultra', gfx.antialias, false);
+    const unsubGfx = onGraphicsSettingsChange((next) => {
+      gfx = next;
+      hallQualityScale = 1.0;
+      resize();
+    });
     renderer.toneMapping = T.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.05;
     const canvas = renderer.domElement;
@@ -780,6 +792,7 @@ export class HallSession {
     let calloutHideTimer: number | null = null;
     let comboHideTimer: number | null = null;
     let chalkSpinHideTimer: number | null = null;
+    let chatFocusTimer: number | null = null;
     let lastOverlayCloseAt = 0;
     let isDraggingCueBall = false;
     let placeGrabOffsetX = 0;
@@ -967,28 +980,31 @@ export class HallSession {
       );
     }
 
-    function shouldCaptureTablePointer(): boolean {
+    function shouldCapturePointer(): boolean {
       if (!isDesktop || cursorUnlocked) return false;
-      if (!tablePlay?.isSeated()) return false;
       if (isOverlayBlockingCamera()) return false;
-      if (tablePlay.aimMode && tablePlay.matchState?.ballInHand && tablePlay.canLocalShoot()) return false;
+      if (tablePlay?.isSeated() && tablePlay.aimMode && tablePlay.matchState?.ballInHand && tablePlay.canLocalShoot()) {
+        return false;
+      }
       return true;
     }
 
     function syncCanvasCursorStyle() {
-      if (shouldCaptureTablePointer()) {
+      if (document.pointerLockElement === canvas) {
         canvas.style.cursor = 'none';
+      } else if (shouldCapturePointer()) {
+        canvas.style.cursor = 'crosshair';
       } else {
         canvas.style.cursor = 'grab';
       }
     }
 
     function requestCameraPointerLock() {
-      if (!isDesktop || isOverlayBlockingCamera()) return;
-      if (tablePlay?.isSeated() && (cursorUnlocked || (tablePlay.aimMode && tablePlay.matchState?.ballInHand && tablePlay.canLocalShoot()))) {
+      if (!shouldCapturePointer()) {
         syncCanvasCursorStyle();
         return;
       }
+      (document.activeElement as HTMLElement | null)?.blur?.();
       syncCanvasCursorStyle();
       if (document.pointerLockElement === canvas) return;
       try {
@@ -1012,16 +1028,10 @@ export class HallSession {
     }
 
     function syncPointerLockState() {
-      if (tablePlay?.isSeated()) {
-        if (shouldCaptureTablePointer()) {
-          syncCanvasCursorStyle();
-        } else {
-          exitPointerLock();
-        }
-      } else if (isOverlayBlockingCamera()) {
-        exitPointerLock();
-      } else {
+      if (shouldCapturePointer()) {
         syncCanvasCursorStyle();
+      } else {
+        exitPointerLock();
       }
     }
 
@@ -1033,6 +1043,7 @@ export class HallSession {
           tablePlay?.cancelCharge();
           syncPowerVisual();
         }
+        lookId = -1;
         exitPointerLock();
       } else if (fromUserGesture) {
         requestCameraPointerLock();
@@ -1218,8 +1229,8 @@ export class HallSession {
       }
 
       pcHintsEl.innerHTML = `
+        <div class="hud-pc-hint-row"><kbd>C</kbd><span>${cursorUnlocked ? 'Ẩn chuột · Xoay camera' : 'Hiện chuột · Click HUD'}</span></div>
         <div class="hud-pc-hint-row"><kbd>WASD</kbd><span>Đi lại trong sảnh</span></div>
-        <div class="hud-pc-hint-row"><kbd>Kéo</kbd><span>Xoay góc nhìn</span></div>
         <div class="hud-pc-hint-row"><kbd>E</kbd><span>Tương tác / Ngồi ghế</span></div>
         <div class="hud-pc-hint-row"><kbd>V</kbd><span>Đổi góc nhìn 1 / 3</span></div>
         <div class="hud-pc-hint-row"><kbd>F1–F5</kbd><span>Biểu cảm / Flex</span></div>
@@ -1370,7 +1381,9 @@ export class HallSession {
         syncAudioSettingsUi();
       } else {
         lastOverlayCloseAt = performance.now();
+        (document.activeElement as HTMLElement | null)?.blur?.();
         syncPointerLockState();
+        if (shouldCapturePointer()) requestCameraPointerLock();
       }
       syncPlayHud();
     }
@@ -1399,6 +1412,10 @@ export class HallSession {
     }
 
     function setChatOpen(open: boolean) {
+      if (chatFocusTimer !== null) {
+        window.clearTimeout(chatFocusTimer);
+        chatFocusTimer = null;
+      }
       chatOpen = open;
       chatSection.hidden = !open;
       chatBtn.setAttribute('aria-pressed', String(open));
@@ -1408,12 +1425,17 @@ export class HallSession {
         renderChatLog();
         clearAllInputs();
         exitPointerLock();
-        setTimeout(() => chatInput.focus(), 20);
+        chatFocusTimer = window.setTimeout(() => {
+          chatFocusTimer = null;
+          if (chatOpen && !disposed) chatInput.focus();
+        }, 20);
       } else {
         lastOverlayCloseAt = performance.now();
         chatInput.blur();
+        (document.activeElement as HTMLElement | null)?.blur?.();
         window.scrollTo(0, 0);
         syncPointerLockState();
+        if (shouldCapturePointer()) requestCameraPointerLock();
       }
       syncPlayHud();
     }
@@ -1728,6 +1750,7 @@ export class HallSession {
       (document.activeElement as HTMLElement | null)?.blur?.();
       syncPcHints();
       syncPointerLockState();
+      if (shouldCapturePointer()) requestCameraPointerLock();
     }
 
     async function ensureLocalRig() {
@@ -1808,7 +1831,8 @@ export class HallSession {
           bubbleUntil: 0,
         };
         remotes.set(info.cid, rem);
-        const champId = info.champion in CHAMPIONS ? info.champion : 'male';
+        const rawChampId = info.champion === ('banhkha' as string) ? 'streetman' : info.champion;
+        const champId = rawChampId in CHAMPIONS ? (rawChampId as ChampionId) : 'redflame';
         const cueId = normalizeCueId(info.cue);
         const loadTask = assets.championTemplates.has(champId)
           ? Promise.resolve()
@@ -2418,8 +2442,10 @@ export class HallSession {
       closetEl.hidden = true;
       camera.clearViewOffset();
       lastOverlayCloseAt = performance.now();
+      (document.activeElement as HTMLElement | null)?.blur?.();
       syncPcHints();
       syncPointerLockState();
+      if (shouldCapturePointer()) requestCameraPointerLock();
     }
 
     function openRack(rack: Rack) {
@@ -2539,9 +2565,32 @@ export class HallSession {
         lastFrameAt = now;
         return;
       }
-      const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameAt) / 1000));
+      const rawDt = (now - lastFrameAt) / 1000;
+      const dt = Math.min(0.05, Math.max(0.001, rawDt));
       lastFrameAt = now;
       simTime += dt;
+      if (gfx.adaptiveQuality && rawDt > 0 && rawDt < 0.25) {
+        hallQualityCooldown = Math.max(0, hallQualityCooldown - rawDt);
+        hallFrameDtAccum += rawDt;
+        hallFrameCount += 1;
+        if (hallFrameCount >= 36 && hallQualityCooldown <= 0) {
+          const avgDt = hallFrameDtAccum / hallFrameCount;
+          hallFrameDtAccum = 0;
+          hallFrameCount = 0;
+          const downDt = deviceTier.lowEnd || deviceTier.mobile ? 1 / 25 : 1 / 38;
+          const upDt = deviceTier.lowEnd || deviceTier.mobile ? 1 / 29 : 1 / 50;
+          const minScale = gfx.preset === 'high' ? 0.78 : !gfx.antialias ? 0.65 : 0.7;
+          if (avgDt > downDt && hallQualityScale > minScale) {
+            hallQualityScale = Math.max(minScale, Number((hallQualityScale - 0.08).toFixed(2)));
+            resize();
+            hallQualityCooldown = 3.0;
+          } else if (avgDt < upDt && hallQualityScale < 1.0) {
+            hallQualityScale = Math.min(1.0, Number((hallQualityScale + 0.06).toFixed(2)));
+            resize();
+            hallQualityCooldown = 4.0;
+          }
+        }
+      }
 
       // Update active in-hall 240Hz physics, cue stick visuals & rail chalk spin
       tablePlay?.update(dt);
@@ -2947,13 +2996,17 @@ export class HallSession {
         const rz = remChair ? remChair.z : rem.curZ;
         const ryaw = remChair ? (remChair.kind === 'stool' ? rem.curYaw : remChair.yaw) : rem.curYaw;
         const distToCam = Math.hypot(rx - camera.position.x, rz - camera.position.z);
+        camera.getWorldDirection(camForward);
+        toRem.set(rx - camera.position.x, 0, rz - camera.position.z);
+        const behindCam = distToCam > 2.5 && toRem.normalize().dot(camForward) < -0.25;
 
         if (rem.rig) {
           rem.rig.root.position.set(rx, ry, rz);
           rem.rig.root.rotation.y = ryaw;
+          setChampionRigLod(rem.rig, distToCam >= 6.5 && !isRemAiming);
           rem.lodAccum += dt;
           // Never throttle aiming/strike/emote animations with distance LOD
-          const lodStep = isRemAiming || rem.emote !== null || distToCam < 6.0 ? 0 : 0.05;
+          const lodStep = isRemAiming || rem.emote !== null ? 0 : behindCam ? 0.25 : distToCam < 6.0 ? 0 : 0.05;
           if (rem.lodAccum >= lodStep) {
             const animDt = rem.lodAccum;
             rem.lodAccum = 0;
@@ -3360,6 +3413,7 @@ export class HallSession {
         if (locked) {
           intentionalPointerUnlock = false;
           syncCanvasCursorStyle();
+          syncPcHints();
           return;
         }
         if (lockedMouseCharging) {
@@ -3367,22 +3421,29 @@ export class HallSession {
           tablePlay?.cancelCharge();
           syncPowerVisual();
         }
-        clearAllInputs();
+        lookId = -1;
         const wasIntentional = intentionalPointerUnlock;
         intentionalPointerUnlock = false;
+        if (!wasIntentional) {
+          clearAllInputs();
+        }
         if (
           !wasIntentional &&
           isDesktop &&
           !cursorUnlocked &&
           !document.hidden &&
-          tablePlay?.isSeated() &&
           !isOverlayBlockingCamera()
         ) {
           lastPointerLockEscAt = performance.now();
-          setSettingsOpen(true);
+          if (tablePlay?.isSeated()) {
+            setSettingsOpen(true);
+            return;
+          }
+          setCursorUnlocked(true, false);
           return;
         }
         syncCanvasCursorStyle();
+        syncPcHints();
       },
       sigOpts
     );
@@ -3432,14 +3493,41 @@ export class HallSession {
       onExit();
     }
 
+    function normalizeMoveCode(e: KeyboardEvent): string | null {
+      if (/^(Key[WASD]|Arrow(Left|Right|Up|Down)|ShiftLeft|ShiftRight)$/.test(e.code)) {
+        return e.code;
+      }
+      const k = e.key.toLowerCase();
+      if (k === 'w') return 'KeyW';
+      if (k === 'a') return 'KeyA';
+      if (k === 's') return 'KeyS';
+      if (k === 'd') return 'KeyD';
+      if (k === 'arrowup') return 'ArrowUp';
+      if (k === 'arrowdown') return 'ArrowDown';
+      if (k === 'arrowleft') return 'ArrowLeft';
+      if (k === 'arrowright') return 'ArrowRight';
+      if (k === 'shift') return 'ShiftLeft';
+      return null;
+    }
+
+    const keyOpts = { capture: true, signal: abort.signal };
+
     window.addEventListener(
       'keydown',
       (e) => {
         if (disposed) return;
-        const target = e.target;
-        const inTextField =
-          target instanceof HTMLTextAreaElement ||
-          (target instanceof HTMLInputElement && target.type !== 'range');
+        const targetEl = e.target instanceof HTMLElement ? e.target : null;
+        const inHallTextField = Boolean(
+          targetEl &&
+            root.contains(targetEl) &&
+            !targetEl.closest('[hidden]') &&
+            (targetEl instanceof HTMLTextAreaElement ||
+              (targetEl instanceof HTMLInputElement && targetEl.type !== 'range' && targetEl.type !== 'checkbox') ||
+              targetEl instanceof HTMLSelectElement)
+        );
+        if (!chatOpen && targetEl && !root.contains(targetEl) && (targetEl instanceof HTMLInputElement || targetEl instanceof HTMLTextAreaElement)) {
+          targetEl.blur();
+        }
         e.stopPropagation();
 
         if (e.code === 'Escape') {
@@ -3450,7 +3538,7 @@ export class HallSession {
           }
           return;
         }
-        if (chatOpen || inTextField) return;
+        if (chatOpen || inHallTextField) return;
 
         if (e.code === 'Enter' && !e.repeat && !isOverlayBlockingCamera()) {
           e.preventDefault();
@@ -3480,11 +3568,11 @@ export class HallSession {
           return;
         }
 
-        if (e.code === 'KeyC' && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        if ((e.code === 'KeyC' || fk === 'c') && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
           e.preventDefault();
           if (tablePlay?.isSeated() && tablePlay.aimMode && tablePlay.matchState?.ballInHand && tablePlay.canLocalShoot()) {
             tablePlay.confirmBallInHand();
-          } else if (isDesktop && tablePlay?.isSeated()) {
+          } else if (isDesktop) {
             setCursorUnlocked(!cursorUnlocked, true);
           }
           return;
@@ -3533,20 +3621,24 @@ export class HallSession {
           return;
         }
 
-        if (/^(Key[WASD]|Arrow(Left|Right|Up|Down)|ShiftLeft|ShiftRight)$/.test(e.code)) {
-          if (!e.ctrlKey && !e.altKey && !e.metaKey) {
-            if (!e.code.startsWith('Shift')) e.preventDefault();
-            keys.add(e.code);
-          }
+        const moveCode = normalizeMoveCode(e);
+        if (moveCode && !e.ctrlKey && !e.altKey && !e.metaKey) {
+          if (!moveCode.startsWith('Shift')) e.preventDefault();
+          keys.add(moveCode);
         }
       },
-      sigOpts
+      keyOpts
     );
 
     window.addEventListener(
       'keyup',
       (e) => {
         keys.delete(e.code);
+        const moveCode = normalizeMoveCode(e);
+        if (moveCode) keys.delete(moveCode);
+        if (e.key === 'Meta') {
+          keys.clear();
+        }
         if (e.code === 'KeyQ' && tablePlay) {
           tablePlay.peekUp = false;
         }
@@ -3555,7 +3647,7 @@ export class HallSession {
           syncPowerVisual();
         }
       },
-      sigOpts
+      keyOpts
     );
 
     window.addEventListener(
@@ -3607,17 +3699,22 @@ export class HallSession {
           }
         }
 
-        // On PC when seated & pointer-locked: holding LMB in aim mode charges & shoots directly!
-        if (
-          isDesktop &&
-          tablePlay?.isSeated() &&
-          !cursorUnlocked &&
-          !(tablePlay.aimMode && tablePlay.matchState?.ballInHand && tablePlay.canLocalShoot())
-        ) {
-          requestCameraPointerLock();
+        if (e.pointerType === 'mouse' && !isDesktop && !/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '')) {
+          isDesktop = true;
+          syncPlayHud();
+        }
+        (document.activeElement as HTMLElement | null)?.blur?.();
+
+        // On PC with pointer-lock active (free-walk, sitting, or table play): click locks camera; LMB in aim charges!
+        if (isDesktop && shouldCapturePointer()) {
+          const wasLocked = document.pointerLockElement === canvas;
+          if (!wasLocked) {
+            requestCameraPointerLock();
+          }
           if (
             e.button === 0 &&
-            document.pointerLockElement === canvas &&
+            wasLocked &&
+            tablePlay?.isSeated() &&
             tablePlay.aimMode &&
             tablePlay.canLocalShoot() &&
             !tablePlay.isCharging
@@ -3838,7 +3935,9 @@ export class HallSession {
       }
       const w = Math.max(1, Math.round(root.clientWidth || vv?.width || window.innerWidth));
       const h = Math.max(1, Math.round(root.clientHeight || vv?.height || window.innerHeight));
-      const ratio = graphicsPixelRatio(gfx, devicePixelRatio);
+      const baseRatio = graphicsPixelRatio(gfx, devicePixelRatio) * hallQualityScale;
+      const budget = gfx.bloom ? 2304000 : gfx.shadows ? 1600000 : 921600;
+      const ratio = Math.max(0.5, Math.min(baseRatio, Math.sqrt(budget / Math.max(1, w * h))));
       if (canvas.width === Math.floor(w * ratio) && canvas.height === Math.floor(h * ratio)) return;
       renderer.setDrawingBufferSize(w, h, ratio);
       camera.aspect = w / h;
@@ -3872,6 +3971,8 @@ export class HallSession {
 
     applyHudOpacityVar();
     document.body.append(root);
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    if (isDesktop && !cursorUnlocked) requestCameraPointerLock();
     const viewportObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(resize) : null;
     viewportObserver?.observe(root);
     renderIcons();
@@ -3898,6 +3999,7 @@ export class HallSession {
       if (calloutHideTimer !== null) window.clearTimeout(calloutHideTimer);
       if (comboHideTimer !== null) window.clearTimeout(comboHideTimer);
       if (chalkSpinHideTimer !== null) window.clearTimeout(chalkSpinHideTimer);
+      if (chatFocusTimer !== null) window.clearTimeout(chatFocusTimer);
       exitPointerLock();
       tablePlay?.dispose();
       closeHallWs();
@@ -3919,6 +4021,7 @@ export class HallSession {
       display?.dispose();
       room?.dispose();
       root.remove();
+      unsubGfx();
       aaPass?.dispose();
       renderer.dispose();
       renderer.forceContextLoss();

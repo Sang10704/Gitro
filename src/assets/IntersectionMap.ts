@@ -5,7 +5,7 @@ const pi=Math.PI;
 const V=(x:number,y:number,z:number)=>new T.Vector3(x,y,z);
 
 // A block is modelled in the +X/-Z quadrant. Its two shop rows share a corner lot.
-export async function buildIntersection(low=false):Promise<T.Group>{
+export async function buildIntersection(low=false, shadowSize=1024):Promise<T.Group>{
   const root=new T.Group();
   root.name='map_env_intersection';
   let seed=8467;
@@ -42,10 +42,12 @@ export async function buildIntersection(low=false):Promise<T.Group>{
   sun.castShadow=!low;
   Object.assign(sun.shadow.camera,{left:-21,right:21,top:21,bottom:-21,near:.2,far:54});
   sun.shadow.camera.updateProjectionMatrix();
-  sun.shadow.mapSize.set(2048,2048);
+  sun.shadow.mapSize.set(shadowSize,shadowSize);
   sun.shadow.normalBias=.022;
   sun.shadow.bias=-.00016;
   sun.shadow.radius=2;
+  sun.shadow.needsUpdate=true;
+  root.userData.sunLight=sun;
   sky.material.addEventListener('dispose',()=>sun.shadow.dispose());
   root.add(sun);
   const batches=new Map<T.Material,T.BufferGeometry[]>();
@@ -75,7 +77,7 @@ export async function buildIntersection(low=false):Promise<T.Group>{
   const asphalt=matte(extension);
   const asphaltCenter=matte(road);
   // Bake curb grime and the table's projected sunlight into a single opaque surface.
-  const segments=low?60:86;
+  const segments=low?36:48;
   const roadGeo=new T.PlaneGeometry(24,24,segments,segments);
   // Concentrate vertices around the table, retaining uniform texture density.
   const axis=(d:number)=>4*d+8*d**3;

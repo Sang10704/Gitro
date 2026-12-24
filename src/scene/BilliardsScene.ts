@@ -1,4 +1,5 @@
 import { TableBloom } from './TableBloom';
+import { getDeviceTier } from '../perf/DeviceTier';
 import { disposeStroke } from '../assets/StrokeInk';
 import { applyTableCloth } from '../assets/GitroTables';
 import { railTopY } from '../physics/TableDimensions';
@@ -96,8 +97,8 @@ export class BilliardsScene {
   // Player & Opponent LoL Champion Avatars
   private p1Rig: ChampionRig | null = null;
   private p2Rig: ChampionRig | null = null;
-  private p1Id: ChampionId = 'male';
-  private p2Id: ChampionId = 'female';
+  private p1Id: ChampionId = 'redflame';
+  private p2Id: ChampionId = 'streetman';
 
   // Table lamp prop & dynamic map environments
   private overheadLampGroup = new THREE.Group();
@@ -169,6 +170,12 @@ export class BilliardsScene {
   private frameSampleCount = 0;
   private qualityCooldownSec = 0;
   private rollingFps = 60;
+  private lastCueShadowPos = new THREE.Vector3(999, 999, 999);
+  private lastCueShadowDir = new THREE.Vector3(0, 0, 1);
+  private cueShadowTmpPos = new THREE.Vector3();
+  private cueShadowTmpDir = new THREE.Vector3();
+  private cueShadowTmpQuat = new THREE.Quaternion();
+  private gpuSuspended = false;
 
   constructor(canvas: HTMLCanvasElement) {
     this.gfx = loadGraphicsSettings();
@@ -356,7 +363,7 @@ export class BilliardsScene {
 
   async init(
     onProgress?: (pct: number, label: string) => void,
-    initialChampion: ChampionId = 'male'
+    initialChampion: ChampionId = 'redflame'
   ): Promise<LoadedGameAssets> {
     this.assets = await this.loader.loadAll(this.renderer, onProgress, initialChampion);
     this.scene.environment = this.assets.envTexture;
@@ -373,7 +380,7 @@ export class BilliardsScene {
     this.aimCueGroup.add(this.aimTipGlow);
 
     this.setTableMode('pool8');
-    const partnerChamp: ChampionId = initialChampion === 'male' ? 'female' : 'male';
+    const partnerChamp: ChampionId = initialChampion === 'redflame' ? 'streetman' : 'redflame';
     this.setChampions(initialChampion, partnerChamp);
     this.applyMapMetadata('club');
     void this.ensureSofaMounted();
@@ -524,7 +531,8 @@ export class BilliardsScene {
     try {
       let targetGroup = this.mapGroupCache.get(nextId) ?? null;
       if (!targetGroup) {
-        const loadedGroup = await this.loader.loadMapEnvironment(nextId, low);
+        const sunShadowSize = this.gfx.preset === 'ultra' ? 2048 : (this.gfx.bloom || this.gfx.preset === 'high') ? 1536 : 1024;
+        const loadedGroup = await this.loader.loadMapEnvironment(nextId, low, sunShadowSize);
         if (loadedGroup) {
           loadedGroup.visible = false;
           this.scene.add(loadedGroup);
@@ -543,9 +551,31 @@ export class BilliardsScene {
         this.assets.room.visible = false;
         targetGroup.visible = true;
         this.activeMapGroup = targetGroup;
+        const sun = targetGroup.userData.sunLight;
+        if (sun instanceof THREE.DirectionalLight) {
+          const sunSize = this.gfx.preset === 'ultra' ? 2048 : (this.gfx.bloom || this.gfx.preset === 'high') ? 1536 : 1024;
+          sun.castShadow = this.gfx.shadows && !low;
+          if (sun.shadow.map && (!sun.castShadow || sun.shadow.mapSize.x !== sunSize)) {
+            sun.shadow.map.dispose();
+            sun.shadow.map = null;
+          }
+          sun.shadow.mapSize.set(sunSize, sunSize);
+          sun.shadow.needsUpdate = true;
+        }
       } else {
         this.assets.room.visible = true;
         this.activeMapGroup = null;
+      }
+      // Cap outdoor map VRAM on mobile / low-end devices: keep only active map cached.
+      const tier = getDeviceTier();
+      if (tier.lowEnd || tier.mobile) {
+        for (const [cid, grp] of Array.from(this.mapGroupCache.entries())) {
+          if (cid !== nextId) {
+            this.scene.remove(grp);
+            disposeObject3D(grp);
+            this.mapGroupCache.delete(cid);
+          }
+        }
       }
       this.applyMapMetadata(nextId);
       void this.ensureSofaMounted();
@@ -2058,7 +2088,45 @@ export class BilliardsScene {
       }
     }
     this.bloom?.dispose();
-    this.bloom = TableBloom.create(this.renderer, ultra, antialias, bloom);
+    this.bloom = this.gpuSuspended ? null : TableBloom.create(this.renderer, ultra, antialias, bloom);
+    const activeSun = this.activeMapGroup?.userData.sunLight;
+    if (activeSun instanceof THREE.DirectionalLight) {
+      const sunSize = ultra ? 2048 : detailed ? 1536 : 1024;
+      activeSun.castShadow = shadows && preset !== 'low';
+      if (activeSun.shadow.map && (!activeSun.castShadow || activeSun.shadow.mapSize.x !== sunSize)) {
+        activeSun.shadow.map.dispose();
+        activeSun.shadow.map = null;
+      }
+      activeSun.shadow.mapSize.set(sunSize, sunSize);
+      activeSun.shadow.needsUpdate = activeSun.castShadow && !this.gpuSuspended;
+    }
+  }
+
+  /** Free heavy render targets & shadow maps while the 3D Hall WebGL context is active. */
+  suspendGpuTargets() {
+    if (this.gpuSuspended) return;
+    this.gpuSuspended = true;
+    this.bloom?.dispose();
+    this.bloom = null;
+    for (const spot of this.spotLights) {
+      if (spot.shadow.map) {
+        spot.shadow.map.dispose();
+        spot.shadow.map = null;
+      }
+    }
+    const sun = this.activeMapGroup?.userData.sunLight;
+    if (sun instanceof THREE.DirectionalLight && sun.shadow.map) {
+      sun.shadow.map.dispose();
+      sun.shadow.map = null;
+    }
+  }
+
+  /** Restore render targets & bake shadows again when returning from the 3D Hall. */
+  resumeGpuTargets() {
+    if (!this.gpuSuspended) return;
+    this.gpuSuspended = false;
+    this.configureTableLighting();
+    this.applyRendererQuality();
   }
 
   // A single tapered caster follows the visible cue, including remote shots.
@@ -2066,7 +2134,7 @@ export class BilliardsScene {
   private updateCueShadow() {
     const caster = this.cueShadow;
     let source: THREE.Object3D | undefined;
-    if (this.gfx.shadows) {
+    if (this.gfx.shadows && !this.gpuSuspended) {
       if (this.aimLine && this.aimCueGroup.visible) source = this.aimCueGroup;
       else {
         const rigs = this.matchRigs.length ? this.matchRigs : [this.p1Rig, this.p2Rig];
@@ -2083,12 +2151,21 @@ export class BilliardsScene {
     }
     if (source) {
       source.updateWorldMatrix(true, false);
-      if (!caster.visible || !caster.matrix.equals(source.matrixWorld)) {
+      const wasHidden = !caster.visible;
+      source.matrixWorld.decompose(this.cueShadowTmpPos, this.cueShadowTmpQuat, this.cueShadowTmpDir);
+      this.cueShadowTmpDir.set(0, 0, 1).applyQuaternion(this.cueShadowTmpQuat).normalize();
+      const movedSq = this.cueShadowTmpPos.distanceToSquared(this.lastCueShadowPos);
+      const dirDot = this.cueShadowTmpDir.dot(this.lastCueShadowDir);
+      if (wasHidden || movedSq > 1e-6 || dirDot < 0.999995) {
         caster.matrix.copy(source.matrixWorld);
         caster.matrixWorldNeedsUpdate = true;
+        this.lastCueShadowPos.copy(this.cueShadowTmpPos);
+        this.lastCueShadowDir.copy(this.cueShadowTmpDir);
         this.renderer.shadowMap.needsUpdate = true;
       }
-    } else if (caster.visible) this.renderer.shadowMap.needsUpdate = true;
+    } else if (caster.visible) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
     caster.visible = !!source;
   }
 
@@ -2153,17 +2230,21 @@ export class BilliardsScene {
       this.applyGraphicsSettings(next);
       return;
     }
-    // Mobile browsers often lock refresh rate at 30 FPS; only scale down if genuinely dropping below ~24 FPS.
-    const minScale = !this.gfx.antialias ? 0.65 : 0.8;
-    if (avgDt > 1 / 24 && this.qualityScale > minScale) {
-      this.qualityScale = Math.max(minScale, Number((this.qualityScale - 0.1).toFixed(2)));
+    // Step down smoothly on sustained drops below ~38 FPS (desktop) or ~25 FPS (mobile/low-end 30Hz cap)
+    // without turning off shadows, lighting, or cue effects.
+    const tier = getDeviceTier();
+    const downDt = tier.lowEnd || tier.mobile ? 1 / 25 : 1 / 38;
+    const upDt = tier.lowEnd || tier.mobile ? 1 / 29 : 1 / 50;
+    const minScale = this.gfx.preset === 'high' ? 0.78 : !this.gfx.antialias ? 0.65 : 0.7;
+    if (avgDt > downDt && this.qualityScale > minScale) {
+      this.qualityScale = Math.max(minScale, Number((this.qualityScale - 0.08).toFixed(2)));
       this.renderer.setPixelRatio(this.effectivePixelRatio());
       if (this.lastViewportW > 0 && this.lastViewportH > 0) {
         this.renderer.setSize(this.lastViewportW, this.lastViewportH, false);
       }
       this.qualityCooldownSec = 3.0;
-    } else if (avgDt < 1 / 29 && this.qualityScale < 1.0) {
-      this.qualityScale = Math.min(1.0, Number((this.qualityScale + 0.1).toFixed(2)));
+    } else if (avgDt < upDt && this.qualityScale < 1.0) {
+      this.qualityScale = Math.min(1.0, Number((this.qualityScale + 0.06).toFixed(2)));
       this.renderer.setPixelRatio(this.effectivePixelRatio());
       if (this.lastViewportW > 0 && this.lastViewportH > 0) {
         this.renderer.setSize(this.lastViewportW, this.lastViewportH, false);
@@ -2181,6 +2262,7 @@ export class BilliardsScene {
   }
 
   render() {
+    if (this.gpuSuspended) return;
     this.activeMapGroup?.userData.animate?.(performance.now() / 1000);
     const parent = this.renderer.domElement.parentElement;
     if (parent && (parent.clientWidth !== this.lastViewportW || parent.clientHeight !== this.lastViewportH)) {

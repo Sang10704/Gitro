@@ -35,7 +35,7 @@ declare global {
 }
 
 interface CueShowcaseDef {
-  champ: 'banhkha' | 'gentleman';
+  champ: 'streetman' | 'redflame';
   cue: CueId;
   accent: number;
   cloth: ClothId;
@@ -45,11 +45,11 @@ interface CueShowcaseDef {
 
 // ONLY the 5 Epic Cues with custom signature character animations (playCueAction / pipePose)
 const CUE_SHOWCASE: readonly CueShowcaseDef[] = [
-  { champ: 'banhkha', cue: 'angler', accent: 0x6dd7c6, cloth: 'gitro_navy', flexStart: 1.15, flexSpeed: 1.65 },
-  { champ: 'gentleman', cue: 'dongson', accent: 0xe9ac51, cloth: 'gitro_wine', flexStart: 1.45, flexSpeed: 1.55 },
-  { champ: 'banhkha', cue: 'katana', accent: 0xe11d48, cloth: 'gitro_obsidian', flexStart: 1.10, flexSpeed: 1.75 },
-  { champ: 'gentleman', cue: 'phonglon', accent: 0xc6d6e5, cloth: 'slate', flexStart: 1.10, flexSpeed: 1.75 },
-  { champ: 'banhkha', cue: 'recon', accent: 0xb6b18a, cloth: 'emerald', flexStart: 1.25, flexSpeed: 1.60 },
+  { champ: 'streetman', cue: 'angler', accent: 0x6dd7c6, cloth: 'gitro_navy', flexStart: 1.15, flexSpeed: 1.65 },
+  { champ: 'redflame', cue: 'dongson', accent: 0xe9ac51, cloth: 'gitro_wine', flexStart: 1.45, flexSpeed: 1.55 },
+  { champ: 'streetman', cue: 'katana', accent: 0xe11d48, cloth: 'gitro_obsidian', flexStart: 1.10, flexSpeed: 1.75 },
+  { champ: 'redflame', cue: 'phonglon', accent: 0xc6d6e5, cloth: 'slate', flexStart: 1.10, flexSpeed: 1.75 },
+  { champ: 'streetman', cue: 'recon', accent: 0xb6b18a, cloth: 'emerald', flexStart: 1.25, flexSpeed: 1.60 },
 ];
 
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
@@ -91,9 +91,9 @@ export async function bootTrailerDirector() {
   const loader = new AssetLoader();
   let assets: LoadedGameAssets;
   try {
-    // Load ONLY original Gitro characters (banhkha & gentleman) — zero copyrighted characters.
-    assets = await loader.loadAll(renderer, undefined, 'banhkha');
-    await loader.ensureChampionLoaded('gentleman', assets);
+    // Load ONLY original Gitro characters (streetman & redflame) — zero copyrighted characters.
+    assets = await loader.loadAll(renderer, undefined, 'streetman');
+    await loader.ensureChampionLoaded('redflame', assets);
   } catch (err) {
     window.__trailer = {
       ready: false,
@@ -121,7 +121,7 @@ export async function bootTrailerDirector() {
     activeUpdater = null;
   };
 
-  function spawnOriginalRig(id: 'banhkha' | 'gentleman', cueId: CueId): ChampionRig {
+  function spawnOriginalRig(id: 'streetman' | 'redflame', cueId: CueId): ChampionRig {
     const rig = loader.createChampionRig(
       id,
       assets.championTemplates,
@@ -236,8 +236,8 @@ export async function bootTrailerDirector() {
     if (sceneId === '02_lobby') {
       const hall = buildHall(halls[2], assets, undefined, { sharpBoards: true });
       hall.scene.environment = assets.envTexture;
-      const rig1 = spawnOriginalRig('banhkha', 'angler');
-      const rig2 = spawnOriginalRig('gentleman', 'dongson');
+      const rig1 = spawnOriginalRig('streetman', 'angler');
+      const rig2 = spawnOriginalRig('redflame', 'dongson');
       rig1.root.position.set(-1.35, 0, -1.45);
       rig1.root.rotation.y = 0.65;
       rig2.root.position.set(1.45, 0, 2.05);
@@ -379,7 +379,7 @@ export async function bootTrailerDirector() {
       stage.lights.rimR.color.setHex(0x38bdf8);
       stage.lights.rimR.intensity = 2.4;
 
-      const rig = spawnOriginalRig('gentleman', 'katana');
+      const rig = spawnOriginalRig('redflame', 'katana');
       const cueBall = stage.balls.find((b) => b.id === 0)!;
       const aimAngle = 0.008;
       const stand = computeStandingPosBehindCueBall(cueBall.pos, aimAngle, stage.spec);
@@ -480,8 +480,8 @@ export async function bootTrailerDirector() {
     if (sceneId === '06_outro') {
       const hall = buildHall(halls[2], assets, undefined, { sharpBoards: true });
       hall.scene.environment = assets.envTexture;
-      const rig1 = spawnOriginalRig('banhkha', 'angler');
-      const rig2 = spawnOriginalRig('gentleman', 'katana');
+      const rig1 = spawnOriginalRig('streetman', 'angler');
+      const rig2 = spawnOriginalRig('redflame', 'katana');
       rig1.root.position.set(-1.55, 0, -1.6);
       rig1.root.rotation.y = 0.65;
       rig2.root.position.set(1.55, 0, -1.6);

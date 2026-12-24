@@ -26,6 +26,7 @@ const EMOTE_MP3_URLS: Partial<Record<EmoteId, string>> = {
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private masterCompressor: DynamicsCompressorNode | null = null;
   private bgmAudio: HTMLAudioElement | null = null;
   private equippedMusic: MusicPackId = 'default';
   private currentMusic: MusicPackId = 'default';
@@ -53,6 +54,9 @@ export class SoundEngine {
   private lastStepTime = 0;
   private lastBallClackTime = 0;
   private lastCushionTime = 0;
+  private lastPocketDropTime = 0;
+  private recentBallClacks: number[] = [];
+  private recentCushionHits: number[] = [];
   private lastUiClickTime = 0;
   private emoteRawBytes = new Map<EmoteId, Promise<ArrayBuffer | null>>();
   private emoteBuffers = new Map<EmoteId, AudioBuffer>();
@@ -225,12 +229,16 @@ export class SoundEngine {
     this.bgmSource = null;
     this.bgmGain = null;
     this.masterGain = null;
+    this.masterCompressor = null;
     this.activeEmoteSource = null;
     this.emoteBuffers.clear();
     this.emoteLoading.clear();
     this.lastStepTime = 0;
     this.lastBallClackTime = 0;
     this.lastCushionTime = 0;
+    this.lastPocketDropTime = 0;
+    this.recentBallClacks = [];
+    this.recentCushionHits = [];
     this.lastUiClickTime = 0;
     this.kickedSinceResume = false;
     this.contextWedged = false;
@@ -553,10 +561,18 @@ export class SoundEngine {
   }
 
   private getOutput(ctx: AudioContext): AudioNode {
-    if (!this.masterGain || this.masterGain.context !== ctx) {
+    if (!this.masterGain || this.masterGain.context !== ctx || !this.masterCompressor || this.masterCompressor.context !== ctx) {
+      this.masterCompressor = ctx.createDynamicsCompressor();
+      this.masterCompressor.threshold.value = -8;
+      this.masterCompressor.knee.value = 12;
+      this.masterCompressor.ratio.value = 8;
+      this.masterCompressor.attack.value = 0.002;
+      this.masterCompressor.release.value = 0.08;
+      this.masterCompressor.connect(ctx.destination);
+
       this.masterGain = ctx.createGain();
       this.masterGain.gain.value = this.muted ? 0 : this.computeSfxGain(this.sfxVolume);
-      this.masterGain.connect(ctx.destination);
+      this.masterGain.connect(this.masterCompressor);
     }
     return this.masterGain;
   }
@@ -1138,11 +1154,16 @@ export class SoundEngine {
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
-    if (now - this.lastBallClackTime < 0.012 && impactSpeed < 1.2) return;
+    // Hard minimum spacing prevents 10+ simultaneous break collisions from buzzing or distorting.
+    if (now - this.lastBallClackTime < 0.018) return;
+    this.recentBallClacks = this.recentBallClacks.filter((t) => now - t < 0.18);
+    if (this.recentBallClacks.length >= 5) return;
     this.lastBallClackTime = now;
+    this.recentBallClacks.push(now);
 
     const norm = Math.min(1, Math.max(0.04, impactSpeed / 7.5));
-    const vol = 0.07 + norm * 0.72;
+    const polyScale = 1 / Math.sqrt(1 + (this.recentBallClacks.length - 1) * 0.65);
+    const vol = (0.07 + norm * 0.72) * polyScale;
 
     // Phenolic resin clack: two sharp resonant modes (~2.4kHz & ~4.1kHz)
     const freqs = [2350 + Math.random() * 220, 4050 + Math.random() * 350];
@@ -1165,11 +1186,15 @@ export class SoundEngine {
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
-    if (now - this.lastCushionTime < 0.025) return;
+    if (now - this.lastCushionTime < 0.032) return;
+    this.recentCushionHits = this.recentCushionHits.filter((t) => now - t < 0.18);
+    if (this.recentCushionHits.length >= 4) return;
     this.lastCushionTime = now;
+    this.recentCushionHits.push(now);
 
     const norm = Math.min(1, Math.max(0.05, impactSpeed / 6.0));
-    const vol = 0.05 + norm * 0.42;
+    const polyScale = 1 / Math.sqrt(1 + (this.recentCushionHits.length - 1) * 0.5);
+    const vol = (0.05 + norm * 0.42) * polyScale;
 
     const osc = ctx.createOscillator();
     osc.type = 'sine';
@@ -1188,6 +1213,8 @@ export class SoundEngine {
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
+    if (now - this.lastPocketDropTime < 0.045) return;
+    this.lastPocketDropTime = now;
     const vol = Math.min(0.65, 0.25 + speed * 0.08);
 
     // Leather cup rattle + low wooden drop thump

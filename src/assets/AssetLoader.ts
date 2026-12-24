@@ -51,6 +51,16 @@ export interface ChampionRig {
   extension: THREE.Mesh;
   lastAim: { direction: THREE.Vector3; grip: number };
   nativeMixamoAnim: NativeMixamoAnimator | null;
+  lod0Meshes?: THREE.SkinnedMesh[];
+  lod1Meshes?: THREE.SkinnedMesh[];
+}
+
+export function setChampionRigLod(rig: ChampionRig, lowDetail: boolean) {
+  if (!rig.lod1Meshes || rig.lod1Meshes.length === 0) return;
+  const wantLow = Boolean(lowDetail);
+  if (rig.lod1Meshes[0].visible === wantLow) return;
+  for (const m of rig.lod0Meshes ?? []) m.visible = !wantLow;
+  for (const m of rig.lod1Meshes) m.visible = wantLow;
 }
 
 export interface LoadedGameAssets {
@@ -189,10 +199,10 @@ export class AssetLoader {
     return loader;
   }
 
-  async loadMapEnvironment(mapId: MapId, low = false): Promise<THREE.Group | null> {
+  async loadMapEnvironment(mapId: MapId, low = false, shadowSize = 1024): Promise<THREE.Group | null> {
     if (mapId === 'intersection') {
       const { buildIntersection } = await import('./IntersectionMap');
-      return buildIntersection(low);
+      return buildIntersection(low, shadowSize);
     }
     if (mapId === 'club') return null;
     const { buildOutdoor } = await import('./OutdoorMaps');
@@ -347,7 +357,7 @@ export class AssetLoader {
   async loadAll(
     renderer: THREE.WebGLRenderer,
     onProgress?: (pct: number, label: string) => void,
-    initialChampion: ChampionId = 'male'
+    initialChampion: ChampionId = 'redflame'
   ): Promise<LoadedGameAssets> {
     const step = (pct: number, label: string) => onProgress?.(pct, label);
 
@@ -392,8 +402,8 @@ export class AssetLoader {
       envTexture,
     };
 
-    const startId: ChampionId = initialChampion in CHAMPIONS ? initialChampion : 'male';
-    const partnerId: ChampionId = startId === 'male' ? 'female' : 'male';
+    const startId: ChampionId = initialChampion in CHAMPIONS ? initialChampion : 'redflame';
+    const partnerId: ChampionId = startId === 'redflame' ? 'streetman' : 'redflame';
     await Promise.all([
       this.ensureChampionLoaded(startId, assets),
       this.ensureChampionLoaded(partnerId, assets),
@@ -587,6 +597,20 @@ export class AssetLoader {
         )
       : null;
 
+    const lod0Meshes: THREE.SkinnedMesh[] = [];
+    const lod1Meshes: THREE.SkinnedMesh[] = [];
+    modelHolder.traverse((obj) => {
+      if (obj instanceof THREE.SkinnedMesh) {
+        if (/_LOD1(_\d+)?$/i.test(obj.name)) {
+          obj.visible = false;
+          lod1Meshes.push(obj);
+        } else {
+          obj.visible = true;
+          lod0Meshes.push(obj);
+        }
+      }
+    });
+
     return {
       root,
       modelHolder,
@@ -601,6 +625,8 @@ export class AssetLoader {
       extension,
       lastAim: { direction: new THREE.Vector3(0, 0, 1), grip: 0.9 },
       nativeMixamoAnim,
+      lod0Meshes,
+      lod1Meshes,
     };
   }
 }
@@ -702,7 +728,7 @@ export function poseChampionAvatar(
 
   // Keep the reel and thick bamboo butt clear of the jacket and legs.
   const raisedGrip = opts.wardrobe || (showCue && (rig.cueId === 'pointer' || rig.cueId === 'phonglon' || rig.cueId === 'angler' || rig.cueId === 'recon' ||
-    ((rig.info.id === 'gentleman'||rig.info.id==='banhkha') && rig.cueId === 'dongson')) && (mode === 'idle' || mode === 'walk'));
+    ((rig.info.id === 'redflame'||rig.info.id==='streetman') && rig.cueId === 'dongson')) && (mode === 'idle' || mode === 'walk'));
   restoreSmokePose(rig);
   const {head,neck} = rig.bones;
   const prior = gaze.get(rig);
@@ -723,6 +749,7 @@ export function poseChampionAvatar(
         bones: rig.bones,
         armMetrics: rig.armMetrics,
         wardrobe: raisedGrip,
+        showCue,
         matchCarry: carry,
         restFrames: rig.restFrames,
         mode,

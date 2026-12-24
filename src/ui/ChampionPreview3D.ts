@@ -37,9 +37,24 @@ export class ChampionPreview3D {
   }
   idleSmoking = false;
   getIdleAge?: (seat:number) => number | undefined;
+  private rafId = 0;
+
+  private startLoop() {
+    if (this.rafId || !this.active) return;
+    this.last = 0;
+    this.rafId = requestAnimationFrame(this.draw);
+  }
+
+  private stopLoop() {
+    if (!this.rafId) return;
+    cancelAnimationFrame(this.rafId);
+    this.rafId = 0;
+  }
+
   hide() {
     this.version++;
     this.active = false;
+    this.stopLoop();
     this.clearGestures();
     this.canvas.hidden = true;
     this.renderer.clear();
@@ -84,7 +99,7 @@ export class ChampionPreview3D {
     canvas.onpointermove = e => {
       if (canvas.hasPointerCapture(e.pointerId)) this.yaw += e.movementX * 0.014;
     };
-    requestAnimationFrame(this.draw);
+    if (this.active) this.startLoop();
   }
 
   private async model(id:ChampionId, copy=0) {
@@ -117,6 +132,7 @@ export class ChampionPreview3D {
     this.slots = slots;
     this.canvas.hidden = false;
     this.active = true;
+    this.startLoop();
   }
 
   async portrait(id: ChampionId, img: HTMLImageElement) {
@@ -126,7 +142,7 @@ export class ChampionPreview3D {
       const size = this.lowEnd ? 256 : 384;
       const target = new THREE.WebGLRenderTarget(size,size);
       target.texture.colorSpace = THREE.SRGBColorSpace;
-      const half = id === 'female' ? .33 : .36;
+      const half = .36;
       const camera = new THREE.OrthographicCamera(-half,half,half,-half,.01,10);
       camera.position.set(0, CHAMPIONS[id].heightMeters - half + .025, 4);
       rig.root.rotation.y = Math.PI + .18;
@@ -153,10 +169,12 @@ export class ChampionPreview3D {
   }
 
   private draw = (now:number) => {
-    requestAnimationFrame(this.draw);
+    this.rafId = 0;
+    if (!this.active) return;
+    this.rafId = requestAnimationFrame(this.draw);
     const w=this.canvas.clientWidth, h=this.canvas.clientHeight;
     const frameInterval = this.gestures.size ? 24 : this.reduced ? 80 : 24;
-    if (!this.active || !w || !h || document.hidden || now-this.last < frameInterval) return;
+    if (!w || !h || document.hidden || now-this.last < frameInterval) return;
     const dt = Math.min(.05,(now-this.last)/1000);
     this.last = now;
     if (!this.reduced) this.time += dt;

@@ -179,15 +179,18 @@ export function isAllowedHttpOrigin(originHeader, requestOrigin, extraAllowedEnv
   return false;
 }
 
-export const FREE_CHAMPIONS = ['male', 'female', 'gentleman'];
+export const FREE_CHAMPIONS = ['redflame'];
 
 export const CHAMPION_SALE_DISCOUNT_PCT = 0;
 
 export const CHAMPION_ORIGINAL_PRICES = {
-  male: 0,
-  female: 0,
-  gentleman: 0,
-  banhkha: 1599,
+  redflame: 0,
+  streetman: 1599,
+};
+
+const mapLegacyChampionId = (raw) => {
+  const s = String(raw ?? '').trim().toLowerCase();
+  return s === 'banhkha' ? 'streetman' : s;
 };
 
 export const CHAMPION_PRICES = { ...CHAMPION_ORIGINAL_PRICES };
@@ -283,7 +286,7 @@ export function normalizeShopCatalog(raw) {
       fallback.champions[id] = { basePrice: 0, discountPct: 0, finalPrice: 0 };
       continue;
     }
-    const entry = rawChamps[id];
+    const entry = rawChamps[id] ?? (id === 'streetman' ? rawChamps.banhkha : undefined);
     const base =
       entry && Number.isFinite(Number(entry.basePrice))
         ? Math.max(0, Math.min(500_000, Math.round(Number(entry.basePrice))))
@@ -487,12 +490,12 @@ export function calcRankDelta(points, won) {
   return drop > 0 ? -drop : 0;
 }
 
-export function sanitizeUnlockedChampions(raw, selectedChampion = 'male') {
+export function sanitizeUnlockedChampions(raw, selectedChampion = 'redflame') {
   const out = new Set(FREE_CHAMPIONS);
   const validAll = Object.keys(CHAMPION_PRICES);
   if (Array.isArray(raw)) {
     for (const item of raw) {
-      const id = String(item || '').trim().toLowerCase();
+      const id = mapLegacyChampionId(item);
       if (validAll.includes(id)) out.add(id);
     }
   } else if (typeof raw === 'string' && raw.trim()) {
@@ -500,7 +503,7 @@ export function sanitizeUnlockedChampions(raw, selectedChampion = 'male') {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
-          const id = String(item || '').trim().toLowerCase();
+          const id = mapLegacyChampionId(item);
           if (validAll.includes(id)) out.add(id);
         }
       }
@@ -508,7 +511,7 @@ export function sanitizeUnlockedChampions(raw, selectedChampion = 'male') {
       // ignore malformed json
     }
   }
-  const sel = String(selectedChampion || '').trim().toLowerCase();
+  const sel = mapLegacyChampionId(selectedChampion);
   if (validAll.includes(sel)) out.add(sel);
   return Array.from(out);
 }
@@ -655,7 +658,8 @@ export function normalizeRecentMatches(raw) {
   for (const item of list) {
     if (!item || typeof item !== 'object') continue;
     const mode = validModes.has(item.mode) ? item.mode : 'pool8';
-    const oppChampion = validChamps.has(item.oppChampion) ? item.oppChampion : 'male';
+    const mappedOppChamp = mapLegacyChampionId(item.oppChampion);
+    const oppChampion = validChamps.has(mappedOppChamp) ? mappedOppChamp : 'redflame';
     out.push({
       mode,
       isRanked: Boolean(item.isRanked),

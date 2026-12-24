@@ -359,7 +359,7 @@ class BilliardsGameApp {
 
     const sessionInitPromise = this.profileMgr.initSession();
 
-    let initialChamp: ChampionId = this.profileMgr.getProfile().selectedChampion || 'male';
+    let initialChamp: ChampionId = this.profileMgr.getProfile().selectedChampion || 'redflame';
     try {
       const saved = localStorage.getItem('bida3d_champ') as ChampionId | null;
       if (saved && saved in CHAMPIONS) initialChamp = saved;
@@ -899,6 +899,10 @@ class BilliardsGameApp {
           this.sound.unlock();
           this.sound.playUiClick(variant);
         },
+        onHallActiveChange: (active) => {
+          if (active) this.scene3d.suspendGpuTargets();
+          else this.scene3d.resumeGpuTargets();
+        },
       },
       urlRoom,
       this.profileMgr
@@ -985,8 +989,8 @@ class BilliardsGameApp {
     // Optional visual verification hook (?showcase=1 or programmatic debug)
     const params = new URLSearchParams(window.location.search);
     if (params.get('showcase') === '1') {
-      const champ = (params.get('champ') || 'male') as ChampionId;
-      const validChamp = champ in CHAMPIONS ? champ : 'male';
+      const champ = (params.get('champ') || 'redflame') as ChampionId;
+      const validChamp = champ in CHAMPIONS ? champ : 'redflame';
       const isFourPlayers = params.get('players') === '4';
       await this.startMatchFromConfig({
         ...this.menu.config,
@@ -997,9 +1001,9 @@ class BilliardsGameApp {
         seats: isFourPlayers
           ? [
               { name: 'Cần Thơ', champion: validChamp, ready: true, rankPoints: 2100 },
-              { name: 'Nguyễn Trần Hoàng Bảo Khang 2026', champion: 'female', ready: true, rankPoints: 1850 },
-              { name: 'Taonemay_SieuDaiTenKhoDoc', champion: 'gentleman', ready: true, rankPoints: 1620 },
-              { name: 'ajmanas', champion: 'banhkha', ready: true, rankPoints: 1450 },
+              { name: 'Nguyễn Trần Hoàng Bảo Khang 2026', champion: 'streetman', ready: true, rankPoints: 1850 },
+              { name: 'Taonemay_SieuDaiTenKhoDoc', champion: 'redflame', ready: true, rankPoints: 1620 },
+              { name: 'ajmanas', champion: 'streetman', ready: true, rankPoints: 1450 },
             ]
           : undefined,
       });
@@ -4279,7 +4283,7 @@ class BilliardsGameApp {
         this.localPlayerIndex >= 0
           ? this.matchState.players[this.localPlayerIndex]?.champion ?? this.menu.profile.champion
           : this.menu.profile.champion;
-      const localChamp = CHAMPIONS[localChampId] ?? CHAMPIONS.male;
+      const localChamp = CHAMPIONS[localChampId] ?? CHAMPIONS.redflame;
       const localBackswingOrThrust = localCueAnimating && !this.strikeAnim!.applied;
       const localFollowOrSim =
         this.matchState.phase === 'simulating' ||

@@ -13,15 +13,13 @@ export interface RankTierDef {
   glow: string;
 }
 
-export const FREE_CHAMPIONS: readonly ChampionId[] = ['male', 'female', 'gentleman'];
+export const FREE_CHAMPIONS: readonly ChampionId[] = ['redflame'];
 
 export const CHAMPION_SALE_DISCOUNT_PCT = 0;
 
 export const CHAMPION_ORIGINAL_PRICES: Record<ChampionId, number> = {
-  male: 0,
-  female: 0,
-  gentleman: 0,
-  banhkha: 1599,
+  redflame: 0,
+  streetman: 1599,
 };
 
 export const CHAMPION_PRICES: Record<ChampionId, number> = {
@@ -176,7 +174,7 @@ export function normalizeShopCatalog(raw: unknown): ShopCatalogConfig {
       fallback.champions[id] = { basePrice: 0, discountPct: 0, finalPrice: 0 };
       continue;
     }
-    const entry = rawChamps[id] as Record<string, unknown> | undefined;
+    const entry = (rawChamps[id] ?? (id === 'streetman' ? rawChamps.banhkha : undefined)) as Record<string, unknown> | undefined;
     const base =
       entry && Number.isFinite(Number(entry.basePrice))
         ? Math.max(0, Math.min(500_000, Math.round(Number(entry.basePrice))))

@@ -8,10 +8,14 @@ import {
 } from './rankRules.mjs';
 
 const kinds = {
-  champion: [CHAMPION_PRICES, 'Champion', 'male', sanitizeUnlockedChampions],
+  champion: [CHAMPION_PRICES, 'Champion', 'redflame', sanitizeUnlockedChampions],
   cue: [CUE_PRICES, 'Cue', 'classic', sanitizeUnlockedCues],
   cloth: [CLOTH_PRICES, 'Cloth', 'navy', sanitizeUnlockedCloths],
 };
+
+function aliasItemKey(key) {
+  return key === 'champion:banhkha' ? 'champion:streetman' : key;
+}
 
 function valid(key) {
   if (typeof key !== 'string') return false;
@@ -39,24 +43,29 @@ export function decodeReward(type, id) {
     try {
       const { items, days } = JSON.parse(id);
       if (Array.isArray(items) && [0, 1, 3, 7].includes(days))
-        return { items: [...new Set(items.filter(valid))], days };
+        return { items: [...new Set(items.map(aliasItemKey).filter(valid))], days };
     } catch {
       /* an invalid attachment grants nothing */
     }
   }
-  const key = type + ':' + id;
+  const key = aliasItemKey(type + ':' + id);
   return { items: valid(key) ? [key] : [], days: 0 };
 }
 
 function expiries(user) {
-  return user.item_expiries ? JSON.parse(user.item_expiries) : { ...user.itemExpiries };
+  const raw = user.item_expiries ? JSON.parse(user.item_expiries) : { ...user.itemExpiries };
+  if (raw && typeof raw === 'object' && 'champion:banhkha' in raw && !('champion:streetman' in raw)) {
+    raw['champion:streetman'] = raw['champion:banhkha'];
+  }
+  return raw;
 }
 
 // Selected gear was historically added by the sanitizers. Never use a rental
 // as that legacy ownership hint, even after it expires or rank is recalculated.
 export function permanent(user, kind, rank = user.rankPoints ?? user.rank_points) {
   const [, name, fallback, sanitize] = kinds[kind];
-  const selected = user['selected' + name] ?? user['selected_' + kind];
+  const rawSelected = user['selected' + name] ?? user['selected_' + kind];
+  const selected = kind === 'champion' && rawSelected === 'banhkha' ? 'streetman' : rawSelected;
   const raw = user['unlocked' + name + 's'] ?? user['unlocked_' + kind + 's'];
   return sanitize(raw, expiries(user)[kind + ':' + selected] ? fallback : selected, rank);
 }
@@ -75,7 +84,8 @@ export function inventory(user, now = Date.now()) {
         out.itemExpiries[key] = end;
       }
     }
-    const current = user['selected' + name] ?? user['selected_' + kind];
+    const rawCurrent = user['selected' + name] ?? user['selected_' + kind];
+    const current = kind === 'champion' && rawCurrent === 'banhkha' ? 'streetman' : rawCurrent;
     out['selected' + name] = owned.includes(current) ? current : fallback;
     out['unlocked' + name + 's'] = owned;
   }

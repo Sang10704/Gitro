@@ -76,7 +76,7 @@ import {
 } from '../server/rankRules.mjs';
 import { buildSecurityHeaders } from '../server/securityHeaders.mjs';
 
-export type ValidChampionId = 'male' | 'female' | 'gentleman' | 'banhkha';
+export type ValidChampionId = 'redflame' | 'streetman';
 export type ValidClothId =
   | 'navy'
   | 'emerald'
@@ -302,7 +302,7 @@ const SESSION_COOKIE_NAME = 'bida3d_session';
 const SESSION_TTL_SEC = 30 * 24 * 3600; // 30 days
 const WS_TICKET_TTL_SEC = 120;
 const PBKDF2_ITERATIONS = 100_000;
-const VALID_CHAMPIONS: ReadonlySet<string> = new Set(['male', 'female', 'gentleman', 'banhkha']);
+const VALID_CHAMPIONS: ReadonlySet<string> = new Set(['redflame', 'streetman']);
 const VALID_CUES: ReadonlySet<string> = new Set([
   'classic', 'carbon', 'pvc', 'bamboo', 'mop', 'tube', 'ruler', 'katana', 'phonglon', 'pointer', 'angler', 'dongson', 'recon', 'flux',
   'silverbolt', 'goldpearl', 'platcrystal', 'diamondice', 'mastercrimson',
@@ -388,8 +388,9 @@ function normalizeUsername(raw: unknown): string {
   return String(raw ?? '').trim().toLowerCase();
 }
 
-function sanitizeChampion(raw: unknown, fallback: ValidChampionId = 'male'): ValidChampionId {
-  const s = String(raw ?? '').trim().toLowerCase();
+function sanitizeChampion(raw: unknown, fallback: ValidChampionId = 'redflame'): ValidChampionId {
+  const mapped = String(raw ?? '').trim().toLowerCase();
+  const s = mapped === 'banhkha' ? 'streetman' : mapped;
   return VALID_CHAMPIONS.has(s) ? (s as ValidChampionId) : fallback;
 }
 
@@ -904,7 +905,7 @@ export class ProfileAuthStore {
         email TEXT NOT NULL DEFAULT '',
         display_name TEXT NOT NULL,
         avatar_url TEXT NOT NULL DEFAULT '',
-        selected_champion TEXT NOT NULL DEFAULT 'male',
+        selected_champion TEXT NOT NULL DEFAULT 'redflame',
         auth_provider TEXT NOT NULL DEFAULT 'guest',
         matches_played INTEGER NOT NULL DEFAULT 0,
         wins INTEGER NOT NULL DEFAULT 0,
@@ -957,7 +958,7 @@ export class ProfileAuthStore {
     if (!cols.has('item_expiries')) this.sql.exec("ALTER TABLE users ADD COLUMN item_expiries TEXT NOT NULL DEFAULT '{}'");
     if (!cols.has('unlocked_champions')) {
       this.sql.exec(
-        `ALTER TABLE users ADD COLUMN unlocked_champions TEXT NOT NULL DEFAULT '["male","female","gentleman"]'`
+        `ALTER TABLE users ADD COLUMN unlocked_champions TEXT NOT NULL DEFAULT '["redflame"]'`
       );
     }
     if (!cols.has('selected_cue')) {
@@ -1544,7 +1545,7 @@ export class ProfileAuthStore {
                 won,
                 oppUid: oppOutcome ? oppOutcome.row.id : '',
                 oppName: oppOutcome ? oppOutcome.row.display_name : 'Đối thủ',
-                oppChampion: oppOutcome ? sanitizeChampion(oppOutcome.row.selected_champion) : 'male',
+                oppChampion: oppOutcome ? sanitizeChampion(oppOutcome.row.selected_champion) : 'redflame',
                 highRun: o.highRun,
                 rpDelta: rankDelta,
                 coinsDelta,
@@ -1736,7 +1737,7 @@ export class ProfileAuthStore {
             won: o.won,
             oppUid: oppOutcome ? oppOutcome.row.id : '',
             oppName: oppOutcome ? oppOutcome.row.display_name : 'Đối thủ',
-            oppChampion: oppOutcome ? sanitizeChampion(oppOutcome.row.selected_champion) : 'male',
+            oppChampion: oppOutcome ? sanitizeChampion(oppOutcome.row.selected_champion) : 'redflame',
             highRun: o.highRun,
             rpDelta: 0,
             coinsDelta,
@@ -3264,7 +3265,7 @@ export class ProfileAuthStore {
       }
 
       const passwordHash = await hashPasswordPBKDF2(password);
-      const selectedChampion = sanitizeChampion(body.selectedChampion, 'male');
+      const selectedChampion = sanitizeChampion(body.selectedChampion, 'redflame');
       const now = Date.now();
       this.recordFailure(regKey, REGISTER_WINDOW_MS);
       if (!net.isLoopback) {
@@ -3313,8 +3314,8 @@ export class ProfileAuthStore {
           updated_at: now,
         };
       } else {
-        const rawChamp = sanitizeChampion(body.selectedChampion, 'male');
-        const selectedChampion = FREE_CHAMPIONS.includes(rawChamp) ? rawChamp : 'male';
+        const rawChamp = sanitizeChampion(body.selectedChampion, 'redflame');
+        const selectedChampion = FREE_CHAMPIONS.includes(rawChamp) ? rawChamp : 'redflame';
         const now = Date.now();
         const unlockedJson = JSON.stringify(FREE_CHAMPIONS);
 
@@ -5138,7 +5139,7 @@ export class ProfileAuthStore {
               won,
               oppUid: '',
               oppName: sanitizeDisplayName(body.oppName, 'AI'),
-              oppChampion: sanitizeChampion(body.oppChampion, 'female'),
+              oppChampion: sanitizeChampion(body.oppChampion, 'streetman'),
               highRun: rawRun,
               rpDelta: 0,
               coinsDelta,
@@ -5316,8 +5317,8 @@ export class ProfileAuthStore {
         };
       } else {
         const id = `u_${randomHex(12)}`;
-        const rawSeedChamp = sanitizeChampion(body.selectedChampion, 'male');
-        const seedChamp = FREE_CHAMPIONS.includes(rawSeedChamp) ? rawSeedChamp : 'male';
+        const rawSeedChamp = sanitizeChampion(body.selectedChampion, 'redflame');
+        const seedChamp = FREE_CHAMPIONS.includes(rawSeedChamp) ? rawSeedChamp : 'redflame';
         const unlockedJson = JSON.stringify(FREE_CHAMPIONS);
         const rawSeedName =
           body.displayName && body.displayName !== 'Cơ thủ'

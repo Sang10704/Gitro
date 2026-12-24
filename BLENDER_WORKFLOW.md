@@ -14,6 +14,14 @@ Mọi file làm việc 3D trung gian chỉ được nằm trong `D:\Gitro\assets
   - `build_universal_bases.py` — Script dựng/chuẩn hóa lại 2 phôi từ gói gốc CC0 (`GITRO_ONLY_BASE=male|female`).
   - `prep_stylized_textures.py` — Xử lý texture skin/normal cho 2 phôi.
   - `export_gitro_glb.py` — Script **bắt buộc** khi xuất `.glb` để mở bọc `Base_Armature` và chuẩn hóa trục xương theo `banhkha.glb` (xem Mục 4).
+  - Bộ script nhập & tối ưu nhân vật Tripo3D / High-Poly GLB (xem Mục 6):
+    - `decode_meshopt_glb.mjs` — Giải mã `EXT_meshopt_compression` + khử lượng tử `NORMAL` (`INT8`/`INT16` → `FLOAT32`), gỡ `TANGENT`, gộp về 1 buffer chuẩn `buffers[0]`.
+    - `prep_tripo_orig_textures.py` — Tách nguyên bản 3 texture 4K (`Color`, `ORM`, `NormalGL`) và resize bằng `Image.LANCZOS` (không chỉnh màu/sửa pixel).
+    - `rig_tripo_to_gitro.py` — Gắn mesh QEM vào `Base_Armature` (`male` `1.750m` / `female` `1.680m`) với auto-landmarks tách tóc sau lưng, tùy chọn nhúng `LOD1` dùng chung 1 material/skeleton + đồng bộ trọng số đường cắt UV (`sync_coincident_seam_weights`).
+    - `check_glb_seams.py` — Kiểm định định lượng `WEIGHT_MISMATCH_GT_0.01 == 0` trên **mọi mesh** (`LOD0` và `LOD1`) trong file `.glb`.
+    - `convert_glb_textures_webp.py` — Chuyển texture JPEG/PNG nhúng sang `EXT_texture_webp` bằng Pillow (chạy **trước** `gltfpack -cc`).
+    - `pack_mixamo_anims_glb.py` — Gộp 8 file `.fbx` animation (`mixamorig5:*` / `mixamorig:*`) thành 1 gói chuẩn `public/assets/mixamo-anims/gitro_anims.glb` (`~193 KB`).
+    - `process_tripo_character.py` — Lệnh chạy tự động 1 dòng cho toàn bộ quy trình `LOD0` + `LOD1` + WebP + Meshopt + Three.js verify.
 - `assets_pipeline/refs/` — Ảnh tham chiếu thiết kế & gói gốc CC0 `universal_base_pack/` (kèm thư mục `Hairstyles/`).
 - `assets_pipeline/outfits/` — Script và file `.blend` trang phục Tủ Đồ:
   - Mẫu chuẩn tham chiếu: `sew_tshirt_male.py` -> `male_cloth_tshirt.blend`.
@@ -47,7 +55,8 @@ Mọi file làm việc 3D trung gian chỉ được nằm trong `D:\Gitro\assets
    - `Middle1` (chiều dài lòng bàn tay): `~0.094m – 0.096m`.
    - `HipsY`: `~0.98m – 1.04m`; `Thigh`: `~0.441m – 0.444m`.
 5. **Ngân sách hiệu năng WebGL / Mobile (sảnh 3D 10–16 người chơi):**
-   - Tổng tam giác 1 nhân vật hoàn chỉnh: **`8,000 – 18,000 tris`**.
+   - Nhân vật module Tủ Đồ (nhiều mesh `Body_*` + `Outfit_*`): **`8,000 – 18,000 tris`**.
+   - Nhân vật nguyên khối chất lượng cao từ Tripo3D (`gltfpack` QEM + `EXT_texture_webp` + `EXT_meshopt_compression` + nhúng `LOD1`): `LOD0` **`~30,000 – 35,000 tris`**, `LOD1` **`~9,000 tris`** (tự tráo ở khoảng cách `>= 6.5m` trong Sảnh 3D), 1 material / 1 draw call, dung lượng mục tiêu **`~0.65 – 0.90 MB`** (không dùng GLB thô >2 MB).
    - 1 món trang phục `.glb` xuất cuối cho web: mục tiêu **`4,000 – 7,000 tris`** (lược bỏ mặt trong khuất của `SOLIDIFY` trước khi xuất bản production, chỉ giữ viền gấp ở cổ, gấu và ống tay).
    - Giới hạn cứng: **`<= 4` bone influence / đỉnh** (`vertex_group_limit_total(limit=4)` + normalize).
    - Không xuất kèm animation rác (`export_animations=False`).
@@ -130,3 +139,54 @@ Trong Blender, `Base_Armature` giữ transform/quaternion riêng của từng x�
      - 6 biểu cảm Mixamo FBX: `Wave`, `Clap`, `Laugh`, `Shrug`, `Flex`, `Jump`.
    - Điều kiện đạt: khớp `23/23` xương `HumanoidBones`, `CONSOLE_ERRORS=0`, `PAGE_ERRORS=0`, ảnh `anim_compare_banhkha_core.png` và `anim_verify_emotes.png` không xuyên da, không gãy khớp, cầm cơ đúng trục tương đương `banhkha.glb`.
    - Chỉ khi người dùng duyệt cả 3 cổng mới xuất bản tối ưu vào `public/assets/mixamo-champions/`.
+
+---
+
+## 6. Quy chuẩn nhập & tối ưu nhân vật Tripo3D / High-Poly GLB (`gltfpack` QEM + Seamless Rig)
+
+Áp dụng khi người dùng đưa file nhân vật nguyên khối chất lượng cao (ví dụ Tripo3D `~5M tris`, `~35–40 MB`, nén `EXT_meshopt_compression`) cần giữ nguyên mặt, tóc, phụ kiện và texture gốc.
+
+### 6.1. Chạy tự động 1 lệnh duy nhất
+Luôn đặt `TEMP`/`TMP` về `D:\.gitro-verify` để không đầy ổ `C:`:
+```powershell
+$env:TEMP="D:\.gitro-verify"; $env:TMP="D:\.gitro-verify"
+python D:\Gitro\assets_pipeline\base\process_tripo_character.py `
+  --input D:\UserData\Downloads\<ten-file>.glb `
+  --gender male|female `
+  --name char_<slug> `
+  --target-tris 32500 `
+  --lod1-tris 7500
+```
+*(Tùy chọn cho nhân vật nữ tay mảnh / có tóc sau lưng: thêm `--target-tris 42000 --arm-plump 0.011 --arm-length-scale 0.89 --shoulder-out 0.014` để làm đầy, thu ngắn tay và tách tâm vai khỏi tóc. Dùng `--no-compress` nếu cần xuất bản không nén để debug.)*
+Mọi file trung gian nằm tại `D:\.gitro-verify\tripo_work\<slug>\`. Kết quả xuất ra:
+- File `.blend`: `D:\Gitro\assets_pipeline\outfits\<slug>.blend`
+- File `.glb` chuẩn hóa: `D:\Gitro\assets_pipeline\exports\<slug>.glb`
+- Ảnh studio (6 góc, gồm cận cảnh vai hạ `66°`): `D:\Gitro\assets_pipeline\renders\<slug>_*.png`
+- Ảnh đối chiếu Three.js (12 tư thế): `D:\Gitro\assets_pipeline\renders\anim_verify_<slug>_{core,emotes}.png`
+
+### 6.2. Quy trình 7 bước bắt buộc bên trong pipeline
+1. **Giải mã Meshopt (`decode_meshopt_glb.mjs`):** Giải nén `EXT_meshopt_compression`, khử lượng tử `NORMAL` về `FLOAT32`, bỏ `TANGENT`, dồn toàn bộ `bufferViews` về `buffers[0]` (tránh lỗi `KeyError: 1` của Blender khi file Tripo dùng `buffer: 1`).
+2. **Giảm lưới bằng QEM (`gltfpack -si <ratio> -noq -v`):** Giảm từ `~5M tris` xuống `~32,500 tris` nhưng giữ nguyên smooth vertex normals và đúng ranh giới UV island (thêm `-noq` để Blender nhập trực tiếp dạng float32 không bị gãy normal).
+3. **Tách texture gốc (`prep_tripo_orig_textures.py`):** Resize nguyên bản 3 map với `Image.LANCZOS`: `Color_2048.jpg` (q92), `ORM_1024.jpg` (q90), `NormalGL_1024.png` (Strength `1.0`).
+4. **Gắn xương & vá seam (`rig_tripo_to_gitro.py`):**
+   - Xoay hướng `-Y` (đặt `rotation_mode = "XYZ"` trước khi xoay), scale đúng `1.750m` (nam) hoặc `1.680m` (nữ).
+   - Tự đo mốc sải tay/đầu/đũng/bàn tay **tách tóc sau lưng** (đo khuỷu/cổ tay trước rồi lọc `sh` theo `|y - el.y| < 0.045`, canh trục thân bằng vùng eo `0.52..0.64 * target_h`, khóa tóc sau lưng chỉ nhận trọng số `Head`/`Spine2`).
+   - Có hỗ trợ cờ tùy chọn `--arm-plump`, `--arm-length-scale`, `--shoulder-out` cho nhân vật có tay mảnh/dài (biến dạng trơn trên đúng tọa độ đỉnh trùng UV seam nên không rách seam).
+   - Chuyển trọng số từ `Body_*` của phôi gốc, làm mượt thân/vai (`factor=0.5, repeat=6`), đẩy mốc cắt thân ra ngoài cơ delta (`|x| > sh_x + 0.117`).
+   - Cô lập 2 chân chỉ dưới mốc đũng thật (`MEASURED_CROTCH_Z - 0.020`) và pha mượt `mixamorigHips` qua vùng đũng quần rộng (không rách khi `Sit`, không xoắn khi `Walk`).
+   - Gán trọng số ngón tay giải tích (`Middle1..3` cho 4 ngón, `Thumb1..3` cho ngón cái) để `curlFingers` không bị gai nhọn.
+   - Gọi `sync_coincident_seam_weights(obj, eps=2e-4)` **sau** `vertex_group_limit_total(limit=4)` và `vertex_group_normalize_all` để ép các đỉnh trùng tọa độ tại đường cắt UV có cùng trọng số top 4.
+5. **Chuẩn hóa hệ trục (`export_gitro_glb.py`):** Gỡ node bọc `Base_Armature`, chuẩn hóa 64 xương và `inverseBindMatrices` trùng `banhkha.glb` (`max_err = 0.00e+00`).
+6. **Kiểm định seam định lượng (`check_glb_seams.py`):** Bắt buộc đạt **`WEIGHT_MISMATCH_GT_0.01=0`** và **`MAX_WDIFF=0.000000`** trên cả `LOD0` lẫn `LOD1` trước khi nén.
+7. **Nén đóng gói WebGL (`convert_glb_textures_webp.py` + `gltfpack`):**
+   - Chuyển texture sang `EXT_texture_webp` **trước** khi chạy `gltfpack` (tránh lệch `byteOffset` của `EXT_meshopt_compression`).
+   - Nén buffer bằng `gltfpack -cc -kn -km -ce ext -v` (giảm `~72–74%` dung lượng, còn `~665–733 KB` kể cả `LOD1`).
+   - Khôi phục tên node/mesh (`restore_lod_mesh_names`) theo đúng số tam giác vì `gltfpack` xóa tên về `None`; phía `AssetLoader.ts` nhận diện `LOD1` bằng regex `/_LOD1(_\d+)?$/i`.
+8. **Kiểm thử Three.js thật (`run_anim_verify.py`):** Chạy trực tiếp trên **file `.glb` đã nén cuối** và gói animation `gitro_anims.glb`, đối chiếu trên đủ 6 tư thế cốt lõi và 6 emote (`23/23` xương, `LOD1` ẩn mặc định, `PAGE_ERRORS=0`).
+
+### 6.3. Các lỗi đã gặp & quy tắc cấm tuyệt đối
+- **Cấm** dùng lưới voxel (`predecimate_glb.py`), Blender `DECIMATE`, `remove_doubles`, hoặc `customdata_custom_splitnormals_clear` trên model Tripo — sẽ phá hủy normal mượt, làm bệt mặt/kính và tạo vết rách UV.
+- **Cấm** kiểm tra `"orm" in name.lower()` trước `"normal"` (vì chuỗi `"orm"` nằm trong `"normal"` sẽ gán nhầm ORM vào khe Normal Map).
+- **Cấm** gán `rotation_euler` trên mesh nhập từ glTF mà quên đặt `obj.rotation_mode = "XYZ"` (`io_scene_gltf2` mặc định để `QUATERNION`).
+- **Cấm** chạy `npm run build` song song với Playwright / SwiftShader trên máy ít RAM; luôn chạy tuần tự.
+- **Lưu ý** điều kiện đầu vào: model nguồn phải ở tư thế **T-Pose** (`HANDS_YNORM >= 0.70`), 2 chân tách rời rõ, và chỉ đưa vào `public/assets/mixamo-champions/` sau khi người dùng duyệt cả 3 cổng ảnh nghiệm thu.

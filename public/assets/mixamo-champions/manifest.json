@@ -1,18 +1,8 @@
 {
   "champions": {
-    "male": "./assets/mixamo-champions/base_male.glb",
-    "female": "./assets/mixamo-champions/base_female.glb",
-    "gentleman": "./assets/mixamo-champions/gentleman.glb?v=3",
-    "banhkha": "./assets/mixamo-champions/banhkha.glb?v=3"
+    "redflame": "./assets/mixamo-champions/redflame.glb?v=4",
+    "streetman": "./assets/mixamo-champions/streetman.glb?v=4"
   },
-  "anims": {
-    "idle": "./assets/mixamo-anims/idle.fbx",
-    "walk": "./assets/mixamo-anims/walk.fbx",
-    "laugh": "./assets/mixamo-anims/laugh.fbx",
-    "clap": "./assets/mixamo-anims/clap.fbx",
-    "jump": "./assets/mixamo-anims/jump.fbx",
-    "wave": "./assets/mixamo-anims/wave.fbx",
-    "flex": "./assets/mixamo-anims/flex.fbx",
-    "shrug": "./assets/mixamo-anims/shrug.fbx"
-  }
+  "animsBundle": "./assets/mixamo-anims/gitro_anims.glb?v=1",
+  "anims": {}
 }

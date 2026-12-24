@@ -74,7 +74,7 @@ const SESSION_COOKIE_NAME = 'bida3d_session';
 const SESSION_TTL_SEC = 30 * 24 * 3600;
 const WS_TICKET_TTL_SEC = 120;
 const PBKDF2_ITERATIONS = 100_000;
-const VALID_CHAMPIONS = new Set(['male', 'female', 'gentleman', 'banhkha']);
+const VALID_CHAMPIONS = new Set(['redflame', 'streetman']);
 const USERNAME_REGEX = /^[a-z0-9._-]{3,24}$/;
 const SOLE_ADMIN_USERNAME = SHARED_SOLE_ADMIN_USERNAME;
 const GOOGLE_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
@@ -501,8 +501,9 @@ function normalizeUsername(raw) {
   return String(raw ?? '').trim().toLowerCase();
 }
 
-function sanitizeChampion(raw, fallback = 'male') {
-  const s = String(raw ?? '').trim().toLowerCase();
+function sanitizeChampion(raw, fallback = 'redflame') {
+  const mapped = String(raw ?? '').trim().toLowerCase();
+  const s = mapped === 'banhkha' ? 'streetman' : mapped;
   return VALID_CHAMPIONS.has(s) ? s : fallback;
 }
 
@@ -1042,7 +1043,7 @@ export function settleRankedMatch({ matchKey, gameMode = 'pool8', earlyAborted =
           won,
           oppUid: oppOutcome ? oppOutcome.u.id : '',
           oppName: oppOutcome ? oppOutcome.u.displayName : 'Đối thủ',
-          oppChampion: oppOutcome ? sanitizeChampion(oppOutcome.u.selectedChampion) : 'male',
+          oppChampion: oppOutcome ? sanitizeChampion(oppOutcome.u.selectedChampion) : 'redflame',
           highRun: o.highRun,
           rpDelta: rankDelta,
           coinsDelta,
@@ -1166,7 +1167,7 @@ export function settleCasualMatch({ matchKey, gameMode = 'pool8', durationMs, sh
         won: o.won,
         oppUid: oppOutcome ? oppOutcome.u.id : '',
         oppName: oppOutcome ? oppOutcome.u.displayName : 'Đối thủ',
-        oppChampion: oppOutcome ? sanitizeChampion(oppOutcome.u.selectedChampion) : 'male',
+        oppChampion: oppOutcome ? sanitizeChampion(oppOutcome.u.selectedChampion) : 'redflame',
         highRun: o.highRun,
         rpDelta: 0,
         coinsDelta,
@@ -2134,8 +2135,8 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         recordFailure(regDailyKey, REGISTER_DAILY_WINDOW_MS);
         recordFailure(regSubnetKey, 60 * 60_000);
       }
-      const rawChamp = sanitizeChampion(body.selectedChampion, 'male');
-      const selectedChampion = FREE_CHAMPIONS.includes(rawChamp) ? rawChamp : 'male';
+      const rawChamp = sanitizeChampion(body.selectedChampion, 'redflame');
+      const selectedChampion = FREE_CHAMPIONS.includes(rawChamp) ? rawChamp : 'redflame';
       const now = Date.now();
       const id = `u_${crypto.randomBytes(12).toString('hex')}`;
       const user = {
@@ -3440,7 +3441,7 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
           won,
           oppUid: '',
           oppName: sanitizeDisplayName(body.oppName, 'AI'),
-          oppChampion: sanitizeChampion(body.oppChampion, 'female'),
+          oppChampion: sanitizeChampion(body.oppChampion, 'streetman'),
           highRun: rawRun,
           rpDelta: 0,
           coinsDelta,
@@ -3541,8 +3542,8 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         }
         recordFailure(gRegKey, REGISTER_WINDOW_MS);
         const id = `u_${crypto.randomBytes(12).toString('hex')}`;
-        const rawSeedChamp = sanitizeChampion(body.selectedChampion, 'male');
-        const seedChamp = FREE_CHAMPIONS.includes(rawSeedChamp) ? rawSeedChamp : 'male';
+        const rawSeedChamp = sanitizeChampion(body.selectedChampion, 'redflame');
+        const seedChamp = FREE_CHAMPIONS.includes(rawSeedChamp) ? rawSeedChamp : 'redflame';
         const rawSeedName =
           body.displayName && body.displayName !== 'Cơ thủ'
             ? sanitizeDisplayName(body.displayName, verifiedGoogle.name)

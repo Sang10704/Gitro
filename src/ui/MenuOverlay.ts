@@ -174,6 +174,7 @@ interface MenuCallbacks {
   onHallIdleSound?: (kind: 'recon' | 'angler') => void;
   hallPlaySounds?: HallPlaySounds;
   onUiClick?: (variant?: UiClickVariant) => void;
+  onHallActiveChange?: (active: boolean) => void;
 }
 type Page = 'auth'|'home'|'wardrobe'|'profile'|'settings'|'offline'|'setup'|'online-mode'|'halls'|'ranked'|'ranked-stage'|'online'|'leaderboard'|'room'|'admin';
 const DISCORD_INVITE_URL = 'https://discord.gg/eJ36NPtkkv';
@@ -213,7 +214,7 @@ export class MenuOverlay {
   private busy = false;
   private voiceSnap: VoiceSnapshot | null = null;
   private lastVoiceErr = '';
-  private equipped = champions.find(c=>c===get('champ')) ?? 'male';
+  private equipped = champions.find(c=>c===get('champ')) ?? 'redflame';
   private selected = this.equipped;
   private showLobbyCue = get('showLobbyCue') !== '0';
   private cueToggle() {
@@ -332,7 +333,7 @@ export class MenuOverlay {
   spectator = false;
   config:MatchConfig = {
     gameMode:'pool8',mapId:pickRandomMapId(),matchMode:'online',aiDifficulty:'medium',assistLevel:'short',
-    strokeStyle:'pullRelease',autoChalk:false,p1Champion:this.equipped,p2Champion:'female',
+    strokeStyle:'pullRelease',autoChalk:false,p1Champion:this.equipped,p2Champion:'streetman',
     p1Cue:this.equippedCue,p2Cue:'classic',
     p1Name:this.nick,p2Name:'AI',targetScore:12,
   };
@@ -607,7 +608,7 @@ export class MenuOverlay {
     this.go(this.room?'room':'home');
   }
   hide() {
-    this.tour?.dispose();this.tour=undefined;
+    if (this.tour) { this.tour.dispose(); this.tour = undefined; this.cb.onHallActiveChange?.(false); }
     this.visible = false;
     this.dialog.close();
     this.dismissWorldInvite();
@@ -1605,7 +1606,7 @@ export class MenuOverlay {
   }
   private go(page:Page) {
     if (this.page === 'wardrobe' && page !== 'wardrobe') this.cb.stopMusicPreview();
-    this.tour?.dispose();this.tour=undefined;
+    if (this.tour) { this.tour.dispose(); this.tour = undefined; if (page !== 'halls') this.cb.onHallActiveChange?.(false); }
     if (page !== 'auth' && this.profileMgr && !this.profileMgr.isAuthenticated()) {
       page = 'auth';
     }
@@ -1648,7 +1649,8 @@ export class MenuOverlay {
     this.pane.innerHTML=this.screen();
     this.emitPageActivity(page);
     if(page==='halls')void import('../halls/HallSession').then(({HallSession})=>{
-      if(this.visible && this.page==='halls' && !this.tour)
+      if(this.visible && this.page==='halls' && !this.tour){
+        this.cb.onHallActiveChange?.(true);
         this.tour=new HallSession({
           assets:this.assets,
           initialHallId:this.activeHallId,
@@ -1695,7 +1697,9 @@ export class MenuOverlay {
           },
           onUiClick:(v)=>this.cb.onUiClick?.(v ?? 'tap'),
         });
+      }
     }).catch(error=>{
+      this.cb.onHallActiveChange?.(false);
       console.error(error);
       if(this.visible && this.page==='halls'){
         this.go('online');
@@ -4049,7 +4053,7 @@ export class MenuOverlay {
     const caromRate = caromSt.matches > 0 ? `${Math.round((caromSt.wins / caromSt.matches) * 100)}%` : '—';
     const cueId = normalizeCueId(p.selectedCue);
     const cueThumb = getCueCardThumbnailDataUrl(cueId);
-    const champInfo = CHAMPIONS[p.selectedChampion] ?? CHAMPIONS.male;
+    const champInfo = CHAMPIONS[p.selectedChampion] ?? CHAMPIONS.redflame;
     const liveInfo = this.formatLiveStatusBadge(p.live, p.lastSeenAt);
 
     let relationActions = '';
@@ -6945,7 +6949,7 @@ export class MenuOverlay {
       p1Name:seats[0]?.name || room.hostName,p1Champion:seats[0]?.champion || room.hostChampion,
       p1Cue:normalizeCueId(seats[0]?.cue),
       p1RankPoints:seats[0]?.rankPoints,
-      p2Name:seats[1]?.name || 'AI',p2Champion:seats[1]?.champion || 'female',
+      p2Name:seats[1]?.name || 'AI',p2Champion:seats[1]?.champion || 'streetman',
       p2Cue:normalizeCueId(seats[1]?.cue)});
     this.cb.onPreviewMap?.(normalizeMapId(room.mapId));
     if(!this.visible) return;
@@ -7323,6 +7327,7 @@ export class MenuOverlay {
     this.returnHallTableIdx = req.tableIndex;
     this.tour?.dispose();
     this.tour = undefined;
+    this.cb.onHallActiveChange?.(false);
 
     // Immediate solo play on an empty Hall table (just like Practice mode, returning straight to this table!)
     if (req.soloPractice) {

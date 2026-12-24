@@ -46,6 +46,7 @@ const {
   buildDiscordInvitePayload,
   parseDiscordWebhookUrl,
 } = await import('../server/discordInvite.mjs');
+const {orientCue} = await vite.ssrLoadModule('/src/scene/CueStroke.ts');
 await vite.close();
 
 function match(gameMode, count) {
@@ -211,14 +212,14 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
   };
   table.initialize(room);
   table.arrive(room, 'g1');
-  table.route(room, 'g1', JSON.stringify({ type: 'guest_pick', name: 'Guest', champion: 'naruto', cue: 'mop', ready: true }), peers);
+  table.route(room, 'g1', JSON.stringify({ type: 'guest_pick', name: 'Guest', champion: 'gentleman', cue: 'mop', ready: true }), peers);
   const initBalls = createInitialBalls('carom3c', createTableSpec('carom3c'));
   table.route(
     room,
     'h1',
     JSON.stringify({
       type: 'start_match',
-      config: { gameMode: 'carom3c', matchMode: 'online', p1Champion: 'braum', p2Champion: 'naruto', targetScore: 12 },
+      config: { gameMode: 'carom3c', matchMode: 'online', p1Champion: 'braum', p2Champion: 'gentleman', targetScore: 12 },
       balls: initBalls,
     }),
     peers
@@ -229,6 +230,7 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
   assert.equal(room.liveMatch.config.p2Cue, 'mop');
   const onlineState = createInitialMatchState(room.liveMatch.config);
   assert.equal(onlineState.players[0].cue, 'bamboo');
+  assert.equal(onlineState.players[1].champion, 'gentleman');
   assert.equal(onlineState.players[1].cue, 'mop');
 
   // Out-of-turn Guest take_shot must receive shot_rejected + match_resync rather than silent hang
@@ -275,6 +277,34 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
   table.route(room, 'g1', JSON.stringify({ type: 'request_resync' }), peers);
   assert.ok(sentGuest.some(p => p.type === 'match_resync'));
   assert.ok(sentHost.some(p => p.type === 'request_resync' && p.requesterSeat === 1));
+
+  // A viewer joining mid-game keeps their own equipment and visibility.
+  table.arrive(room,'viewer',true);
+  for (const showCue of [true,false]) {
+    table.route(room,'viewer',JSON.stringify({type:'guest_join',name:'Viewer',champion:'gentleman',cue:'dongson',showCue}),peers);
+    table.publish(room,{},peers);
+    for(const packets of [sentHost,sentGuest]){
+      const spectator=packets.at(-1).spectators[0];
+      assert.equal(spectator.cue,'dongson');
+      assert.equal(spectator.showCue,showCue);
+    }
+  }
+
+  room.liveMatch.match.gameOver = true;
+  room.liveMatch.match.winnerIndex = 1;
+  table.route(room,'h1',JSON.stringify({type:'rematch',config:{...room.liveMatch.config,openingSeat:0},balls:initBalls}),peers);
+  assert.equal(room.turn,1);
+  for (const packets of [sentHost,sentGuest]) {
+    assert.equal(packets.at(-1).type,'rematch');
+    const next = createInitialMatchState(packets.at(-1).config);
+    assert.equal(next.activePlayerIndex,1);
+    assert.match(next.statusBanner,/Guest/);
+    assert.equal(next.shotCount,0);
+    assert.equal(getActiveCueBallId(next),0);
+  }
+  const ai = createInitialMatchState({...room.liveMatch.config,matchMode:'ai',openingSeat:1});
+  assert.ok(ai.players[ai.activePlayerIndex].isAI);
+
 }
 
 // 4. Procedural 3D Cues (15 models, including Silver-Master Rank cues) & High-Contrast Tournament Ball Set (19 balls)
@@ -287,22 +317,45 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
   }
   const cueTemplates = buildProceduralCueTemplates(dummyEnv);
   assert.deepEqual(Object.keys(cueTemplates).sort(), [...CUE_IDS].sort());
-  assert.equal(CUE_IDS.length, 15);
-  assert.equal(CUES.pvc.name, 'Ống nước');
-  assert.equal(CUES.bamboo.name, 'Cây tre');
-  assert.equal(CUES.mop.name, 'Cây lau');
-  assert.equal(CUES.tube.name, 'Bóng đèn tuýp');
-  assert.equal(CUES.ruler.name, 'Thước gỗ giáo viên');
+  assert.equal(CUE_IDS.length, 19);
+  assert.equal(CUES.pointer.name, 'Ngọc Chỉ');
+  for (const id of CUE_IDS) {
+    assert.match(CUES[id].name, /^\S+ \S+$/, id);
+    assert.equal(CUES[id].shortName, CUES[id].name, id);
+  }
+  assert.equal(CUES.classic.name, 'Phong Mộc');
+  assert.equal(CUES.carbon.name, 'Hắc Vân');
+  assert.equal(CUES.phonglon.name, 'Ngân Thương');
+  assert.equal(CUES.dongson.name, 'Yên Trúc');
+  assert.equal(CUES.angler.name, 'Hải Triều');
+  const steel = cueTemplates.phonglon.clone();
+  const fishingCue = cueTemplates.angler.clone();
+  for(let i=0;i<36;i++){
+    const axis=new THREE.Vector3(Math.sin(i),.05,Math.cos(i)).normalize();
+    orientCue(steel.quaternion,axis,'phonglon');
+    assert.ok(steel.getWorldDirection(new THREE.Vector3()).distanceTo(axis)<1e-6);
+    assert.ok(Math.abs(new THREE.Vector3(1,0,0).applyQuaternion(steel.quaternion).y)<1e-6);
+    orientCue(fishingCue.quaternion,axis,'angler');
+    assert.ok(fishingCue.getWorldDirection(new THREE.Vector3()).distanceTo(axis)<1e-6);
+    const box=new THREE.Box3().setFromObject(fishingCue,true);
+    assert.ok(box.min.y>-.028,'Reel below cloth');
+  }
+  assert.equal(CUES.pvc.name, 'Thủy Quản');
+  assert.equal(CUES.bamboo.name, 'Thanh Trúc');
+  assert.equal(CUES.mop.name, 'Phất Trần');
+  assert.equal(CUES.tube.name, 'Huỳnh Quang');
+  assert.equal(CUES.ruler.name, 'Giới Xích');
   assert.equal(CUES.recon.name,'Trinh Sát');
   assert.equal(CUES.flux.name,'Quang Kiếm');
-  assert.equal(CUES.katana.name, 'Kiếm Katana');
-  assert.equal(CUES.silverbolt.name, 'Ngân Tiễn Bạch Ngân');
-  assert.equal(CUES.goldpearl.name, 'Hoàng Kim Khảm Xà Cừ');
-  assert.equal(CUES.platcrystal.name, 'Bạch Kim Thiên Thanh');
-  assert.equal(CUES.diamondice.name, 'Lam Ngọc Băng Giá');
-  assert.equal(CUES.mastercrimson.name, 'Huyết Long Vương Miện');
+  assert.equal(CUES.katana.name, 'Ảnh Đao');
+  assert.equal(CUES.silverbolt.name, 'Ngân Tiễn');
+  assert.equal(CUES.goldpearl.name, 'Hoàng Kim');
+  assert.equal(CUES.platcrystal.name, 'Thiên Thanh');
+  assert.equal(CUES.diamondice.name, 'Lam Ngọc');
+  assert.equal(CUES.mastercrimson.name, 'Huyết Long');
   assert.deepEqual(CUE_PRICES, CUE_ORIGINAL_PRICES);
   const defCatalog = buildDefaultShopCatalog();
+  assert.equal(defCatalog.champions.banhkha.finalPrice, 1599);
   assert.equal(defCatalog.cues.pvc.finalPrice, 250);
   assert.equal(defCatalog.cues.bamboo.finalPrice, 350);
   assert.equal(defCatalog.cues.tube.finalPrice, 380);
@@ -310,6 +363,9 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
   assert.equal(defCatalog.cues.mop.finalPrice, 450);
   assert.equal(defCatalog.cues.katana.finalPrice, 750);
   assert.equal(defCatalog.cues.recon.finalPrice, 1599);
+  assert.equal(defCatalog.cues.phonglon.finalPrice, 1999);
+  assert.equal(defCatalog.cues.angler.finalPrice, 1999);
+  assert.equal(defCatalog.cues.dongson.finalPrice, 9999);
   assert.equal(defCatalog.cues.flux.finalPrice, 1999);
   for (const rc of ['silverbolt', 'goldpearl', 'platcrystal', 'diamondice', 'mastercrimson']) {
     assert.equal(defCatalog.cues[rc].finalPrice, 0);
@@ -388,10 +444,26 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
   for (const cueId of CUE_IDS) {
     const group = cueTemplates[cueId];
     group.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(group);
-    const center = box.getCenter(new THREE.Vector3());
+    const box = new THREE.Box3().setFromObject(group,true);
+    // The reel and the curved blade are intentionally off-axis. Test the shaft itself.
+    const shaft = cueId === 'pointer' ? group.getObjectByName('TelescopicSegment4')
+      : cueId === 'angler' ? group.getObjectByName('AnglerShaft')
+      : cueId === 'phonglon' ? group.getObjectByName('Brushed steel') : group;
+    if (cueId === 'phonglon') {
+      const blade = new THREE.Box3().setFromObject(group.getObjectByName('Forged blade'),true);
+      assert.ok(blade.max.x > .045 && blade.min.x > -.011, 'Single-sided blade');
+      assert.ok(box.min.y > -.016 && box.max.y < .016, 'Steel cue clearance');
+    }
+    assert.ok(shaft);
+    const center = new THREE.Box3().setFromObject(shaft,true).getCenter(new THREE.Vector3());
     assert.ok(Math.abs(box.min.z) < 1e-4, `${cueId} tip must start at z=0 (got ${box.min.z})`);
-    assert.ok(Math.abs(box.max.z - 1.47) < 0.005, `${cueId} butt must reach ~1.47m (got ${box.max.z})`);
+    if (cueId === 'pointer') {
+      assert.ok(Math.abs(box.max.z - 1.4755)<1e-6);
+      const pos=group.getObjectByName('PointerHand').geometry.getAttribute('position');
+      let nearest=Infinity;
+      for(let i=0;i<pos.count;i++)nearest=Math.min(nearest,Math.hypot(pos.getX(i),pos.getY(i),pos.getZ(i)));
+      assert.ok(nearest<1e-6,'Contact on index fingertip');
+    } else assert.ok(Math.abs(box.max.z - 1.47) < 0.005, `${cueId} butt must reach ~1.47m (got ${box.max.z})`);
     assert.ok(Math.abs(center.x) < 0.002 && Math.abs(center.y) < 0.002, `${cueId} shaft must be centered on +Z axis`);
   }
 }
@@ -825,4 +897,140 @@ assert.equal(isAdminAccount('Người Chơi Thường', 'player01'), false);
     }
   }
 }
-console.log('Passed pool group, free-for-all, seat rotation, carom cue, 3D jump-off-table, anti-deadlock, chalk mechanism & Admin identity tests.');
+
+// 9. Free-play / Casual / Room / Hall coin reward rules & anti-abuse verification
+{
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { COIN_REWARDS, CASUAL_PAIR_MAX_REWARDS } = await import('../server/rankRules.mjs');
+  assert.equal(COIN_REWARDS.rank.win, 50);
+  assert.equal(COIN_REWARDS.online.win, 35);
+  assert.equal(COIN_REWARDS.online.loss, 15);
+  assert.equal(COIN_REWARDS.online.forfeit, 0);
+  assert.equal(COIN_REWARDS.ai.win, 15);
+  assert.equal(COIN_REWARDS.ai.loss, 5);
+  assert.equal(CASUAL_PAIR_MAX_REWARDS, 10);
+
+  // Isolated temp GITRO_DATA_DIR so we never touch D:\Gitro\data\users.json
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitro-coin-qa-'));
+  fs.writeFileSync(
+    path.join(tmpDir, 'users.json'),
+    JSON.stringify({
+      users: [
+        { id: 'u_qa_a', username: 'qa_a', displayName: 'QA A', authProvider: 'local', coins: 100, rankPoints: 0, matchesPlayed: 0, wins: 0, highRun: 0, unlockedChampions: ['braum', 'ekko'] },
+        { id: 'u_qa_b', username: 'qa_b', displayName: 'QA B', authProvider: 'local', coins: 100, rankPoints: 0, matchesPlayed: 0, wins: 0, highRun: 0, unlockedChampions: ['braum', 'ekko'] },
+      ],
+    }),
+    'utf8'
+  );
+  const prevDataDir = process.env.GITRO_DATA_DIR;
+  process.env.GITRO_DATA_DIR = tmpDir;
+  try {
+    const store = await import(`../server/profileStore.mjs?coinqa=${Date.now()}`);
+    // 9a. Short match (< 8s AND < 3 shots) must be rejected (anti-farm)
+    const tooShort = store.settleCasualMatch({
+      matchKey: 'qa_short_1',
+      gameMode: 'pool8',
+      durationMs: 3000,
+      shotCount: 1,
+      outcomes: [
+        { userId: 'u_qa_a', seat: 0, won: true },
+        { userId: 'u_qa_b', seat: 1, won: false },
+      ],
+    });
+    assert.equal(tooShort.ok, false, 'Under-8s <3 shots match must not award coins');
+
+    // 9b. Fast legitimate match (< 8s BUT >= 3 shots) awards +35 win / +15 loss
+    const fastValid = store.settleCasualMatch({
+      matchKey: 'qa_fast_valid',
+      gameMode: 'pool9',
+      durationMs: 6500,
+      shotCount: 3,
+      outcomes: [
+        { userId: 'u_qa_a', seat: 0, won: true, highRun: 3 },
+        { userId: 'u_qa_b', seat: 1, won: false, highRun: 1 },
+      ],
+    });
+    assert.equal(fastValid.ok, true);
+    assert.equal(fastValid.results[0].coinsDelta, 35);
+    assert.equal(fastValid.results[0].coins, 135);
+    assert.equal(fastValid.results[1].coinsDelta, 15);
+    assert.equal(fastValid.results[1].coins, 115);
+
+    // 9c. Forfeit win in Room / Hall: winner gets +35 Xu, quitter gets 0 Xu!
+    const forfeitRes = store.settleCasualMatch({
+      matchKey: 'h_hongvan_t0_m1',
+      gameMode: 'pool8',
+      durationMs: 14_000,
+      shotCount: 2,
+      outcomes: [
+        { userId: 'u_qa_a', seat: 0, won: true, forfeit: false },
+        { userId: 'u_qa_b', seat: 1, won: false, forfeit: true },
+      ],
+    });
+    assert.equal(forfeitRes.ok, true);
+    assert.equal(forfeitRes.results[0].coinsDelta, 35);
+    assert.equal(forfeitRes.results[0].coins, 170);
+    assert.equal(forfeitRes.results[1].coinsDelta, 0, 'Quitter must receive 0 coins on forfeit');
+    assert.equal(forfeitRes.results[1].coins, 115);
+
+    // 9d. Duplicate matchKey idempotency check (must not double-award!)
+    const dupRes = store.settleCasualMatch({
+      matchKey: 'h_hongvan_t0_m1',
+      gameMode: 'pool8',
+      durationMs: 14_000,
+      shotCount: 2,
+      outcomes: [
+        { userId: 'u_qa_a', seat: 0, won: true },
+        { userId: 'u_qa_b', seat: 1, won: false },
+      ],
+    });
+    assert.equal(dupRes.alreadySettled, true);
+
+    // 9e. Logged-in winner vs Guest opponent (only 1 authenticated outcome) -> still awards +35 Xu!
+    const vsGuest = store.settleCasualMatch({
+      matchKey: 'h_lamdien_t2_guest',
+      gameMode: 'carom3c',
+      durationMs: 25_000,
+      shotCount: 5,
+      outcomes: [{ userId: 'u_qa_a', seat: 0, won: true, highRun: 4 }],
+    });
+    assert.equal(vsGuest.ok, true);
+    assert.equal(vsGuest.results[0].coinsDelta, 35);
+    assert.equal(vsGuest.results[0].coins, 205);
+
+    // 9f. Same-pair casual reward cap triggers cleanly AFTER 10 matches in 4h (2 already recorded above: 9b + 9c)
+    for (let k = 3; k <= CASUAL_PAIR_MAX_REWARDS; k++) {
+      const r = store.settleCasualMatch({
+        matchKey: `qa_pair_${k}`,
+        gameMode: 'pool8',
+        durationMs: 15_000,
+        shotCount: 4,
+        outcomes: [
+          { userId: 'u_qa_a', seat: 0, won: true },
+          { userId: 'u_qa_b', seat: 1, won: false },
+        ],
+      });
+      assert.equal(r.pairCapped, false, `Match #${k} should still award coins`);
+      assert.equal(r.results[0].coinsDelta, 35);
+    }
+    const capped11 = store.settleCasualMatch({
+      matchKey: 'qa_pair_11',
+      gameMode: 'pool8',
+      durationMs: 15_000,
+      shotCount: 4,
+      outcomes: [
+        { userId: 'u_qa_a', seat: 0, won: true },
+        { userId: 'u_qa_b', seat: 1, won: false },
+      ],
+    });
+    assert.equal(capped11.pairCapped, true, '11th match between same pair in 4h must be pair-capped');
+    assert.equal(capped11.results[0].coinsDelta, 0);
+  } finally {
+    if (prevDataDir === undefined) delete process.env.GITRO_DATA_DIR;
+    else process.env.GITRO_DATA_DIR = prevDataDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+console.log('Passed pool group, free-for-all, seat rotation, carom cue, 3D jump-off-table, anti-deadlock, chalk mechanism, coin settlement & Admin identity tests.');

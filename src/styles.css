@@ -62,9 +62,10 @@ select {
 
 #app {
   position: fixed;
-  inset: 0;
-  width: 100%;
-  height: 100dvh;
+  inset: var(--game-top, 0px) auto auto var(--game-left, 0px);
+  width: var(--game-width, 100%);
+  height: var(--game-height, 100dvh);
+  contain: layout;
   overflow: hidden;
   overscroll-behavior: none;
   touch-action: none;
@@ -214,7 +215,7 @@ select:focus-visible,
 
 /* ================= MENU OVERLAY (BLACK & WHITE SWISS) ================= */
 #menu-root {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 40;
   pointer-events: none;
@@ -1150,7 +1151,7 @@ dialog.bw-dialog::backdrop {
 
 /* ================= IN-GAME MINIMALIST HUD ================= */
 #hud-root {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 20;
   pointer-events: none;
@@ -1546,6 +1547,40 @@ dialog.bw-dialog::backdrop {
   font-variant-numeric: tabular-nums;
   min-inline-size: 3.4ch;
   text-align: right;
+}
+
+.hud-lang-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.hud-lang-btn {
+  min-width: 38px;
+  min-height: 28px;
+  padding: 2px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(9, 21, 25, 0.9);
+  color: #fff9ed;
+  font: inherit;
+  font-size: 0.76rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.hud-lang-btn:hover {
+  border-color: var(--match-gold, #f4d194);
+  color: var(--match-gold, #f4d194);
+}
+
+.hud-lang-btn[aria-pressed="true"] {
+  background: var(--match-gold, #f4d194);
+  border-color: transparent;
+  color: #091519;
 }
 
 .hud-settings-btn {
@@ -3308,7 +3343,8 @@ dialog.bw-dialog::backdrop {
   #hud-root,
   #perf-telemetry-bar,
   #hud-net-modal,
-  #game-canvas {
+  #game-canvas,
+  .hall-tour {
     visibility: hidden !important;
     pointer-events: none !important;
   }
@@ -3317,8 +3353,8 @@ dialog.bw-dialog::backdrop {
 /* ================= PRO TELEMETRY BAR (TOP-LEFT FPS & PING MS) ================= */
 .perf-telemetry-bar {
   position: fixed;
-  inset-block-start: max(7px, env(safe-area-inset-top, 0px));
-  inset-inline-start: max(10px, env(safe-area-inset-left, 0px));
+  inset-block-start: calc(var(--game-top, 0px) + max(7px, env(safe-area-inset-top, 0px)));
+  inset-inline-start: calc(var(--game-left, 0px) + max(10px, env(safe-area-inset-left, 0px)));
   z-index: 88;
   display: inline-flex;
   align-items: center;
@@ -3486,6 +3522,32 @@ dialog.bw-dialog::backdrop {
   stroke-width: 2;
 }
 
+.hud-coadmin-shield {
+  display: inline-flex;
+  align-items: center;
+  color: #60a5fa;
+  margin-right: 3px;
+  flex-shrink: 0;
+}
+
+.hud-coadmin-shield svg {
+  width: 12px;
+  height: 12px;
+}
+
+.hud-verified-badge {
+  display: inline-flex;
+  align-items: center;
+  color: #38bdf8;
+  margin-left: 3px;
+  flex-shrink: 0;
+}
+
+.hud-verified-badge svg {
+  width: 12px;
+  height: 12px;
+}
+
 /* ---- Subtle Top-Left Auto-Fade Match Chat & Quick-Chat Drawer ---- */
 .hud-chat-btn {
   position: relative;
@@ -3565,6 +3627,8 @@ dialog.bw-dialog::backdrop {
   flex-direction: column;
   gap: 0.42rem;
   padding: 0.58rem;
+  max-height: calc(var(--vv-height, 100dvh) - 46px);
+  overflow-y: auto;
   border-radius: 11px;
   background: rgba(12, 14, 18, 0.88);
   backdrop-filter: blur(14px);
@@ -4276,6 +4340,42 @@ dialog.bw-dialog::backdrop {
   height: 13px;
 }
 
+.hud-voice-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.hud-voice-kick-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 3px 9px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 700;
+  border: 1px solid rgba(248, 113, 113, 0.58);
+  background: rgba(127, 29, 29, 0.72);
+  color: #fecaca;
+  cursor: pointer;
+  flex: none;
+}
+
+.hud-voice-kick-btn:not(:disabled):hover {
+  background: rgba(185, 28, 28, 0.92);
+  color: #fff;
+}
+
+.hud-voice-kick-btn:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(15, 23, 28, 0.65);
+  color: #94a3b8;
+}
+
 .hud-voice-mute-btn {
   display: inline-flex;
   align-items: center;
@@ -4369,7 +4469,7 @@ body:has(#menu-root:not([hidden]) .club[data-page=wardrobe]) .perf-telemetry-bar
   body:has(#menu-root:not([hidden]) .club:is([data-page=online],[data-page=admin],[data-page=leaderboard])) .perf-telemetry-bar {
     inset-inline-start: 50%;
     transform: translateX(-50%);
-    inset-block-start: 1px;
+    inset-block-start: calc(var(--game-top, 0px) + max(1px, env(safe-area-inset-top)));
   }
 }
 
@@ -4498,8 +4598,8 @@ body:has(#menu-root:not([hidden]) .club[data-page=wardrobe]) .perf-telemetry-bar
   .hud-dock-right .hud-charge-content {gap:.2rem;flex-wrap:wrap;justify-content:center;}
 }
 @media (max-width:700px) {
-  body:has(#hud-root .hud-top) .perf-telemetry-bar {flex-direction:column;font-size:9px;gap:3px;padding:4px;}
-  body:has(#hud-root .hud-top) .perf-telemetry-bar :is(.perf-dot,.perf-sep) {display:none;}
+  body:has(#hud-root:not([hidden]) .hud-top):not(:has(.is-live-hall)) .perf-telemetry-bar {flex-direction:column;font-size:9px;gap:3px;padding:4px;}
+  body:has(#hud-root:not([hidden]) .hud-top):not(:has(.is-live-hall)) .perf-telemetry-bar :is(.perf-dot,.perf-sep) {display:none;}
 }
 .gameover-friend-btn {
   margin-inline-start: 0.3rem;
@@ -4772,4 +4872,420 @@ body:has(#menu-root:not([hidden]) .club[data-page=wardrobe]) .perf-telemetry-bar
   #hud-root .hud-settings-list {gap:5px}
   #hud-root .hud-settings-field {display:grid;grid-template-columns:minmax(190px,1fr) 1fr;gap:14px;align-items:center;padding:4px 0}
   #hud-root .hud-settings-head {padding-bottom:6px}
+}
+
+/* Persistent fixed walk joystick (never detached on HUD rebuilds) */
+.hud-joystick-fixed {
+  position: fixed !important;
+  left: max(0.75rem, env(safe-area-inset-left, 0px));
+  bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+  z-index: 25;
+  opacity: var(--hud-opacity, 1);
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+.joystick-pad-spacer {
+  width: 102px;
+  height: 102px;
+  pointer-events: none;
+  flex-shrink: 0;
+}
+@media (max-width: 900px) {
+  .joystick-pad-spacer {
+    width: 86px;
+    height: 86px;
+  }
+}
+@media (max-height: 500px) {
+  .hud-joystick-fixed {
+    left: max(0.55rem, env(safe-area-inset-left, 0px));
+    bottom: max(0.4rem, env(safe-area-inset-bottom, 0px));
+  }
+  .joystick-pad-spacer {
+    width: 78px;
+    height: 78px;
+  }
+}
+
+/* ── HUD Layout Editor (Zero-Slop Precision Overlay) ───────────────── */
+.hud-editor-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  background: rgba(3, 10, 12, 0.56);
+  backdrop-filter: blur(2px);
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  font-family: 'Inter', system-ui, sans-serif;
+  color: #f4f7f6;
+}
+.hud-editor-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.05) 1px, transparent 1px);
+  background-size: 48px 48px;
+}
+.hud-editor-grid::before,
+.hud-editor-grid::after {
+  content: '';
+  position: absolute;
+  background: rgba(244, 211, 149, 0.16);
+}
+.hud-editor-grid::before {
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+}
+.hud-editor-grid::after {
+  top: 50%;
+  left: 0;
+  right: 0;
+  height: 1px;
+}
+
+.hud-editor-bar {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 98;
+  width: min(460px, 92vw);
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: rgba(9, 21, 24, 0.94);
+  border: 1px solid rgba(220, 235, 229, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.hud-editor-bar-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.hud-editor-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #9bb1ad;
+}
+.hud-editor-selected {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #f4d395;
+  margin-right: auto;
+}
+.hud-editor-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.hud-ed-btn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 5px;
+  border: 1px solid rgba(220, 235, 229, 0.22);
+  background: rgba(255, 255, 255, 0.04);
+  color: #e6efed;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.hud-ed-btn:hover {
+  border-color: rgba(244, 211, 149, 0.55);
+  color: #fff;
+}
+.hud-ed-btn.is-primary {
+  background: #f4d395;
+  border-color: #f4d395;
+  color: #16140f;
+}
+.hud-ed-btn.is-primary:hover {
+  background: #ffe1aa;
+}
+.hud-editor-bar-scale {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(220, 235, 229, 0.12);
+}
+.hud-ed-scale-lbl {
+  font-size: 12px;
+  color: #b4c7c3;
+  flex-shrink: 0;
+}
+.hud-ed-step {
+  width: 26px;
+  height: 26px;
+  border-radius: 4px;
+  border: 1px solid rgba(220, 235, 229, 0.24);
+  background: rgba(255, 255, 255, 0.04);
+  color: #f4f7f6;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.hud-ed-range {
+  flex: 1;
+  min-width: 80px;
+  -webkit-appearance: none;
+  appearance: none;
+  height: 24px;
+  background: transparent;
+  cursor: pointer;
+}
+.hud-ed-range::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 999px;
+  background: linear-gradient(to right, #f4d395 0%, #f4d395 var(--pct, 36%), rgba(255, 255, 255, 0.2) var(--pct, 36%), rgba(255, 255, 255, 0.2) 100%);
+}
+.hud-ed-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5.5px;
+  border-radius: 50%;
+  background: #f4d395;
+  border: 2px solid #091518;
+}
+.hud-ed-scale-val,
+.hud-ed-pos-val {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #d6e2df;
+  flex-shrink: 0;
+}
+.hud-ed-pos-val {
+  color: #8ca39e;
+  min-width: 58px;
+  text-align: right;
+}
+
+/* Draggable control ghosts positioned at real HUD anchors */
+.hud-ed-item {
+  position: fixed;
+  z-index: 96;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 26, 30, 0.72);
+  border: 1px dashed rgba(255, 255, 255, 0.45);
+  border-radius: 8px;
+  cursor: grab;
+  touch-action: none;
+}
+.hud-ed-item.is-selected {
+  border: 1.5px solid #f4d395;
+  background: rgba(20, 38, 42, 0.86);
+  z-index: 97;
+}
+.hud-ed-item.is-dragging {
+  cursor: grabbing;
+}
+.hud-ed-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #e6efed;
+  pointer-events: none;
+  text-align: center;
+  padding: 0 4px;
+  white-space: nowrap;
+}
+.hud-ed-item.is-selected .hud-ed-label {
+  color: #f4d395;
+}
+
+.hud-ed-item.is-ctrl-scorebar { top: 10px; left: 50%; margin-left: -170px; width: 340px; height: 52px; }
+.hud-ed-item.is-ctrl-tools { top: 10px; right: 12px; width: 42px; height: 42px; }
+.hud-ed-item.is-ctrl-chatBtn { top: 10px; right: 62px; width: 42px; height: 42px; }
+.hud-ed-item.is-ctrl-joystick { bottom: 12px; left: 12px; width: 86px; height: 86px; border-radius: 50%; }
+.hud-ed-item.is-ctrl-emote { bottom: 108px; left: 12px; width: 44px; height: 44px; border-radius: 50%; }
+.hud-ed-item.is-ctrl-cueFace { bottom: 12px; right: 170px; width: 78px; height: 78px; border-radius: 50%; }
+.hud-ed-item.is-ctrl-power { bottom: 26px; right: 12px; width: 148px; height: 48px; }
+.hud-ed-item.is-ctrl-enterAim { bottom: 12px; right: 12px; width: 112px; height: 44px; }
+.hud-ed-item.is-ctrl-chalkBtn { bottom: 68px; right: 12px; width: 92px; height: 38px; }
+.hud-ed-item.is-ctrl-sofaBtn { bottom: 114px; right: 12px; width: 92px; height: 38px; }
+
+@media (max-height: 500px) {
+  .hud-ed-item.is-ctrl-scorebar { top: 6px; margin-left: -135px; width: 270px; height: 44px; }
+  .hud-ed-item.is-ctrl-joystick { bottom: 8px; left: 10px; width: 78px; height: 78px; }
+  .hud-ed-item.is-ctrl-emote { bottom: 94px; left: 10px; width: 40px; height: 40px; }
+  .hud-editor-bar { width: min(400px, 86vw); padding: 9px 12px; gap: 7px; }
+}
+
+.club .settings-layout-btn {
+  width: 100%;
+  justify-content: center;
+  border: 1px solid rgba(220, 235, 229, 0.24);
+  background: rgba(255, 255, 255, 0.04);
+  color: #f4f7f6;
+  font-size: 0.9em;
+  font-weight: 550;
+  min-height: 40px;
+}
+.club .settings-layout-btn:hover {
+  border-color: rgba(244, 211, 149, 0.65);
+  color: var(--gold);
+}
+
+.hud-editor-phases {
+  display: inline-flex;
+  border: 1px solid rgba(220, 235, 229, 0.2);
+  border-radius: 5px;
+  overflow: hidden;
+  margin-right: auto;
+}
+.hud-ed-phase {
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  background: transparent;
+  color: #9eb3af;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.hud-ed-phase.is-active {
+  background: rgba(244, 211, 149, 0.16);
+  color: #f4d395;
+}
+.hud-editor-bar-scale .hud-editor-selected {
+  font-size: 12px;
+  margin-right: 0;
+  min-width: 78px;
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hud-ed-item[hidden] {
+  display: none !important;
+}
+.hud-ed-item.is-ctrl-chalkBtn { bottom: 64px; right: 12px; width: 92px; height: 38px; }
+.hud-ed-item.is-ctrl-sofaBtn { bottom: 110px; right: 12px; width: 92px; height: 38px; }
+
+/* Low-end GPUs, low graphics preset & reduced-transparency users: skip expensive backdrop blur compositing. */
+html.low-end-device *,
+html.low-end-device *::before,
+html.low-end-device *::after,
+html.gfx-no-blur *,
+html.gfx-no-blur *::before,
+html.gfx-no-blur *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html.low-end-device .club .mega-banner,
+html.gfx-no-blur .club .mega-banner {
+  will-change: auto;
+}
+@media (prefers-reduced-transparency: reduce) {
+  *,
+  *::before,
+  *::after {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+}
+
+
+/* Only controls need to clear the cutout. Keep the 3D surface edge to edge. */
+@media (pointer: coarse), (max-height: 540px) {
+  #hud-root {
+    padding-top: max(.4rem, calc(env(safe-area-inset-top, 0px) + 4px));
+    padding-bottom: max(.45rem, calc(env(safe-area-inset-bottom, 0px) + 4px));
+  }
+  #hud-root .hud-joystick-fixed { bottom: max(.45rem, calc(env(safe-area-inset-bottom, 0px) + 4px)); }
+  #hud-root .hud-settings-backdrop {
+    padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right))
+             max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+  }
+}
+
+/* English localization: allow longer strings to wrap instead of clipping. */
+html[data-locale="en"] :is(.club, #hud-root, .ht-hud-root, .hud-settings-backdrop, .ht-settings-backdrop) :is(button, label, legend, h1, h2, h3, h4, p, small, strong, span, em, b, li, td, th, a, dt, dd) {
+  overflow-wrap: anywhere;
+}
+html[data-locale="en"] :is(.club, #hud-root, .ht-hud-root) :is(label, form, fieldset, .controls, .controls > *, .settings-form > *, .profile-panel > *, .gfx-settings, .lang-settings, .hud-settings-list, .hud-settings-field, .hud-settings-field-head, .hud-settings-btn-left, .hud-settings-btn-left > span, .hud-settings-field-head > span, .hud-settings-field-head > button) {
+  min-width: 0;
+}
+html[data-locale="en"] .club :is(button, .gold, .ghost-btn) {
+  white-space: normal;
+  line-height: 1.25;
+  min-width: 0;
+}
+html[data-locale="en"] .club label {
+  flex-wrap: wrap;
+  row-gap: 0.3em;
+}
+html[data-locale="en"] .club label > :is(input, select) {
+  max-width: 100%;
+}
+html[data-locale="en"] .club input:not([type="range"]):not([type="checkbox"]),
+html[data-locale="en"] .club select {
+  min-width: 0;
+  max-width: 100%;
+}
+html[data-locale="en"] .club dialog {
+  width: min(94vw, 500px);
+}
+html[data-locale="en"] .club dialog :is(header, form, fieldset, .dialog-scroll, .profile-panel, .settings-form) {
+  min-width: 0;
+  max-width: 100%;
+}
+html[data-locale="en"] .club .stage header,
+html[data-locale="en"] .club .stage-tools,
+html[data-locale="en"] .club .stage footer {
+  min-width: 0;
+  flex-wrap: wrap;
+}
+html[data-locale="en"] #hud-root .hud-settings-dialog {
+  width: min(470px, 100%);
+}
+html[data-locale="en"] #hud-root .hud-settings-field-head {
+  flex-wrap: wrap;
+  row-gap: 4px;
+  line-height: 1.35;
+}
+html[data-locale="en"] #hud-root .hud-settings-btn {
+  height: auto;
+  min-height: 42px;
+  padding-block: 8px;
+  text-align: left;
+  white-space: normal;
+  line-height: 1.3;
+}
+html[data-locale="en"] #hud-root .hud-settings-btn-left {
+  flex: 1 1 auto;
+}
+html[data-locale="en"] #hud-root .hud-settings-btn-left > span {
+  overflow-wrap: anywhere;
+}
+html[data-locale="en"] #hud-root .hud-settings-state {
+  flex: none;
+  margin-left: auto;
+}
+html[data-locale="en"] #hud-root .hud-settings-dialog .hud-lang-switch {
+  margin-left: auto;
+}
+html[data-locale="en"] :is(#hud-root .gameover-card, .hud-net-modal, .hud-settings-dialog) button {
+  white-space: normal;
+  line-height: 1.25;
+  height: auto;
+  min-height: 36px;
+}
+html[data-locale="en"] :is(#hud-root .hud-chat-msg, #hud-root .hud-chat-line) {
+  overflow-wrap: anywhere;
 }

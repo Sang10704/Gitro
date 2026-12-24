@@ -139,10 +139,10 @@ export function buildGitroClub() {
   const finish = (color: string, metalness = 0, roughness = 0.65) =>
     new T.MeshStandardMaterial({ color, metalness, roughness });
   const brass = finish('#d9a35b', 0.68, 0.32),
-    wood = finish('#794733'),
+    wood = finish('#794733', 0, .43),
     black = finish('#201d1a'),
     green = finish('#143b35');
-  const lit = new T.MeshBasicMaterial({ color: '#fff2ce', toneMapped: false });
+  const lit = new T.MeshBasicMaterial({ color: new T.Color(5.6, 4.85, 3.7) });
   const floor = texture(2048, 1536, (c) => {
     c.fillStyle = '#30201b';
     c.fillRect(0, 0, 2048, 1536);
@@ -173,7 +173,7 @@ export function buildGitroClub() {
     }
   });
   add(
-    new T.MeshStandardMaterial({ map: floor, roughness: 0.56 }),
+    new T.MeshStandardMaterial({ map: floor, color: 0xb9b4ae, roughness: 0.49 }),
     new T.PlaneGeometry(x * 2, z * 2).rotateX(-Math.PI / 2),
   );
   add(finish('#998879'), new T.PlaneGeometry(x * 2, z * 2).rotateX(Math.PI / 2).translate(0, H, 0));
@@ -247,7 +247,7 @@ export function buildGitroClub() {
       }
     });
     add(
-      new T.MeshBasicMaterial({ map: wall, toneMapped: false }),
+      new T.MeshBasicMaterial({ map: wall, color: 0xdedbd7 }),
       new T.PlaneGeometry(2 * L, H).translate(0, H / 2, -D),
       angle,
     );

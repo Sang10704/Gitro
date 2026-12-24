@@ -4,13 +4,24 @@
     <meta charset="UTF-8" />
     <meta
       name="viewport"
-      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-visual"
     />
     <meta name="theme-color" content="#061113" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Gitro" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Gitro" />
+    <meta property="og:title" content="Gitro — 3D Billiards" />
+    <meta property="og:description" content="Chơi bida 3D trực tuyến 8 bi, 9 bi, 3 băng và sảnh giao lưu ngay trên trình duyệt." />
+    <meta property="og:image" content="https://gitro.gitrohub.workers.dev/og-share.jpg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Gitro — 3D Billiards" />
+    <meta name="twitter:description" content="Chơi bida 3D trực tuyến 8 bi, 9 bi, 3 băng và sảnh giao lưu ngay trên trình duyệt." />
+    <meta name="twitter:image" content="https://gitro.gitrohub.workers.dev/og-share.jpg" />
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png" />
@@ -27,6 +38,7 @@
   <body>
     <div id="app">
       <canvas id="game-canvas" aria-label="Bàn bida 3D Gitro"></canvas>
+      <div id="map-transition-veil" aria-hidden="true"></div>
       <div id="hud-root"></div>
       <div id="menu-root"></div>
       <div

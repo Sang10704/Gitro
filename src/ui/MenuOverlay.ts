@@ -1,7 +1,9 @@
 import './menu.css';
-import { ArrowLeft, ArrowUpRight, Award, Ban, Check, ChevronDown, ChevronUp, Coins, Copy, Crown, Eye, EyeOff, Globe, KeyRound, Lock, LogOut, Mail, Megaphone, MessageCircle, Mic, MicOff, Music, Pencil, Plus, RefreshCw, Search, Send, Settings, Shield, Smile, Ticket, Trash2, Trophy, Unlock, User, UserCheck, UserMinus, UserPlus, Users, Volume2, VolumeX, X, createElement, type IconNode } from 'lucide';
+import { openHudLayoutEditor, getHudProfile } from './HudLayoutManager';
+import { ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Award, Ban, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Coins, Copy, Crown, Eye, EyeOff, Flame, Globe, Hand, KeyRound, Laugh, Lock, LogOut, Mail, Megaphone, Meh, MessageCircle, Mic, MicOff, Music, Pencil, Play, Plus, RefreshCw, Search, Send, Settings, Shield, Shirt, Shuffle, Smile, Sparkles, Square, Ticket, Trash2, Trophy, Unlock, User, UserCheck, UserMinus, UserPlus, Users, Volume2, VolumeX, X, createElement, type IconNode } from 'lucide';
 import type { LoadedGameAssets } from '../assets/AssetLoader';
 import type { UiClickVariant } from '../audio/SoundEngine';
+import { MUSIC_PACKS, musicPack, type MusicPackId } from '../audio/MusicPacks';
 import type {
   FriendDirectInvitePayload,
   FriendEventPayload,
@@ -13,6 +15,7 @@ import type {
 import type { VoiceSnapshot } from '../network/VoiceManager';
 import type {
   AdminOverviewData,
+  AdminSentMailDTO,
   AdminUserRecord,
   FriendCardItem,
   FriendsOverviewData,
@@ -23,8 +26,20 @@ import type {
   PublicPlayerProfile,
   UserProfile,
 } from '../network/ProfileManager';
-import { CHAMPIONS, CLOTHS, CLOTH_IDS, CUES, CUE_IDS, DEFAULT_CLOTH_ID, EMOTES, MAP_LABELS, normalizeClothId, normalizeCueId, normalizeMapId, type EmoteId, type ChampionId, type ClothId, type CueId, type GameMode, type MapId, type MatchConfig, type NetPacket,
+import { CHAMPIONS, CLOTHS, CLOTH_IDS, CUES, CUE_IDS, DEFAULT_CLOTH_ID, EMOTES, MAX_EMOTE_SLOTS, MAP_LABELS, loadEmoteLoadout, normalizeClothId, normalizeCueId, normalizeEmoteId, normalizeMapId, pickRandomMapId, saveEmoteLoadout, type EmoteId, type ChampionId, type ClothId, type CueId, type GameMode, type MapId, type MatchConfig, type NetPacket,
   type RoomCreateOptions, type RoomListing, type Seat, type SpectatorProfile, type TableState } from '../types/game';
+import {
+  HALL_CATALOG,
+  HALL_MAX_PLAYERS,
+  parseHallTableCode,
+  type HallAccessMode,
+  type HallAdminDetail,
+  type HallAdminPolicy,
+  type HallEnterTableRequest,
+  type HallId,
+  type HallSummary,
+} from '../types/hall';
+import type { HallPlaySounds } from '../halls/HallTablePlay';
 import {
   CHAMPION_ORIGINAL_PRICES,
   CHAMPION_PRICES,
@@ -37,6 +52,7 @@ import {
   FREE_CUES,
   buildDefaultShopCatalog,
   computeFinalShopPrice,
+  getCueQuality,
   getCueRankRequirement,
   getRankTier,
   getTierProgress,
@@ -48,6 +64,48 @@ import { getClothCardThumbnailDataUrl } from '../assets/GitroTables';
 import { getCueCardThumbnailDataUrl } from '../assets/ProceduralCueAndBalls';
 import { renderRankBadgeSVG, renderRankPill, renderRankShowcaseHTML } from './RankBadges';
 import { ChampionPreview3D } from './ChampionPreview3D';
+import { GuideModal } from './GuideModal';
+import {
+  GRAPHICS_DPR_OPTIONS,
+  getGraphicsPresetSettings,
+  loadGraphicsSettings,
+  saveGraphicsSettings,
+  type GraphicsPreset,
+  type GraphicsSettings,
+} from '../perf/GraphicsSettings';
+import { getLocale, setLocale, t } from '../i18n';
+
+const COADMIN_PERM_LABELS: Array<{ key: string; label: string }> = [
+  { key: 'view_overview', label: 'Xem thống kê tổng quan' },
+  { key: 'view_users', label: 'Xem danh sách tài khoản & hoạt động' },
+  { key: 'view_rooms_halls', label: 'Xem phòng chơi & sảnh 3D' },
+  { key: 'free_shop', label: 'Mua mọi vật phẩm 0 Xu' },
+  { key: 'grant_verified', label: 'Cấp / gỡ tích xác minh' },
+  { key: 'moderate_chat', label: 'Kiểm duyệt chat thế giới' },
+  { key: 'close_zombie_rooms', label: 'Đóng phòng treo' },
+  { key: 'hall_announce', label: 'Thông báo banner sảnh 3D' },
+  { key: 'view_audit_logs', label: 'Xem nhật ký quản trị' },
+];
+function formatActivityLabel(act?: { kind?: string; detail?: string; lastAction?: string; roomCode?: string; hallId?: string; tableIndex?: number; gameMode?: string } | null, online = false, inMatch = false): string {
+  if (!online) return 'Ngoại tuyến';
+  if (!act) return inMatch ? 'Đang trong trận' : 'Đang online';
+  switch (act.kind) {
+    case 'practice': return act.detail ? `Đấu tập · ${act.detail}` : 'Đang đấu tập';
+    case 'ai': return act.detail ? `Đấu AI · ${act.detail}` : 'Đang đấu AI';
+    case 'room_wait': return act.roomCode ? `Chờ phòng #${act.roomCode}` : (act.detail || 'Đang chờ trong phòng');
+    case 'room_play': return act.roomCode ? (act.detail ? `Đấu phòng #${act.roomCode} · ${act.detail}` : `Đấu phòng #${act.roomCode}`) : 'Đang đấu phòng';
+    case 'ranked': return act.detail ? `Xếp hạng · ${act.detail}` : 'Đang đấu Xếp hạng';
+    case 'spectate': return act.roomCode ? `Xem phòng #${act.roomCode}` : 'Đang xem trận';
+    case 'hall_walk': return act.detail ? `Sảnh ${act.detail}` : 'Đang dạo sảnh 3D';
+    case 'hall_play': return act.detail ? `Đánh sảnh · ${act.detail}` : 'Đang đánh bàn sảnh';
+    default: return inMatch ? 'Đang trong trận' : (act.detail || act.lastAction || 'Ngoài sảnh chính');
+  }
+}
+function formatLastActivityLabel(act?: { kind?: string; detail?: string; lastAction?: string; roomCode?: string; hallId?: string; tableIndex?: number; gameMode?: string } | null): string {
+  if (!act) return '';
+  if (act.lastAction) return act.lastAction;
+  return formatActivityLabel(act, true, false);
+}
 
 interface MenuCallbacks {
   serverNow: () => number;
@@ -66,7 +124,7 @@ interface MenuCallbacks {
   onLeaveOnlineRoom: () => void;
   onSetLobbyWatch: (active:boolean) => void;
   isLobbyStreamLive: () => boolean;
-  onPresenceStateChange?: (patch: { userId?: string; inMatch?: boolean; enabled?: boolean }) => void;
+  onPresenceStateChange?: (patch: { userId?: string; inMatch?: boolean; enabled?: boolean; activity?: Record<string, unknown> | null }) => void;
   onSendWorldChat?: (sender: string, text: string) => { ok: boolean; error?: string };
   onFetchOlderWorldChat?: () => Promise<{ ok: boolean; messages: WorldChatMessage[]; hasMore: boolean }>;
   onSendWorldMegaphone?: (sender: string, text: string, rankPoints: number) => { ok: boolean; waitMs?: number; error?: string };
@@ -97,14 +155,27 @@ interface MenuCallbacks {
   onUnlockVoiceAudio?: () => void;
   send: (packet:NetPacket) => void;
   getBgmVolume: () => number;
+  getEquippedMusic: () => MusicPackId;
+  getCurrentMusic: () => MusicPackId;
+  getPreviewMusic: () => MusicPackId | null;
+  isMusicShuffle: () => boolean;
+  toggleMusicShuffle: () => boolean;
+  previewMusic: (id: MusicPackId) => void;
+  stopMusicPreview: () => void;
+  equipMusic: (id: MusicPackId) => void;
   setBgmVolume: (value: number) => void;
   toggleBgmMute: () => number;
   getSfxVolume: () => number;
   setSfxVolume: (value: number) => void;
   toggleSfxMute: () => number;
+  getClientId?: () => string;
+  getWsTicket?: () => Promise<string>;
+  onHallEmoteSound?: (id: EmoteId) => void;
+  onHallIdleSound?: (kind: 'recon' | 'angler') => void;
+  hallPlaySounds?: HallPlaySounds;
   onUiClick?: (variant?: UiClickVariant) => void;
 }
-type Page = 'auth'|'home'|'wardrobe'|'profile'|'settings'|'offline'|'setup'|'online-mode'|'ranked'|'ranked-stage'|'online'|'leaderboard'|'room'|'admin';
+type Page = 'auth'|'home'|'wardrobe'|'profile'|'settings'|'offline'|'setup'|'online-mode'|'halls'|'ranked'|'ranked-stage'|'online'|'leaderboard'|'room'|'admin';
 const DISCORD_INVITE_URL = 'https://discord.gg/eJ36NPtkkv';
 const modes = {pool8:'8 bi',pool9:'9 bi',libre:'Líp',carom3c:'3 băng'};
 const assists = {short:'Ngắn',full:'Đầy đủ',realistic:'Không tia'};
@@ -112,7 +183,7 @@ const champions = Object.keys(CHAMPIONS) as ChampionId[];
 const carom = (mode:GameMode) => mode === 'libre' || mode === 'carom3c';
 const esc = (s:string) => s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const icon = (name:string) => `<i data-lucide="${name}" aria-hidden="true"></i>`;
-const LUCIDE_ICONS: Record<string, IconNode> = {ArrowLeft,ArrowUpRight,Award,Ban,Check,ChevronDown,ChevronUp,Coins,Copy,Crown,Eye,EyeOff,Globe,KeyRound,Lock,LogOut,Mail,Megaphone,MessageCircle,Mic,MicOff,Music,Pencil,Plus,RefreshCw,Search,Send,Settings,Shield,Smile,Ticket,Trash2,Trophy,Unlock,User,UserCheck,UserMinus,UserPlus,Users,Volume2,VolumeX,X};
+const LUCIDE_ICONS: Record<string, IconNode> = {ArrowLeft,ArrowRight,ArrowUp,ArrowUpRight,Award,Ban,Check,ChevronDown,ChevronLeft,ChevronRight,ChevronUp,Coins,Copy,Crown,Eye,EyeOff,Flame,Globe,Hand,KeyRound,Laugh,Lock,LogOut,Mail,Megaphone,Meh,MessageCircle,Mic,MicOff,Music,Pencil,Play,Plus,RefreshCw,Search,Send,Settings,Shield,Shirt,Shuffle,Smile,Sparkles,Square,Ticket,Trash2,Trophy,Unlock,User,UserCheck,UserMinus,UserPlus,Users,Volume2,VolumeX,X};
 const icons = (root: ParentNode = document) => {
   root.querySelectorAll<HTMLElement>('i[data-lucide]').forEach((el) => {
     const name = el.getAttribute('data-lucide');
@@ -153,7 +224,12 @@ export class MenuOverlay {
   private selectedCue: CueId = this.equippedCue;
   private equippedCloth: ClothId = normalizeClothId(get('cloth'));
   private selectedCloth: ClothId = this.equippedCloth;
-  private wardrobeTab: 'champion' | 'cue' | 'cloth' = 'champion';
+  private wardrobeTab: 'champion' | 'cue' | 'cloth' | 'emote' | 'music' = 'champion';
+  private wardrobeReturnPage: Page = 'home';
+  private selectedMusic: MusicPackId = 'default';
+  private emoteLoadout: EmoteId[] = loadEmoteLoadout();
+  private selectedEmote: EmoteId = 'cue_flex';
+  private selectedEmoteSlot = 0;
   private nick = get('nick') || 'Cơ thủ';
   private reduced = get('motion') ? get('motion') === 'off' : matchMedia('(prefers-reduced-motion: reduce)').matches;
   private rooms:RoomListing[] = [];
@@ -198,19 +274,29 @@ export class MenuOverlay {
   private inviteToastTimer = 0;
   private homeRailIdleTimer = 0;
   private discordVerifyPending = false;
+  private eventSlideIdx: 0 | 1 = 0;
+  private eventCarouselTimer = 0;
+  private eventWidgetHovered = false;
+  private mapPickerChoice: MapId | 'random' = 'random';
   private discordVerifyTimer = 0;
   private adminOverview: AdminOverviewData | null = null;
   private adminLoading = false;
   private adminError = '';
   private adminSearch = '';
-  private adminFilter: 'all' | 'online' | 'inMatch' | 'banned' = 'all';
-  private adminTab: 'users' | 'shop' | 'rooms' | 'mail' = 'users';
+  private adminFilter: 'all' | 'online' | 'inMatch' | 'hall' | 'banned' | 'coadmin' | 'verified' = 'all';
+  private adminTab: 'users' | 'coadmin' | 'shop' | 'rooms' | 'halls' | 'mail' | 'activity' = 'users';
+  private adminHallPolicy: HallAdminPolicy | null = null;
+  private adminHallDetails: HallAdminDetail[] = [];
+  private adminHallsLoading = false;
+  private adminHallsError = '';
   private unreadMailCount = 0;
   private mailItems: MailItemDTO[] = [];
   private mailLoading = false;
   private mailError = '';
   private adminGiftcodes: GiftcodeItemDTO[] = [];
   private adminGiftcodesLoading = false;
+  private adminSentMails: AdminSentMailDTO[] = [];
+  private adminSentMailsLoading = false;
   private adminShopDraft: ShopCatalogConfig | null = null;
   private adminShopDirty = false;
   private rankQueueMode: '1v1' | '2v2' = '1v1';
@@ -222,11 +308,13 @@ export class MenuOverlay {
   private rankAutoStartTimer = 0;
   private rankParty: RankPartyStatePayload | null = null;
   private pendingDuoCode = '';
-  private leaderboardTab: 'rank' | 'wins' = 'rank';
+  private leaderboardTab: 'rank' | 'wins' | 'highrun' = 'rank';
   private rankEntries: LeaderboardEntry[] = [];
   private rankMe: LeaderboardEntry | null = null;
   private winsEntries: LeaderboardEntry[] = [];
   private winsMe: LeaderboardEntry | null = null;
+  private highRunEntries: LeaderboardEntry[] = [];
+  private highRunMe: LeaderboardEntry | null = null;
   private leaderboardLoading = false;
   private leaderboardError = '';
   private friendsOverview: FriendsOverviewData | null = null;
@@ -243,13 +331,30 @@ export class MenuOverlay {
   seat = 0;
   spectator = false;
   config:MatchConfig = {
-    gameMode:'pool8',mapId:'club',matchMode:'online',aiDifficulty:'medium',assistLevel:'short',
+    gameMode:'pool8',mapId:pickRandomMapId(),matchMode:'online',aiDifficulty:'medium',assistLevel:'short',
     strokeStyle:'pullRelease',autoChalk:false,p1Champion:this.equipped,p2Champion:'ekko',
     p1Cue:this.equippedCue,p2Cue:'classic',
     p1Name:this.nick,p2Name:'AI',targetScore:12,
   };
 
-  constructor(private root:HTMLElement, assets:LoadedGameAssets, private cb:MenuCallbacks, code='', private profileMgr?: ProfileManager) {
+  private tour?: { dispose(): void };
+  private guideModal?: GuideModal;
+  private hallSummaries: HallSummary[] = HALL_CATALOG.map((h) => ({
+    id: h.id,
+    index: h.index,
+    name: h.name,
+    subtitle: h.subtitle,
+    accent: h.accent,
+    cloth: h.cloth,
+    unlocked: h.id === 'hongvan',
+    players: 0,
+    maxPlayers: HALL_MAX_PLAYERS,
+    activeTables: 0,
+  }));
+  private activeHallId: HallId = 'hongvan';
+  private returnHallId: HallId | null = null;
+  private returnHallTableIdx: number | null = null;
+  constructor(private root:HTMLElement, private readonly assets:LoadedGameAssets, private cb:MenuCallbacks, code='', private profileMgr?: ProfileManager) {
     this.pendingRoomCode = code;
     root.innerHTML = `<div class="club"><canvas class="cast"></canvas><main></main>
       <aside class="event-widget" data-event-widget aria-label="Sự kiện cộng đồng Discord" hidden></aside>
@@ -301,6 +406,9 @@ export class MenuOverlay {
     this.pane = root.querySelector('main')!;
     this.toast = root.querySelector('output')!;
     this.dialog = root.querySelector('dialog')!;
+    this.guideModal = new GuideModal(root.querySelector('.club')!, {
+      onUiClick: (v) => this.cb.onUiClick?.(v ?? 'tap'),
+    });
     this.dialog.addEventListener('close', () => {
       if (!this.dialog.open) this.restoreCast();
     });
@@ -365,7 +473,7 @@ export class MenuOverlay {
         if (this.page === 'room' || this.page === 'ranked-stage') {
           this.cb.onUnlockVoiceAudio?.();
         }
-        if (doAct) this.action(doAct, anyButton.dataset.id || '');
+        if (doAct) this.action(doAct, anyButton.dataset.id || anyButton.dataset.lang || '');
       }
     };
     root.onsubmit = e => {
@@ -387,6 +495,15 @@ export class MenuOverlay {
         const pct = Math.max(0, Math.min(100, Math.round(Number(input.value))));
         this.cb.setSfxVolume(pct / 100);
         this.syncSettingsSliderDOM('sfx', pct);
+        return;
+      }
+      if (input.name === 'gfxRenderScale') {
+        const pct = Math.max(50, Math.min(100, Math.round(Number(input.value))));
+        input.style.setProperty('--pct', `${((pct - 50) / 50) * 100}%`);
+        const lbl = this.pane.querySelector<HTMLElement>('[data-gfx-scale-val]');
+        if (lbl) lbl.textContent = `${pct}%`;
+        const preset = this.pane.querySelector<HTMLSelectElement>('select[name="gfxPreset"]');
+        if (preset && preset.value !== 'custom') preset.value = 'custom';
         return;
       }
       if (input.dataset.voiceVolSeat !== undefined) {
@@ -434,6 +551,7 @@ export class MenuOverlay {
       }
     };
     window.addEventListener('keydown',e=>{
+      if (this.tour) return;
       if (!this.visible || this.dialog.open) return;
       const target = e.target;
       if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
@@ -472,19 +590,24 @@ export class MenuOverlay {
   get cameraSpeed() { return this.reduced ? 0 : (this.page==='home' || this.page==='auth') ? 1 : .25; }
   get managed() { return this.serverTable; }
   get roomAutoChalk() { return !this.room?.isRanked && this.room?.chalkEnabled === false; }
-  get profile() { return {name:this.nick,champion:this.equipped,cue:this.equippedCue,rankPoints:this.profileMgr?.getProfile().rankPoints ?? 0}; }
+  get profile() { return {showCue:this.showLobbyCue,name:this.nick,champion:this.equipped,cue:this.equippedCue,rankPoints:this.profileMgr?.getProfile().rankPoints ?? 0}; }
   show() {
     this.visible = true;
     this.root.hidden = false;
-    this.cb.onPresenceStateChange?.({ inMatch: false });
     const authed = this.profileMgr ? this.profileMgr.isAuthenticated() : true;
     if (!authed) {
       this.go('auth');
       return;
     }
+    if (this.returnHallId && !this.room) {
+      this.activeHallId = this.returnHallId;
+      this.go('halls');
+      return;
+    }
     this.go(this.room?'room':'home');
   }
   hide() {
+    this.tour?.dispose();this.tour=undefined;
     this.visible = false;
     this.dialog.close();
     this.dismissWorldInvite();
@@ -494,22 +617,112 @@ export class MenuOverlay {
     this.root.hidden = true;
     this.preview.hide();
     this.watch(false);
-    this.cb.onPresenceStateChange?.({ inMatch: true });
   }
-  private renderNameWithCrown(name: string, verifiedAdmin?: boolean): string {
+  private emitPageActivity(page: Page) {
+    if (!this.visible) return;
+    const hallLabel = this.activeHallId === 'lamdien' ? 'Lam Điền' : this.activeHallId === 'moccang' ? 'Mộc Cảng' : 'Hồng Vân';
+    const now = Date.now();
+    switch (page) {
+      case 'room':
+        this.cb.onPresenceStateChange?.({
+          inMatch: false,
+          activity: {
+            kind: 'room_wait',
+            ...(this.room?.code ? { roomCode: this.room.code } : {}),
+            ...(this.room?.gameMode ? { gameMode: this.room.gameMode } : {}),
+            detail: this.room?.code ? `Phòng #${this.room.code}` : 'Phòng chờ',
+            lastAction: this.room?.code ? `Vào phòng #${this.room.code}` : 'Phòng chờ',
+            since: now,
+          },
+        });
+        break;
+      case 'ranked-stage':
+        this.cb.onPresenceStateChange?.({
+          inMatch: false,
+          activity: {
+            kind: 'ranked',
+            detail: this.rankSearching ? `Tìm trận ${this.rankQueueMode}` : `Sảnh Rank ${this.rankQueueMode}`,
+            lastAction: this.rankSearching ? `Tìm trận Rank ${this.rankQueueMode}` : 'Vào Đấu Xếp hạng',
+            since: now,
+          },
+        });
+        break;
+      case 'halls':
+        this.cb.onPresenceStateChange?.({
+          inMatch: false,
+          activity: {
+            kind: 'hall_walk',
+            hallId: this.activeHallId,
+            detail: hallLabel,
+            lastAction: `Vào Sảnh ${hallLabel}`,
+            since: now,
+          },
+        });
+        break;
+      case 'online':
+        this.cb.onPresenceStateChange?.({ inMatch: false, activity: { kind: 'menu', detail: 'Danh sách phòng', lastAction: 'Mở Danh sách phòng', since: now } });
+        break;
+      case 'wardrobe':
+        this.cb.onPresenceStateChange?.({ inMatch: false, activity: { kind: 'menu', detail: 'Tủ đồ', lastAction: 'Mở Tủ đồ', since: now } });
+        break;
+      case 'leaderboard':
+        this.cb.onPresenceStateChange?.({ inMatch: false, activity: { kind: 'menu', detail: 'Bảng xếp hạng', lastAction: 'Mở Bảng xếp hạng', since: now } });
+        break;
+      case 'profile':
+        this.cb.onPresenceStateChange?.({ inMatch: false, activity: { kind: 'menu', detail: 'Hồ sơ', lastAction: 'Mở Hồ sơ', since: now } });
+        break;
+      case 'offline':
+        this.cb.onPresenceStateChange?.({ inMatch: false, activity: { kind: 'menu', detail: 'Chế độ Offline', lastAction: 'Mở Chế độ Offline', since: now } });
+        break;
+      case 'setup':
+        this.cb.onPresenceStateChange?.({ inMatch: false, activity: { kind: 'menu', detail: 'Thiết lập trận', lastAction: 'Mở Thiết lập trận', since: now } });
+        break;
+      case 'online-mode':
+        this.cb.onPresenceStateChange?.({ inMatch: false, activity: { kind: 'menu', detail: 'Chọn chế độ Online', lastAction: 'Mở Chế độ Online', since: now } });
+        break;
+      case 'settings':
+        this.cb.onPresenceStateChange?.({ inMatch: false, activity: { kind: 'menu', detail: 'Cài đặt', lastAction: 'Mở Cài đặt', since: now } });
+        break;
+      case 'admin':
+        this.cb.onPresenceStateChange?.({ inMatch: false, activity: { kind: 'menu', detail: 'Bảng quản trị', lastAction: 'Mở Quản trị', since: now } });
+        break;
+      case 'home':
+        this.cb.onPresenceStateChange?.({ inMatch: false, activity: { kind: 'menu', detail: 'Sảnh chính', lastAction: 'Sảnh chính', since: now } });
+        break;
+      case 'ranked':
+        this.cb.onPresenceStateChange?.({ inMatch: false, activity: { kind: 'ranked', detail: 'Chọn chế độ Rank', lastAction: 'Mở Đấu Xếp hạng', since: now } });
+        break;
+      default:
+        break;
+    }
+  }
+  private renderNameWithCrown(
+    name: string,
+    verifiedAdmin?: boolean,
+    isCoAdmin?: boolean,
+    isVerified?: boolean
+  ): string {
     const crown =
       verifiedAdmin === true
-        ? `<span class="admin-crown" title="Admin">${icon('crown')}</span>`
+        ? `<span class="admin-crown" title="Quản trị viên">${icon('crown')}</span>`
+        : isCoAdmin === true
+        ? `<span class="coadmin-shield" title="Đồng quản trị">${icon('shield-check')}</span>`
         : '';
-    return `${crown}${esc(name)}`;
+    const vcheck =
+      isVerified === true
+        ? `<span class="verified-badge" title="Đã xác minh" aria-label="Đã xác minh"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l2.6 2.1 3.3-.2 1.2 3.1 2.9 1.7-.9 3.2.9 3.2-2.9 1.7-1.2 3.1-3.3-.2L12 22l-2.6-2.1-3.3.2-1.2-3.1-2.9-1.7.9-3.2-.9-3.2 2.9-1.7 1.2-3.1 3.3.2L12 2zm-1.1 13.4l5.2-5.2-1.4-1.4-3.8 3.8-1.7-1.7-1.4 1.4 3.1 3.1z"/></svg></span>`
+        : '';
+    return `${crown}<span data-i18n-skip>${esc(name)}</span>${vcheck}`;
   }
   private renderInspectablePlayer(
     name: string,
     uidOrHandle?: string,
     verifiedAdmin?: boolean,
-    extraCls = ''
+    extraCls = '',
+    isCoAdmin?: boolean,
+    isVerified?: boolean
   ): string {
-    const inner = this.renderNameWithCrown(name, verifiedAdmin);
+    const inner = this.renderNameWithCrown(name, verifiedAdmin, isCoAdmin, isVerified);
     const ref = (uidOrHandle || '').trim();
     if (!ref) return inner;
     const cls = extraCls ? `player-link ${extraCls}` : 'player-link';
@@ -556,41 +769,104 @@ export class MenuOverlay {
   }
 
   private mountEventWidget() {
+    this.eventWidget.addEventListener('pointerenter', () => {
+      this.eventWidgetHovered = true;
+    });
+    this.eventWidget.addEventListener('pointerleave', () => {
+      this.eventWidgetHovered = false;
+    });
     this.renderEventWidget();
     this.syncEventWidgetVisibility();
   }
 
   private renderEventWidget() {
     if (!this.eventWidget) return;
-    const claimed = Boolean(this.profileMgr?.hasClaimedDiscordReward());
-    const pending = !claimed && this.discordVerifyPending;
-    const ctaHtml = claimed
+    const discordClaimed = Boolean(this.profileMgr?.hasClaimedDiscordReward());
+    const discordPending = !discordClaimed && this.discordVerifyPending;
+    const discordCtaHtml = discordClaimed
       ? `<b class="is-claimed">${icon('check')} Đã nhận</b>`
-      : pending
+      : discordPending
       ? `<b class="is-verifying">Đang xác nhận...</b>`
       : `<b>Tham gia ${icon('arrow-up-right')}</b>`;
-    const ribbonHtml = claimed
+    const discordRibbonHtml = discordClaimed
+      ? `<span class="event-corner-ribbon is-claimed" aria-hidden="true">ĐÃ NHẬN</span>`
+      : `<span class="event-corner-ribbon" aria-hidden="true">+ 500 XU</span>`;
+
+    const refClaimed = Boolean(this.profileMgr?.hasClaimedReferralReward());
+    const refCtaHtml = refClaimed
+      ? `<b class="is-claimed">${icon('check')} Đã nhận</b>`
+      : `<b>Mời ngay ${icon('arrow-up-right')}</b>`;
+    const refRibbonHtml = refClaimed
       ? `<span class="event-corner-ribbon is-claimed" aria-hidden="true">ĐÃ NHẬN</span>`
       : `<span class="event-corner-ribbon" aria-hidden="true">+ 500 XU</span>`;
 
     this.eventWidget.innerHTML = `
-      <a class="event-slide-link ${claimed ? 'is-claimed' : pending ? 'is-verifying' : ''}" href="${DISCORD_INVITE_URL}" target="_blank" rel="noopener noreferrer" data-discord-link data-discord-reward-card
-         aria-label="Sự kiện cộng đồng Discord: Tham gia Discord nhận 500 Xu">
-        <img src="./assets/events/event-club.jpg" width="1024" height="687"
-             style="object-position:center 24%" alt="Braum, Spider-Man và Master Yi bên bàn bida Gitro" decoding="async">
-        <span class="event-scrim" aria-hidden="true"></span>
-        <span class="event-badge">${this.discordMarkSvg()}<span>SỰ KIỆN · DISCORD</span></span>
-        ${ribbonHtml}
-        <span class="event-caption">
-          <span class="event-caption-row">
-            <strong>Gia nhập Máy chủ Discord</strong>
-            ${ctaHtml}
+      <div class="event-carousel" role="region" aria-label="Sự kiện Gitro">
+        <a class="event-slide event-slide-link ${this.eventSlideIdx === 0 ? 'is-active' : ''} ${discordClaimed ? 'is-claimed' : discordPending ? 'is-verifying' : ''}"
+           data-event-slide="0" aria-hidden="${this.eventSlideIdx !== 0}" tabindex="${this.eventSlideIdx === 0 ? '0' : '-1'}"
+           href="${DISCORD_INVITE_URL}" target="_blank" rel="noopener noreferrer" data-discord-link data-discord-reward-card
+           aria-label="Sự kiện cộng đồng Discord: Tham gia Discord nhận 500 Xu">
+          <img src="./assets/events/event-discord.jpg" width="862" height="644"
+               style="object-position:center 22%" alt="Bánh Khả ngắm cơ trên bàn bida Gitro" decoding="async">
+          <span class="event-scrim" aria-hidden="true"></span>
+          <span class="event-badge">${this.discordMarkSvg()}<span>SỰ KIỆN · DISCORD</span></span>
+          ${discordRibbonHtml}
+          <span class="event-caption">
+            <span class="event-caption-row">
+              <strong>Gia nhập Máy chủ Discord</strong>
+              ${discordCtaHtml}
+            </span>
+            <small><span>Tìm kèo · Giao lưu · Giải đấu</span></small>
           </span>
-          <small><span>Tìm kèo · Giao lưu · Giải đấu</span></small>
-        </span>
-      </a>
+        </a>
+        <button type="button" class="event-slide event-slide-link ${this.eventSlideIdx === 1 ? 'is-active' : ''} ${refClaimed ? 'is-claimed' : ''}"
+           data-event-slide="1" aria-hidden="${this.eventSlideIdx !== 1}" tabindex="${this.eventSlideIdx === 1 ? '0' : '-1'}"
+           data-do="open-invite-event"
+           aria-label="Sự kiện mời bạn: Chia sẻ link, bạn đăng ký nhận 500 Xu">
+          <img src="./assets/events/event-invite.jpg" width="1024" height="521"
+               style="object-position:center 46%" alt="Sảnh Lam Điện Gitro" decoding="async">
+          <span class="event-scrim" aria-hidden="true"></span>
+          <span class="event-badge">${icon('users')}<span>SỰ KIỆN · MỜI BẠN</span></span>
+          ${refRibbonHtml}
+          <span class="event-caption">
+            <span class="event-caption-row">
+              <strong>Mời bạn chơi Gitro</strong>
+              ${refCtaHtml}
+            </span>
+            <small><span>Bạn đăng ký qua link · Nhận 500 Xu</span></small>
+          </span>
+        </button>
+      </div>
     `;
     if (!this.eventWidget.hidden) icons(this.eventWidget);
+  }
+
+  private openInviteEventDialog() {
+    if (!this.profileMgr?.isAuthenticated()) {
+      this.showExitNotice('Vui lòng đăng nhập tài khoản để lấy link mời bạn nhận 500 Xu.');
+      return;
+    }
+    const refUrl = this.profileMgr.getReferralUrl();
+    const claimed = this.profileMgr.hasClaimedReferralReward();
+    const statusText = claimed
+      ? 'Đã nhận +500 Xu từ sự kiện mời bạn.'
+      : 'Gửi link mời qua Messenger hoặc Facebook. Nhận ngay +500 Xu khi 1 bạn mới đăng ký thành công.';
+    this.open('invite-event', 'Mời bạn nhận 500 Xu', `
+      <div class="invite-event-body">
+        <div class="invite-event-poster">
+          <img src="./og-share.jpg" width="1200" height="630" alt="Gitro 3D Billiards" />
+        </div>
+        <p class="invite-event-status ${claimed ? 'is-claimed' : ''}">${esc(statusText)}</p>
+        <div class="invite-event-linkbox">
+          <input type="text" readonly value="${esc(refUrl)}" data-invite-ref-input aria-label="Link mời bạn" />
+          <button type="button" class="invite-copy-btn" data-do="invite-copy-link">${icon('copy')}<span>Sao chép</span></button>
+        </div>
+        <div class="invite-event-actions">
+          <button type="button" class="gold" data-do="invite-share-native">${icon('send')}<span>Chia sẻ nhanh</span></button>
+          <button type="button" class="invite-fb-btn" data-do="invite-share-fb">${icon('arrow-up-right')}<span>Facebook</span></button>
+        </div>
+      </div>
+    `, '');
   }
 
   private handleDiscordRewardClick(e: MouseEvent) {
@@ -641,7 +917,24 @@ export class MenuOverlay {
     if (!this.eventWidget) return;
     const show = this.visible && this.page === 'home';
     this.eventWidget.hidden = !show;
-    if (show) icons();
+    if (show) {
+      icons(this.eventWidget);
+      if (!this.eventCarouselTimer) {
+        this.eventCarouselTimer = window.setInterval(() => {
+          if (!this.visible || this.page !== 'home' || this.eventWidgetHovered) return;
+          this.eventSlideIdx = this.eventSlideIdx === 0 ? 1 : 0;
+          this.eventWidget.querySelectorAll<HTMLElement>('[data-event-slide]').forEach((el) => {
+            const active = Number(el.dataset.eventSlide) === this.eventSlideIdx;
+            el.classList.toggle('is-active', active);
+            el.setAttribute('aria-hidden', String(!active));
+            el.setAttribute('tabindex', active ? '0' : '-1');
+          });
+        }, 5000);
+      }
+    } else if (this.eventCarouselTimer) {
+      window.clearInterval(this.eventCarouselTimer);
+      this.eventCarouselTimer = 0;
+    }
   }
 
   private mountWorldChatDock() {
@@ -722,7 +1015,7 @@ export class MenuOverlay {
     if (barEl) {
       if (this.megaArmed && showMegaCtrl) {
         const tier = getRankTier(this.profile.rankPoints);
-        barEl.innerHTML = `<span class="wchat-mega-preview is-tier-${tier.id}" style="--tier-accent:${tier.color}">${icon('megaphone')}<span>Loa lớn khung <b>${esc(tier.name)}</b> · Nhập tin rồi Gửi</span></span>`;
+        barEl.innerHTML = `<span class="wchat-mega-preview is-tier-${tier.id}" style="--tier-accent:${tier.color}">${icon('megaphone')}<span>${esc(t('Loa lớn khung'))} <b>${esc(t(tier.name))}</b> · ${esc(t('Nhập tin rồi Gửi'))}</span></span>`;
         barEl.hidden = false;
         icons();
       } else {
@@ -815,7 +1108,7 @@ export class MenuOverlay {
         <span class="mega-horn" aria-hidden="true">${icon('megaphone')}</span>
         <span class="mega-crest" aria-hidden="true">${renderRankBadgeSVG(rp, { size: 22, animated: !this.reduced })}</span>
         <span class="mega-tier-chip">${esc(tier.name)}</span>
-        <strong class="mega-sender">${this.renderNameWithCrown(next.sender, next.isAdmin)}</strong>
+        <strong class="mega-sender">${this.renderNameWithCrown(next.sender, next.isAdmin, next.isCoAdmin, next.isVerified)}</strong>
         <span class="mega-sep" aria-hidden="true">:</span>
         <span class="mega-text">${esc(next.text)}</span>
       </div>
@@ -1051,10 +1344,14 @@ export class MenuOverlay {
       if (last) {
         const previewText =
           last.kind === 'invite' && last.invite
-            ? (last.invite.isDuo ? `${last.sender} mời tổ đội Rank 2v2` : `${last.sender} mời bàn ${last.invite.roomName}`)
+            ? (last.invite.isDuo
+                ? t('{0} mời tổ đội Rank 2v2', last.sender)
+                : t('{0} mời bàn {1}', last.sender, last.invite.roomName))
             : `${last.sender}: ${last.text}`;
+        snippet.setAttribute('data-i18n-skip', '');
         snippet.textContent = previewText;
       } else {
+        snippet.removeAttribute('data-i18n-skip');
         snippet.textContent = 'Nhấn để mở trò chuyện';
       }
     }
@@ -1070,7 +1367,7 @@ export class MenuOverlay {
       list.innerHTML = this.roomMessages
         .map(
           (m) =>
-            `<div class="wchat-row"><span class="wchat-line"><b>${this.renderNameWithCrown(m.sender, m.isAdmin)}</b>: ${esc(m.text)}</span></div>`
+            `<div class="wchat-row"><span class="wchat-line"><b>${this.renderNameWithCrown(m.sender, m.isAdmin)}</b>: <span data-i18n-skip>${esc(m.text)}</span></span></div>`
         )
         .join('');
       list.scrollTop = list.scrollHeight;
@@ -1092,22 +1389,31 @@ export class MenuOverlay {
       moreBtn +
       this.worldMessages
         .map((m) => {
+          const tsNum = Number(m.ts);
+          const timeHtml = Number.isFinite(tsNum) && tsNum > 0
+            ? (() => {
+                const dt = new Date(tsNum);
+                const hh = String(dt.getHours()).padStart(2, '0');
+                const mm = String(dt.getMinutes()).padStart(2, '0');
+                return `<time class="wchat-time" datetime="${dt.toISOString()}">${hh}:${mm}</time>`;
+              })()
+            : '';
           const senderTag = m.senderUid
-            ? this.renderInspectablePlayer(m.sender, m.senderUid, m.isAdmin)
-            : this.renderNameWithCrown(m.sender, m.isAdmin);
+            ? this.renderInspectablePlayer(m.sender, m.senderUid, m.isAdmin, '', m.isCoAdmin, m.isVerified)
+            : this.renderNameWithCrown(m.sender, m.isAdmin, m.isCoAdmin, m.isVerified);
           if (m.kind === 'invite' && m.invite) {
             const inv = m.invite;
             if (inv.isDuo) {
               const canJoinDuo = inv.code !== currentPartyCode && this.page !== 'room';
               return `<div class="wchat-row is-invite">
-              <span class="wchat-line"><b>${senderTag}</b> mời tổ đội <em>Rank 2v2</em> <small>(#${esc(inv.code)} · ${inv.players}/2)</small></span>
+              <span class="wchat-line">${timeHtml}<b>${senderTag}</b> mời tổ đội <em>Rank 2v2</em> <small>(#${esc(inv.code)} · ${inv.players}/2)</small></span>
               ${canJoinDuo ? `<button type="button" class="wchat-join" data-do="accept-duo-invite" data-id="${esc(inv.code)}">Vào đội</button>` : ''}
             </div>`;
             }
-            const modeLabel = modes[inv.gameMode] || inv.gameMode;
+            const modeLabel = t(modes[inv.gameMode] || inv.gameMode);
             const canQuickJoin = this.page !== 'room' || inv.code !== currentRoomCode;
             return `<div class="wchat-row is-invite">
-            <span class="wchat-line"><b>${senderTag}</b> mời bàn <em>${esc(inv.roomName)}</em> <small>(${esc(modeLabel)} · ${inv.players}/${inv.maxPlayers})</small></span>
+            <span class="wchat-line">${timeHtml}<b>${senderTag}</b> mời bàn <em data-i18n-skip>${esc(inv.roomName)}</em> <small>(${esc(modeLabel)} · ${inv.players}/${inv.maxPlayers})</small></span>
             ${canQuickJoin ? `<button type="button" class="wchat-join" data-do="accept-invite" data-id="${esc(inv.code)}">Vào</button>` : ''}
           </div>`;
           }
@@ -1115,10 +1421,10 @@ export class MenuOverlay {
             const rp = typeof m.rankPoints === 'number' ? m.rankPoints : 0;
             const tier = getRankTier(rp);
             return `<div class="wchat-row is-mega is-tier-${tier.id}" style="--tier-accent:${tier.color}">
-            <span class="wchat-line"><em class="wchat-mega-tag" title="Loa lớn (${esc(tier.name)})">${icon('megaphone')} Loa · ${esc(tier.name)}</em><b>${senderTag}</b>: ${esc(m.text)}</span>
+            <span class="wchat-line">${timeHtml}<em class="wchat-mega-tag" title="${esc(t('Loa lớn ({0})', t(tier.name)))}">${icon('megaphone')} ${esc(t('Loa · {0}', t(tier.name)))}</em><b>${senderTag}</b>: <span data-i18n-skip>${esc(m.text)}</span></span>
           </div>`;
           }
-          return `<div class="wchat-row"><span class="wchat-line"><b>${senderTag}</b>: ${esc(m.text)}</span></div>`;
+          return `<div class="wchat-row"><span class="wchat-line">${timeHtml}<b>${senderTag}</b>: <span data-i18n-skip>${esc(m.text)}</span></span></div>`;
         })
         .join('');
     if (scrollMode === 'bottom') {
@@ -1139,7 +1445,7 @@ export class MenuOverlay {
           <span class="winv-label">${icon('globe')}<span>Lời mời tổ đội Rank 2v2</span></span>
           <button type="button" class="winv-close" data-do="dismiss-invite" aria-label="Đóng thông báo">${icon('x')}</button>
         </div>
-        <p class="winv-body"><strong>${this.renderNameWithCrown(msg.sender, msg.isAdmin)}</strong> mời ghép tổ đội <b>Rank 2v2</b></p>
+        <p class="winv-body"><strong>${this.renderNameWithCrown(msg.sender, msg.isAdmin, msg.isCoAdmin, msg.isVerified)}</strong> mời ghép tổ đội <b>Rank 2v2</b></p>
         <div class="winv-foot">
           <span class="winv-meta">8 bi · Tổ đội #${esc(inv.code)}</span>
           <button type="button" class="gold winv-cta" data-do="accept-duo-invite" data-id="${esc(inv.code)}">Vào đội</button>
@@ -1152,7 +1458,7 @@ export class MenuOverlay {
           <span class="winv-label">${icon('globe')}<span>Lời mời kênh thế giới</span></span>
           <button type="button" class="winv-close" data-do="dismiss-invite" aria-label="Đóng thông báo">${icon('x')}</button>
         </div>
-        <p class="winv-body"><strong>${this.renderNameWithCrown(msg.sender, msg.isAdmin)}</strong> mời vào bàn <b>${esc(inv.roomName)}</b></p>
+        <p class="winv-body"><strong>${this.renderNameWithCrown(msg.sender, msg.isAdmin, msg.isCoAdmin, msg.isVerified)}</strong> mời vào bàn <b>${esc(inv.roomName)}</b></p>
         <div class="winv-foot">
           <span class="winv-meta">${esc(modeLabel)} · ${inv.players}/${inv.maxPlayers}${inv.hasPassword ? ' · Có mật khẩu' : ''}</span>
           <button type="button" class="gold winv-cta" data-do="accept-invite" data-id="${esc(inv.code)}">Vào bàn</button>
@@ -1214,7 +1520,7 @@ export class MenuOverlay {
         if (!this.cb.isLobbyStreamLive() && !document.hidden && navigator.onLine !== false) {
           void this.refreshRooms();
         }
-      }, 15000);
+      }, 30000);
     }
   }
   setPendingFriendCount(count: number) {
@@ -1298,6 +1604,8 @@ export class MenuOverlay {
     }
   }
   private go(page:Page) {
+    if (this.page === 'wardrobe' && page !== 'wardrobe') this.cb.stopMusicPreview();
+    this.tour?.dispose();this.tour=undefined;
     if (page !== 'auth' && this.profileMgr && !this.profileMgr.isAuthenticated()) {
       page = 'auth';
     }
@@ -1312,7 +1620,7 @@ export class MenuOverlay {
       window.clearTimeout(this.rankAutoStartTimer);
       this.rankAutoStartTimer = 0;
     }
-    if (page === 'admin' && !this.isStrictAdmin()) {
+    if (page === 'admin' && !this.canOpenAdminPanel()) {
       page = 'home';
     }
     this.dialog.close();
@@ -1326,9 +1634,74 @@ export class MenuOverlay {
       this.chatChannel = 'world';
     }
     this.root.firstElementChild!.setAttribute('data-page',page);
+    if(page==='admin') { try {screen.orientation?.unlock?.();} catch { /* orientation API unavailable */ } }
+    const rotate=document.getElementById('rotate-overlay');
+    if(rotate && !rotate.querySelector('[data-portrait-admin]')){
+      const shortcut=document.createElement('button');
+      shortcut.dataset.portraitAdmin='';
+      shortcut.textContent='Quản trị';
+      shortcut.onclick=()=>{if(this.canOpenAdminPanel() && this.page==='home')this.go('admin')};
+      rotate.append(shortcut);
+    }
     this.root.classList.toggle('still',this.reduced);
     this.pane.scrollTop=0;
     this.pane.innerHTML=this.screen();
+    this.emitPageActivity(page);
+    if(page==='halls')void import('../halls/HallSession').then(({HallSession})=>{
+      if(this.visible && this.page==='halls' && !this.tour)
+        this.tour=new HallSession({
+          assets:this.assets,
+          initialHallId:this.activeHallId,
+          capacity:this.hallSummaries.find(h=>h.id===this.activeHallId)?.maxPlayers,
+          initialTableFocus:this.returnHallTableIdx,
+          clientId:this.cb.getClientId?.() || `hc_${Math.random().toString(36).slice(2,10)}`,
+          getWsTicket:()=>this.cb.getWsTicket ? this.cb.getWsTicket() : Promise.resolve(''),
+          profile:{
+            userId:this.profileMgr?.getProfile().id || undefined,
+            name:this.nick,
+            champion:this.equipped,
+            cue:this.equippedCue,
+            isAdmin:this.isStrictAdmin(),
+            isCoAdmin:Boolean(this.profileMgr?.isCoAdmin()),
+            isVerified:Boolean(this.profileMgr?.isVerified()),
+          },
+          inventory:{
+            equipped:()=>this.equippedCue,
+            owns:id=>this.ownsCue(id),
+            equip:id=>this.equipOwnedCue(id)
+          },
+          onActivityChange:(act)=>{
+            this.cb.onPresenceStateChange?.({
+              inMatch: act.kind === 'hall_play',
+              activity: { ...act, since: Date.now() },
+            });
+          },
+          onExit:()=>{
+            this.returnHallId=null;
+            this.returnHallTableIdx=null;
+            this.cb.onPresenceStateChange?.({ inMatch: false, activity: { kind: 'menu', detail: 'Danh sách phòng', lastAction: 'Rời Sảnh 3D', since: Date.now() } });
+            this.go('online');
+          },
+          onEnterTable:(req)=>{void this.enterHallTable(req);},
+          onCasualSettled:(entry)=>{this.profileMgr?.applyCasualSettlement(entry);},
+          onEmoteSound:this.cb.onHallEmoteSound,
+          onIdleSound:this.cb.onHallIdleSound,
+          playSounds:this.cb.hallPlaySounds,
+          audioControls:{
+            getBgmVolume:()=>this.cb.getBgmVolume(),
+            setBgmVolume:(v)=>this.cb.setBgmVolume(v),
+            getSfxVolume:()=>this.cb.getSfxVolume(),
+            setSfxVolume:(v)=>this.cb.setSfxVolume(v),
+          },
+          onUiClick:(v)=>this.cb.onUiClick?.(v ?? 'tap'),
+        });
+    }).catch(error=>{
+      console.error(error);
+      if(this.visible && this.page==='halls'){
+        this.go('online');
+        this.showExitNotice('Không tải được sảnh. Hãy thử lại.');
+      }
+    });
     if (page==='online') this.rows();
     if (page==='leaderboard') {
       void this.refreshLeaderboard();
@@ -1412,7 +1785,7 @@ export class MenuOverlay {
       }
       this.renderEventWidget();
       if (champChanged || cueChanged || clothChanged) this.refreshModels();
-    } else if (this.page === 'admin' && !this.isStrictAdmin()) {
+    } else if (this.page === 'admin' && !this.canOpenAdminPanel()) {
       this.go('home');
     } else if (this.page === 'profile' || this.page === 'ranked' || this.page === 'ranked-stage' || this.page === 'wardrobe') {
       const activeInput = document.activeElement;
@@ -1499,16 +1872,21 @@ export class MenuOverlay {
   private isStrictAdmin(): boolean {
     return Boolean(this.profileMgr?.isAdmin());
   }
+  private canOpenAdminPanel(): boolean {
+    return Boolean(this.profileMgr?.canOpenAdminPanel());
+  }
   private accountPill() {
     const u = this.profileMgr?.getProfile();
     const isAdmin = this.isStrictAdmin();
+    const isCoAdmin = Boolean(this.profileMgr?.isCoAdmin());
+    const isVerified = Boolean(this.profileMgr?.isVerified());
     const avatar = u?.avatarUrl
       ? `<img class="acct-avatar" src="${esc(u.avatarUrl)}" alt="" referrerpolicy="no-referrer">`
       : icon('user');
     const coins = u?.coins ?? 100;
     const rp = u?.rankPoints ?? 0;
-    return `<button type="button" class="account-pill ${isAdmin ? 'is-admin' : ''}" data-do="profile" data-account-pill aria-label="Hồ sơ tài khoản">
-      ${avatar}<span class="acct-name">${this.renderNameWithCrown(this.nick, isAdmin)}</span>${renderRankPill(rp, true)}<span class="acct-coins">${icon('coins')}<b>${coins}</b></span></button>`;
+    return `<button type="button" class="account-pill ${isAdmin ? 'is-admin' : isCoAdmin ? 'is-coadmin' : ''}" data-do="profile" data-account-pill aria-label="Hồ sơ tài khoản">
+      ${avatar}<span class="acct-name">${this.renderNameWithCrown(this.nick, isAdmin, isCoAdmin, isVerified)}</span>${renderRankPill(rp, true)}<span class="acct-coins">${icon('coins')}<b>${coins}</b></span></button>`;
   }
   private frontFooter() {
     const badgeAttr = this.pendingFriendCount > 0 ? '' : 'hidden';
@@ -1525,8 +1903,8 @@ export class MenuOverlay {
     const giftBtn = authed
       ? `<button type="button" class="front-icon-btn" data-do="giftcode" aria-label="Giftcode" title="Nhập Giftcode">${icon('ticket')}</button>`
       : '';
-    const adminBtn = this.isStrictAdmin()
-      ? `<button type="button" class="admin-entry-btn" data-do="admin" aria-label="Quản trị">${icon('shield')}<span>Quản trị</span></button>`
+    const adminBtn = this.canOpenAdminPanel()
+      ? `<button type="button" class="admin-entry-btn" data-do="admin" aria-label="${this.isStrictAdmin() ? 'Quản trị' : 'Đồng QT'}">${icon('shield')}<span>${this.isStrictAdmin() ? 'Quản trị' : 'Đồng QT'}</span></button>`
       : '';
     return `<div class="front-foot" data-front-foot>${this.accountPill()}${friendsBtn}${mailBtn}${giftBtn}${adminBtn}</div>`;
   }
@@ -1552,6 +1930,13 @@ export class MenuOverlay {
   private formatRewardSummary(coins: number, rType: string, rItem: string): string {
     const parts: string[] = [];
     if (coins > 0) parts.push(`+${coins.toLocaleString('vi-VN')} Xu`);
+    if(rType==='bundle'){
+      try {
+        const {items,days}=JSON.parse(rItem) as {items:string[],days:number};
+        parts.push(items.map(k=>{const [kind,id]=k.split(':');return this.formatRewardSummary(0,kind,id)}).join(', '));
+        parts.push(days ? days+' ngày':'Vĩnh viễn');
+      } catch { return parts.join(' · '); }
+    }
     if (rType === 'champion' && rItem) parts.push(`Nhân vật ${CHAMPIONS[rItem as ChampionId]?.name || rItem}`);
     else if (rType === 'cue' && rItem) parts.push(`Cơ ${CUES[rItem as CueId]?.name || rItem}`);
     else if (rType === 'cloth' && rItem) parts.push(`Nỉ ${CLOTHS[rItem as ClothId]?.name || rItem}`);
@@ -1660,7 +2045,197 @@ export class MenuOverlay {
     if (res.ok) this.adminGiftcodes = res.items ?? [];
     this.renderAdminMailAndCodes();
   }
+  private async refreshAdminSentMails() {
+    if (!this.profileMgr || !this.isStrictAdmin()) return;
+    this.adminSentMailsLoading = true;
+    this.renderAdminMailAndCodes();
+    const res = await this.profileMgr.adminFetchSentMails();
+    this.adminSentMailsLoading = false;
+    if (res.ok) this.adminSentMails = res.items ?? [];
+    this.renderAdminMailAndCodes();
+  }
 
+  private rewardPicker() {
+    const groups: [string,string,Record<string,{name:string}>][]=[
+      ['champion','Nhân vật',CHAMPIONS],['cue','Cơ bida',CUES],['cloth','Nỉ bàn',CLOTHS]
+    ];
+    return `<section class="gift-pick">
+      <div class="gift-head"><strong>Vật phẩm</strong><span data-count-gift>Chưa chọn</span></div>
+      ${groups.map(([type,label,items])=>`<details>
+          <summary>${label} <small></small></summary>
+          <label class="gift-all"><input type="checkbox" data-gift-all> Chọn cả nhóm</label>
+          <div class="gift-options">${Object.entries(items).map(([id,v])=>`
+            <label><input type="checkbox" data-gift-key value="${type}:${id}">${esc(v.name)}</label>
+          `).join('')}</div></details>`).join('')}
+      <label class="gift-period">Thời hạn tính từ lúc nhận
+        <select name="rewardDays">
+          <option value="1">1 ngày</option><option value="3">3 ngày</option>
+          <option value="7">7 ngày</option><option value="0">Vĩnh viễn</option>
+        </select>
+      </label>
+    </section>`;
+  }
+
+  private rewardSelection(box: HTMLElement) {
+    const rewardItems=Array.from(box.querySelectorAll<HTMLInputElement>('[data-gift-key]:checked'),v=>v.value);
+    const rewardDays=Number(box.querySelector<HTMLSelectElement>('[name=rewardDays]')!.value);
+    return {rewardItems,rewardDays};
+  }
+
+  private renderRewardForms(host:HTMLElement) {
+    host.innerHTML=`<div class="dispatch-switch">
+      <button type="button" data-dispatch="mail" aria-pressed="true">Gửi thư</button>
+      <button type="button" data-dispatch="sent" aria-pressed="false">Thư đã gửi</button>
+      <button type="button" data-dispatch="code" aria-pressed="false">Tạo mã</button>
+      <button type="button" data-dispatch="list" aria-pressed="false">Mã đã tạo</button>
+    </div>
+    <section class="dispatch" data-panel="mail" data-admin-mail-form>
+      <div class="dispatch-fields">
+        <label>Người nhận
+          <div class="mail-target-picker" data-mail-target-picker>
+            <input type="hidden" name="mailTarget" value="*">
+            <input type="text" name="mailTargetSearch" autocomplete="off" placeholder="Tìm theo tên hoặc @tài khoản…" value="Tất cả người chơi (*)" data-mail-target-search>
+            <button type="button" class="mail-target-toggle" data-mail-target-toggle aria-label="Mở danh sách người nhận">▾</button>
+            <div class="mail-target-menu" data-mail-target-menu hidden></div>
+          </div>
+        </label>
+        <label>Tiêu đề<input name="mailTitle" maxlength="80" required></label>
+        <label>Nội dung<textarea name="mailBody" rows="3" maxlength="600" required></textarea></label>
+        <label>Xu thưởng<input name="mailCoins" type="number" min="0" max="5000000" value="0"></label>
+      </div>
+      ${this.rewardPicker()}
+      <button type="button" class="gold send-gift" data-do="admin-send-mail">Gửi thư</button>
+    </section>
+    <section class="dispatch" data-panel="code" data-admin-gc-form hidden>
+      <div class="dispatch-fields">
+        <label>Mã quà tặng<input name="gcCode" placeholder="GITRO2026" maxlength="24" required minlength="3"></label>
+        <label>Xu thưởng<input name="gcCoins" type="number" min="0" max="5000000" value="0"></label>
+        <label>Lượt đổi tối đa · 0 là không giới hạn<input name="gcMaxUses" type="number" min="0" value="100"></label>
+        <label>Hạn đổi mã (ngày) · 0 là vô hạn<input name="gcDays" type="number" min="0" max="365" value="30"></label>
+        <label>Ghi chú<input name="gcNote" maxlength="100"></label>
+      </div>
+      ${this.rewardPicker()}
+      <button type="button" class="gold send-gift" data-do="admin-create-gc">Tạo mã</button>
+    </section>
+    <section data-panel="sent" hidden class="admin-sent-mail-list"></section>
+    <section data-panel="list" hidden class="admin-gc-list"></section>`;
+    const tabs=host.querySelectorAll<HTMLButtonElement>('[data-dispatch]');
+    tabs.forEach(tab=>tab.onclick=()=>{
+      tabs.forEach(btn=>btn.setAttribute('aria-pressed',String(btn===tab)));
+      host.querySelectorAll<HTMLElement>('[data-panel]').forEach(p=>p.hidden=p.dataset.panel!==tab.dataset.dispatch);
+      if (tab.dataset.dispatch === 'sent') void this.refreshAdminSentMails();
+      if (tab.dataset.dispatch === 'list') void this.refreshAdminGiftcodes();
+    });
+    const picker = host.querySelector<HTMLElement>('[data-mail-target-picker]');
+    if (picker) {
+      const hiddenInput = picker.querySelector<HTMLInputElement>('[name="mailTarget"]')!;
+      const searchInput = picker.querySelector<HTMLInputElement>('[data-mail-target-search]')!;
+      const toggleBtn = picker.querySelector<HTMLButtonElement>('[data-mail-target-toggle]')!;
+      const menuEl = picker.querySelector<HTMLElement>('[data-mail-target-menu]')!;
+      let blurTimer = 0;
+      const openMenu = (query: string) => {
+        this.populateMailTargetMenu(picker, query);
+        menuEl.hidden = false;
+      };
+      const closeMenu = () => {
+        menuEl.hidden = true;
+      };
+      searchInput.addEventListener('focus', () => {
+        window.clearTimeout(blurTimer);
+        if (searchInput.value === 'Tất cả người chơi (*)') {
+          searchInput.select();
+          openMenu('');
+        } else {
+          openMenu(hiddenInput.value ? '' : searchInput.value);
+        }
+      });
+      searchInput.addEventListener('input', () => {
+        const val = searchInput.value.trim();
+        hiddenInput.value = val === '*' ? '*' : '';
+        openMenu(val);
+      });
+      searchInput.addEventListener('blur', () => {
+        blurTimer = window.setTimeout(() => closeMenu(), 140);
+      });
+      toggleBtn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        window.clearTimeout(blurTimer);
+      });
+      toggleBtn.addEventListener('click', () => {
+        if (menuEl.hidden) {
+          searchInput.focus();
+          openMenu(hiddenInput.value ? '' : searchInput.value.trim());
+        } else {
+          closeMenu();
+        }
+      });
+      menuEl.addEventListener('mousedown', (e) => {
+        const opt = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-mail-target-opt]');
+        if (!opt) return;
+        e.preventDefault();
+        window.clearTimeout(blurTimer);
+        hiddenInput.value = opt.dataset.val || '';
+        searchInput.value = opt.dataset.label || '';
+        closeMenu();
+      });
+    }
+    host.onchange=e=>{
+      const target=e.target as HTMLInputElement;
+      const group=target.closest('details');
+      const box=target.closest<HTMLElement>('.dispatch');
+      if(!box||!group)return;
+      const all=group.querySelector<HTMLInputElement>('[data-gift-all]')!;
+      const options=Array.from(group.querySelectorAll<HTMLInputElement>('[data-gift-key]'));
+      if(target===all)options.forEach(v=>v.checked=all.checked);
+      const selected=options.filter(v=>v.checked).length;
+      all.checked=selected===options.length;
+      all.indeterminate=selected>0&&!all.checked;
+      group.querySelector('small')!.textContent=selected ? selected+'/'+options.length:'';
+      const n=this.rewardSelection(box).rewardItems.length;
+      box.querySelector('[data-count-gift]')!.textContent=n ? t('Đã chọn {0}', n) : t('Chưa chọn');
+    };
+  }
+
+  private clearRewards(box:HTMLElement) {
+    box.querySelectorAll<HTMLInputElement>('input[type=checkbox]').forEach(v=>{v.checked=false;v.indeterminate=false;});
+    box.querySelectorAll('details').forEach(d=>{d.open=false;d.querySelector('small')!.textContent='';});
+    box.querySelector('[data-count-gift]')!.textContent=t('Chưa chọn');
+    box.querySelector<HTMLSelectElement>('select')!.value='1';
+  }
+  private populateMailTargetMenu(picker: HTMLElement, query: string) {
+    const menuEl = picker.querySelector<HTMLElement>('[data-mail-target-menu]');
+    if (!menuEl) return;
+    const q = query.trim().toLowerCase().replace(/^@/, '');
+    const showAll = !q || q === '*' || 'tất cả người chơi'.includes(q) || 'tat ca'.includes(q) || 'all'.includes(q);
+    const allUsers = this.adminOverview?.users ?? [];
+    const matched = allUsers
+      .filter((u) => {
+        if (!q || q === '*') return true;
+        return (
+          u.displayName.toLowerCase().includes(q) ||
+          (u.username || '').toLowerCase().includes(q) ||
+          (u.email || '').toLowerCase().includes(q) ||
+          u.id.toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 50);
+    const items: string[] = [];
+    if (showAll) {
+      items.push(
+        `<button type="button" class="mail-target-opt is-all" data-mail-target-opt data-val="*" data-label="Tất cả người chơi (*)"><strong>Tất cả người chơi (*)</strong><small>Gửi toàn hệ thống</small></button>`
+      );
+    }
+    for (const u of matched) {
+      const label = u.username ? `${u.displayName} (@${u.username})` : u.displayName;
+      const sub = u.username ? `@${u.username}` : u.id;
+      items.push(
+        `<button type="button" class="mail-target-opt" data-mail-target-opt data-val="${esc(u.id)}" data-label="${esc(label)}"><strong>${esc(u.displayName)}</strong><small>${esc(sub)}</small></button>`
+      );
+    }
+    menuEl.innerHTML = items.length > 0
+      ? items.join('')
+      : '<div class="mail-target-empty">Không tìm thấy tài khoản nào.</div>';
+  }
   private renderAdminMailAndCodes() {
     const host = this.pane.querySelector<HTMLElement>('[data-admin-mail-host]');
     if (!host) return;
@@ -1684,51 +2259,51 @@ export class MenuOverlay {
             </div>`;
           })
           .join('');
-    host.innerHTML = `
-      <div class="admin-mail-grid">
-        <section class="admin-mail-block">
-          <h3>Gửi thư & Tặng quà</h3>
-          <div class="admin-mail-form" data-admin-mail-form>
-            <label>Người nhận<input name="mailTarget" placeholder="* (toàn bộ) hoặc @username" value="*"></label>
-            <label>Tiêu đề<input name="mailTitle" placeholder="Quà bảo trì / Sự kiện…" maxlength="80"></label>
-            <label>Nội dung<input name="mailBody" placeholder="Nội dung thông báo…" maxlength="300"></label>
-            <label>Xu thưởng<input name="mailCoins" type="number" min="0" max="5000000" value="0"></label>
-            <button type="button" class="gold" data-do="admin-send-mail">Gửi thư</button>
-          </div>
-        </section>
-        <section class="admin-mail-block">
-          <h3>Tạo Giftcode mới</h3>
-          <div class="admin-mail-form" data-admin-gc-form>
-            <label>Mã Code<input name="gcCode" placeholder="VD: GITRO500" maxlength="24"></label>
-            <label>Xu thưởng<input name="gcCoins" type="number" min="0" max="5000000" value="500"></label>
-            <label>Lượt tối đa (0 = vô hạn)<input name="gcMaxUses" type="number" min="0" value="100"></label>
-            <label>Hạn dùng (ngày, 0 = vĩnh viễn)<input name="gcDays" type="number" min="0" max="365" value="30"></label>
-            <label>Ghi chú<input name="gcNote" placeholder="Sự kiện Discord…" maxlength="100"></label>
-            <button type="button" class="gold" data-do="admin-create-gc">Tạo Giftcode</button>
-          </div>
-        </section>
-      </div>
-      <section class="admin-mail-block" style="margin-top:12px">
-        <h3>Danh sách Giftcode (${this.adminGiftcodes.length})</h3>
-        <div class="admin-gc-list">${codeRows}</div>
-      </section>
-    `;
+    const sentRows = this.adminSentMailsLoading
+      ? '<p class="pcard-loading">Đang tải thư đã gửi…</p>'
+      : this.adminSentMails.length === 0
+      ? '<p class="pcard-empty">Chưa có thư nào được gửi.</p>'
+      : this.adminSentMails
+          .map((m) => {
+            const reward = this.formatRewardSummary(m.coins, m.rewardType, m.rewardItemId);
+            const targetBadge = m.isBroadcast
+              ? '<span class="admin-sent-target is-all">Tất cả (*)</span>'
+              : `<span class="admin-sent-target">${esc(m.targetUsername ? `${m.targetDisplayName || m.targetUsername} (@${m.targetUsername})` : m.targetDisplayName || m.targetUserId)}</span>`;
+            const dt = new Date(m.createdAt || Date.now());
+            const hh = String(dt.getHours()).padStart(2, '0');
+            const mm = String(dt.getMinutes()).padStart(2, '0');
+            return `<div class="admin-gc-row">
+              <div class="admin-gc-meta">
+                <strong>${esc(m.title)}${targetBadge}</strong>
+                <p class="admin-sent-body">${esc(m.body)}</p>
+                <span>${reward ? `${esc(reward)} · ` : ''}Đã đọc: ${m.readCount} · Đã nhận: ${m.claimedCount} · ${hh}:${mm} (${esc(this.formatRelativeTime(m.createdAt))})</span>
+              </div>
+              <div class="admin-gc-actions">
+                <button type="button" class="ghost-btn is-compact is-danger" data-do="admin-mail-revoke" data-id="${esc(m.id)}">Thu hồi</button>
+              </div>
+            </div>`;
+          })
+          .join('');
+    if(!host.querySelector('[data-admin-mail-form]'))this.renderRewardForms(host);
+    host.querySelector('.admin-gc-list')!.innerHTML=codeRows;
+    const sentHost = host.querySelector<HTMLElement>('.admin-sent-mail-list');
+    if (sentHost) sentHost.innerHTML = sentRows;
     icons(host);
   }
   private formatRelativeTime(ts: number): string {
     if (!ts || !Number.isFinite(ts)) return '—';
     const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-    if (diffSec < 60) return 'Vừa xong';
-    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}p trước`;
-    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}g trước`;
-    if (diffSec < 7 * 86400) return `${Math.floor(diffSec / 86400)} ngày trước`;
+    if (diffSec < 60) return t('Vừa xong');
+    if (diffSec < 3600) return t('{0}p trước', Math.floor(diffSec / 60));
+    if (diffSec < 86400) return t('{0}g trước', Math.floor(diffSec / 3600));
+    if (diffSec < 7 * 86400) return t('{0} ngày trước', Math.floor(diffSec / 86400));
     const d = new Date(ts);
     const dd = String(d.getDate()).padStart(2, '0');
     const mm = String(d.getMonth() + 1).padStart(2, '0');
     return `${dd}/${mm}/${String(d.getFullYear()).slice(-2)}`;
   }
   private async refreshAdminOverview() {
-    if (!this.profileMgr || !this.isStrictAdmin()) return;
+    if (!this.profileMgr || !this.canOpenAdminPanel()) return;
     this.adminLoading = true;
     this.adminError = '';
     this.renderAdminPanel();
@@ -1738,6 +2313,9 @@ export class MenuOverlay {
       this.adminError = res.error || 'Không tải được dữ liệu quản trị.';
     } else {
       this.adminOverview = res.data;
+      if (res.data.hallPolicy) {
+        this.adminHallPolicy = res.data.hallPolicy;
+      }
       if (!this.adminShopDirty || !this.adminShopDraft) {
         this.adminShopDraft = normalizeShopCatalog(res.data.shopCatalog ?? this.profileMgr.getShopCatalog());
         this.adminShopDirty = false;
@@ -1746,6 +2324,201 @@ export class MenuOverlay {
     if (this.page === 'admin') {
       this.renderAdminPanel();
     }
+  }
+  private async refreshAdminHalls() {
+    if (!this.profileMgr || !this.canOpenAdminPanel()) return;
+    this.adminHallsLoading = true;
+    this.adminHallsError = '';
+    this.renderAdminHalls();
+    const res = await this.profileMgr.adminGetHalls();
+    this.adminHallsLoading = false;
+    if (!res.ok) {
+      this.adminHallsError = res.error || 'Không tải được dữ liệu sảnh lớn.';
+    } else {
+      if (res.policy) this.adminHallPolicy = res.policy;
+      if (res.halls) {
+        this.adminHallDetails = res.halls;
+        this.applyHalls(res.halls);
+      }
+    }
+    if (this.page === 'admin' && this.adminTab === 'halls') {
+      this.renderAdminHalls();
+    }
+  }
+  private defaultHallPolicyLocal(): HallAdminPolicy {
+    return {
+      autoScaleEnabled: true,
+      unlockThresholdPct: 50,
+      maxPlayersPerHall: HALL_MAX_PLAYERS,
+      halls: {
+        hongvan: { mode: 'auto', maxPlayers: 0, notice: '' },
+        lamdien: { mode: 'auto', maxPlayers: 0, notice: '' },
+        moccang: { mode: 'auto', maxPlayers: 0, notice: '' },
+      },
+      updatedAt: 0,
+    };
+  }
+  private renderAdminHalls() {
+    if (this.page !== 'admin') return;
+    const host = this.pane.querySelector<HTMLElement>('[data-admin-halls]');
+    if (!host) return;
+    if (this.adminHallsLoading && this.adminHallDetails.length === 0) {
+      host.innerHTML = `<p class="admin-empty">Đang tải danh sách sảnh lớn…</p>`;
+      return;
+    }
+    if (this.adminHallsError && this.adminHallDetails.length === 0) {
+      host.innerHTML = `<p class="admin-empty">${esc(this.adminHallsError)}</p>`;
+      return;
+    }
+    const pol = this.adminHallPolicy ?? this.defaultHallPolicyLocal();
+    const list: HallAdminDetail[] =
+      this.adminHallDetails.length > 0
+        ? this.adminHallDetails
+        : this.hallSummaries.map((s) => ({
+            ...s,
+            mode: s.mode ?? pol.halls[s.id]?.mode ?? 'auto',
+            notice: s.notice ?? pol.halls[s.id]?.notice ?? '',
+            policy: pol.halls[s.id] ?? { mode: 'auto', maxPlayers: 0, notice: '' },
+            tables: [],
+            visitors: [],
+          }));
+    const modeLabelMap: Record<string, string> = {
+      pool8: '8 bi',
+      pool9: '9 bi',
+      libre: 'Líp',
+      carom3c: '3 băng',
+    };
+    const statusLabelMap: Record<string, string> = {
+      empty: 'Trống',
+      solo: 'Tập 1 mình',
+      waiting: 'Chờ khách',
+      playing: 'Đang đấu',
+    };
+
+    const cardsHtml = list
+      .map((h) => {
+        const cfg = h.policy ?? pol.halls[h.id] ?? { mode: 'auto', maxPlayers: 0, notice: '' };
+        const stateBadge =
+          cfg.mode === 'closed'
+            ? `<span class="admin-hall-pill is-closed">Bảo trì</span>`
+            : h.unlocked
+            ? `<span class="admin-hall-pill is-open">Đang mở</span>`
+            : `<span class="admin-hall-pill is-locked">Chờ tự mở</span>`;
+        const capVal = cfg.maxPlayers ? String(cfg.maxPlayers) : '';
+        const tablesHtml = (h.tables || [])
+          .map((t) => {
+            const pNames =
+              t.players && t.players.length > 0
+                ? t.players.map((p) => `${esc(p.name)} (${p.score})`).join(' vs ')
+                : 'Chưa có người ngồi';
+            const occupied = t.status !== 'empty' || (t.players && t.players.length > 0);
+            return `<div class="admin-hall-tbl ${occupied ? 'is-busy' : ''}">
+              <div class="admin-hall-tbl-head">
+                <strong>Bàn 0${t.index + 1} · ${modeLabelMap[t.gameMode] || esc(t.gameMode)}</strong>
+                <span>${statusLabelMap[t.status] || esc(t.status)}</span>
+              </div>
+              <div class="admin-hall-tbl-meta">
+                <span>${pNames}</span>
+                ${
+                  occupied
+                    ? `<button type="button" class="admin-mini-btn is-danger" data-do="admin-hall-reset-table" data-id="${h.id}:${t.index}">Reset</button>`
+                    : ''
+                }
+              </div>
+            </div>`;
+          })
+          .join('');
+        const visitorsHtml =
+          h.visitors && h.visitors.length > 0
+            ? h.visitors
+                .map((v) => {
+                  const locText =
+                    typeof v.playingTable === 'number' && v.playingTable >= 0
+                      ? `Đang ở Bàn 0${v.playingTable + 1}`
+                      : typeof v.seatChair === 'number' && v.seatChair >= 0
+                      ? 'Đang ngồi ghế'
+                      : 'Đang đi bộ';
+                  return `<div class="admin-hall-visitor">
+                    <span class="admin-hall-vname"><strong>${esc(v.name)}</strong>${v.isAdmin ? ' <em>Admin</em>' : ''} · ${esc(v.champion)} · ${locText}</span>
+                    ${
+                      v.isAdmin
+                        ? ''
+                        : `<button type="button" class="admin-mini-btn is-danger" data-do="admin-hall-kick" data-id="${h.id}:${esc(v.cid)}">Mời ra</button>`
+                    }
+                  </div>`;
+                })
+                .join('')
+            : `<div class="admin-hall-empty-sub">Chưa có người chơi trong sảnh.</div>`;
+
+        return `<article class="admin-hall-card" style="--h-accent:${esc(h.accent)}">
+          <div class="admin-hall-head">
+            <div class="admin-hall-title">
+              <strong>${esc(h.name)}</strong>
+              <span>${esc(t(h.subtitle))} · ${t('{0}/{1} người · {2}/4 bàn', h.players, h.maxPlayers, h.activeTables)}</span>
+            </div>
+            ${stateBadge}
+          </div>
+
+          <div class="admin-hall-modes" role="group" aria-label="${esc(t('Chế độ mở {0}', t(h.name)))}">
+            <button type="button" data-do="admin-hall-mode" data-id="${h.id}:auto" aria-pressed="${cfg.mode === 'auto'}">Tự động</button>
+            <button type="button" data-do="admin-hall-mode" data-id="${h.id}:open" aria-pressed="${cfg.mode === 'open'}">Mở ngay</button>
+            <button type="button" data-do="admin-hall-mode" data-id="${h.id}:closed" aria-pressed="${cfg.mode === 'closed'}">Khóa bảo trì</button>
+          </div>
+
+          <div class="admin-hall-cfg-row">
+            <label class="admin-hall-field is-narrow">
+              <span>Sức chứa riêng</span>
+              <input type="number" min="0" max="24" placeholder="${pol.maxPlayersPerHall}" value="${esc(capVal)}" data-hall-cap="${h.id}">
+            </label>
+            <label class="admin-hall-field is-grow">
+              <span>Ghi chú hiển thị ngoài sảnh</span>
+              <input type="text" maxlength="90" placeholder="Ví dụ: Giao lưu tự do, bảo trì 22h…" value="${esc(cfg.notice || '')}" data-hall-notice="${h.id}">
+            </label>
+            <button type="button" class="admin-mini-btn is-gold" data-do="admin-hall-save-cfg" data-id="${h.id}">Lưu sảnh</button>
+          </div>
+
+          <div class="admin-hall-bcast-row">
+            <input type="text" maxlength="110" placeholder="${esc(t('Gửi thông báo trực tiếp tới mọi người trong {0}…', t(h.name)))}" data-hall-bcast="${h.id}">
+            <button type="button" class="admin-mini-btn" data-do="admin-hall-broadcast" data-id="${h.id}">Phát thông báo</button>
+          </div>
+
+          <div class="admin-hall-subhead">4 Bàn trong sảnh</div>
+          <div class="admin-hall-tables-grid">${tablesHtml || '<div class="admin-hall-empty-sub">Chưa đồng bộ bàn.</div>'}</div>
+
+          <div class="admin-hall-subhead">Người đang trong sảnh (${h.visitors?.length || 0})</div>
+          <div class="admin-hall-visitors">${visitorsHtml}</div>
+        </article>`;
+      })
+      .join('');
+
+    host.innerHTML = `
+      <div class="admin-hall-global">
+        <div class="admin-hall-global-head">
+          <strong>Cơ chế tự mở sảnh</strong>
+          <span>Áp dụng cho các sảnh đặt ở chế độ Tự động</span>
+        </div>
+        <div class="admin-hall-global-grid">
+          <label class="admin-hall-check">
+            <input type="checkbox" data-hall-auto-scale ${pol.autoScaleEnabled ? 'checked' : ''}>
+            <span>Tự động mở sảnh kế tiếp khi đủ ngưỡng</span>
+          </label>
+          <label class="admin-hall-field is-narrow">
+            <span>Ngưỡng mở (%)</span>
+            <input type="number" min="10" max="100" value="${pol.unlockThresholdPct}" data-hall-threshold>
+          </label>
+          <label class="admin-hall-field is-narrow">
+            <span>Sức chứa mặc định</span>
+            <input type="number" min="4" max="24" value="${pol.maxPlayersPerHall}" data-hall-max>
+          </label>
+          <button type="button" class="admin-mini-btn is-gold" data-do="admin-halls-save-global">Lưu cơ chế</button>
+        </div>
+        <div class="admin-hall-bcast-row">
+          <input type="text" maxlength="110" placeholder="Phát thông báo đồng loạt tới tất cả sảnh đang mở…" data-hall-bcast="all">
+          <button type="button" class="admin-mini-btn" data-do="admin-hall-broadcast" data-id="all">Phát tất cả sảnh</button>
+        </div>
+      </div>
+      <div class="admin-halls-grid">${cardsHtml}</div>
+    `;
   }
   private ensureAdminShopDraft(): ShopCatalogConfig {
     if (!this.adminShopDraft) {
@@ -1796,7 +2569,7 @@ export class MenuOverlay {
   }
   get needsLiveSceneBackdrop(): boolean {
     if (this.page === 'wardrobe' && this.wardrobeTab === 'cloth') return true;
-    return !['admin', 'online', 'leaderboard', 'auth', 'wardrobe', 'ranked', 'settings', 'profile', 'setup'].includes(this.page);
+    return !['halls', 'admin', 'online', 'leaderboard', 'auth', 'wardrobe', 'ranked', 'settings', 'profile'].includes(this.page);
   }
   private renderAdminPanel() {
     if (this.page !== 'admin') return;
@@ -1811,17 +2584,39 @@ export class MenuOverlay {
         const roomTotal = (s?.activeRooms ?? 0) + netCount;
         btn.textContent = s ? `Bàn đang mở (${roomTotal})` : 'Bàn đang mở';
       }
+      if (tabId === 'halls') {
+        const totalInHalls = this.hallSummaries.reduce((acc, h) => acc + (h.players || 0), 0);
+        btn.textContent = totalInHalls > 0 ? `Sảnh lớn (${totalInHalls})` : 'Sảnh lớn';
+      }
       if (tabId === 'mail') btn.textContent = 'Thư & Code';
+      if (tabId === 'activity') {
+        const cnt = this.adminOverview?.activityLogs?.length ?? 0;
+        btn.textContent = cnt > 0 ? `Nhật ký (${cnt})` : 'Nhật ký';
+      }
     });
 
+    const isAdmin = this.isStrictAdmin();
+    if (!isAdmin && (this.adminTab === 'coadmin' || this.adminTab === 'shop' || this.adminTab === 'mail')) {
+      this.adminTab = 'users';
+    }
     const usersSec = this.pane.querySelector<HTMLElement>('[data-admin-sec="users"]');
+    const coadminSec = this.pane.querySelector<HTMLElement>('[data-admin-sec="coadmin"]');
     const shopSec = this.pane.querySelector<HTMLElement>('[data-admin-sec="shop"]');
     const roomsSec = this.pane.querySelector<HTMLElement>('[data-admin-sec="rooms"]');
+    const hallsSec = this.pane.querySelector<HTMLElement>('[data-admin-sec="halls"]');
     const mailSec = this.pane.querySelector<HTMLElement>('[data-admin-sec="mail"]');
+    const activitySec = this.pane.querySelector<HTMLElement>('[data-admin-sec="activity"]');
     if (usersSec) usersSec.hidden = this.adminTab !== 'users';
-    if (shopSec) shopSec.hidden = this.adminTab !== 'shop';
+    if (coadminSec) coadminSec.hidden = !isAdmin || this.adminTab !== 'coadmin';
+    if (shopSec) shopSec.hidden = !isAdmin || this.adminTab !== 'shop';
     if (roomsSec) roomsSec.hidden = this.adminTab !== 'rooms';
-    if (mailSec) mailSec.hidden = this.adminTab !== 'mail';
+    if (hallsSec) hallsSec.hidden = this.adminTab !== 'halls';
+    if (mailSec) mailSec.hidden = !isAdmin || this.adminTab !== 'mail';
+    if (activitySec) activitySec.hidden = this.adminTab !== 'activity';
+    if (this.adminTab === 'coadmin' && isAdmin) this.renderAdminCoAdmins();
+    if (this.adminTab === 'mail' && isAdmin) this.renderAdminMailAndCodes();
+    if (this.adminTab === 'halls') this.renderAdminHalls();
+    if (this.adminTab === 'activity') this.renderAdminActivityLogs();
 
     this.pane.querySelectorAll<HTMLButtonElement>('[data-do="admin-filter"]').forEach((btn) => {
       const fid = btn.dataset.id;
@@ -1861,7 +2656,8 @@ export class MenuOverlay {
       }
     }
     if (this.adminTab === 'users') this.renderAdminRows();
-    if (this.adminTab === 'shop') this.renderAdminShop();
+    if (this.adminTab === 'coadmin' && this.isStrictAdmin()) this.renderAdminCoAdmins();
+    if (this.adminTab === 'shop' && this.isStrictAdmin()) this.renderAdminShop();
     if (this.adminTab === 'rooms') {
       this.renderAdminRooms();
       this.renderAdminBlockedNets();
@@ -1961,15 +2757,20 @@ export class MenuOverlay {
     }
     const q = this.adminSearch.trim().toLowerCase();
     const allUsers = this.adminOverview?.users ?? [];
+    const isAdmin = this.isStrictAdmin();
+    const canVerify = Boolean(this.profileMgr?.hasCoAdminPerm('grant_verified'));
     const filtered = allUsers.filter((u) => {
       if (this.adminFilter === 'online' && !u.online) return false;
       if (this.adminFilter === 'inMatch' && !u.inMatch) return false;
+      if (this.adminFilter === 'hall' && !(u.online && (u.activity?.kind === 'hall_walk' || u.activity?.kind === 'hall_play'))) return false;
       if (this.adminFilter === 'banned' && !u.isBanned) return false;
+      if (this.adminFilter === 'coadmin' && !u.isCoAdmin) return false;
+      if (this.adminFilter === 'verified' && !u.isVerified) return false;
       if (!q) return true;
       return (
         u.displayName.toLowerCase().includes(q) ||
         u.username.toLowerCase().includes(q) ||
-        u.email.toLowerCase().includes(q)
+        (isAdmin && u.email.toLowerCase().includes(q))
       );
     });
     if (filtered.length === 0) {
@@ -1985,28 +2786,41 @@ export class MenuOverlay {
           : u.online
           ? 'is-online'
           : 'is-offline';
+        const activityText = formatActivityLabel(u.activity, u.online, u.inMatch);
         const statusTitle = u.isBanned
           ? 'Đã khóa'
-          : u.inMatch
-          ? 'Đang trong trận'
           : u.online
-          ? 'Đang online'
+          ? activityText
           : `Hoạt động: ${this.formatRelativeTime(u.lastSeenAt || u.updatedAt)}`;
-        const handleText = u.username ? `@${u.username}` : u.email || u.authProvider;
+        const handleText = u.username ? `@${u.username}` : (isAdmin ? u.email : '') || u.authProvider;
+        const lastText = !u.online && u.lastActivity ? formatLastActivityLabel(u.lastActivity) : '';
         const banLine =
           u.isBanned && u.banReason
             ? `<small class="admin-ban-note">Khóa: ${esc(u.banReason)}</small>`
+            : u.online
+            ? `<small class="admin-activity-note">${esc(activityText)}</small>`
+            : lastText
+            ? `<small class="admin-activity-note is-offline">Lần cuối: ${esc(lastText)} · ${esc(this.formatRelativeTime(u.lastActivity?.since || u.lastSeenAt || u.updatedAt))}</small>`
             : '';
-        const actionsHtml = u.isAdmin
-          ? `<button type="button" class="admin-act-btn" data-do="admin-edit" data-id="${esc(u.id)}">Sửa</button>`
-          : `<button type="button" class="admin-act-btn" data-do="admin-edit" data-id="${esc(u.id)}">Sửa</button>
+        const verifyBtn = canVerify
+          ? `<button type="button" class="admin-act-btn ${u.isVerified ? 'is-unban' : ''}" data-do="admin-toggle-verify" data-id="${esc(u.id)}">${u.isVerified ? 'Gỡ tích' : 'Xác minh'}</button>`
+          : '';
+        const coAdminBtn = isAdmin && !u.isAdmin
+          ? `<button type="button" class="admin-act-btn ${u.isCoAdmin ? 'is-warn' : ''}" data-do="admin-quick-coadmin" data-id="${esc(u.id)}">${u.isCoAdmin ? 'Gỡ ĐQT' : 'Cấp ĐQT'}</button>`
+          : '';
+        const actionsHtml = !isAdmin
+          ? verifyBtn
+          : u.isAdmin
+          ? `${verifyBtn}<button type="button" class="admin-act-btn" data-do="admin-edit" data-id="${esc(u.id)}">Sửa</button>`
+          : `${verifyBtn}${coAdminBtn}
+             <button type="button" class="admin-act-btn" data-do="admin-edit" data-id="${esc(u.id)}">Sửa</button>
              <button type="button" class="admin-act-btn ${u.isBanned ? 'is-unban' : 'is-warn'}" data-do="admin-toggle-ban" data-id="${esc(u.id)}">${u.isBanned ? 'Mở khóa' : 'Khóa'}</button>
              <button type="button" class="admin-act-btn is-danger" data-do="admin-delete" data-id="${esc(u.id)}" title="Xóa tài khoản">Xóa</button>`;
         return `<article class="admin-row ${statusCls}">
           <div class="admin-user-main">
             <div class="admin-user-top">
               <span class="admin-status-dot ${statusCls}" title="${esc(statusTitle)}"></span>
-              <strong class="admin-user-name">${this.renderNameWithCrown(u.displayName, u.isAdmin)}</strong>
+              <strong class="admin-user-name">${this.renderNameWithCrown(u.displayName, u.isAdmin, u.isCoAdmin, u.isVerified)}</strong>
               <span class="admin-user-handle">${esc(handleText)}</span>
             </div>
             ${banLine}
@@ -2017,6 +2831,75 @@ export class MenuOverlay {
             <span class="admin-stat-muted">${u.wins}/${u.matchesPlayed} thắng</span>
           </div>
           <div class="admin-user-actions">${actionsHtml}</div>
+        </article>`;
+      })
+      .join('');
+    icons(host);
+  }
+  private renderAdminActivityLogs() {
+    if (this.page !== 'admin') return;
+    const host = this.pane.querySelector<HTMLElement>('[data-admin-actlogs]');
+    if (!host) return;
+    const logs = this.adminOverview?.activityLogs ?? [];
+    if (logs.length === 0) {
+      host.innerHTML = '<p class="admin-empty">Chưa có nhật ký chuyển mục/trận gần đây (lưu tạm trong bộ nhớ máy chủ, tối đa 100 mục mới nhất).</p>';
+      return;
+    }
+    host.innerHTML = logs
+      .map((item) => {
+        const label = formatLastActivityLabel({
+          kind: item.kind,
+          detail: item.detail,
+          lastAction: item.lastAction,
+          roomCode: item.roomCode,
+          hallId: item.hallId,
+          tableIndex: item.tableIndex,
+          gameMode: item.gameMode,
+        });
+        const rel = this.formatRelativeTime(item.at);
+        const dt = new Date(item.at);
+        const hh = String(dt.getHours()).padStart(2, '0');
+        const mm = String(dt.getMinutes()).padStart(2, '0');
+        const ss = String(dt.getSeconds()).padStart(2, '0');
+        const handle = item.username ? `@${esc(item.username)}` : esc(item.uid);
+        return `<article class="admin-actlog-row">
+          <div class="admin-actlog-main">
+            <strong>${esc(item.displayName || 'Cơ thủ')}</strong>
+            <span class="admin-user-handle">${handle}</span>
+            <span class="admin-actlog-label">${esc(label)}</span>
+          </div>
+          <time class="admin-actlog-time" datetime="${dt.toISOString()}">${hh}:${mm}:${ss} · ${esc(rel)}</time>
+        </article>`;
+      })
+      .join('');
+  }
+  private renderAdminCoAdmins() {
+    if (this.page !== 'admin' || !this.isStrictAdmin()) return;
+    const host = this.pane.querySelector<HTMLElement>('[data-admin-coadmin]');
+    if (!host) return;
+    const coadmins = (this.adminOverview?.users ?? []).filter((u) => u.isCoAdmin);
+    if (coadmins.length === 0) {
+      host.innerHTML = '<p class="admin-empty">Chưa có đồng quản trị nào. Bạn có thể cấp quyền từ tab Người chơi (nút Cấp ĐQT).</p>';
+      return;
+    }
+    host.innerHTML = coadmins
+      .map((u) => {
+        const checks = COADMIN_PERM_LABELS.map(({ key, label }) => {
+          const checked = u.coAdminPerms?.[key] === true ? 'checked' : '';
+          return `<label class="coadmin-perm-item"><input type="checkbox" data-coadmin-perm="${esc(u.id)}:${key}" ${checked}><span>${esc(label)}</span></label>`;
+        }).join('');
+        return `<article class="coadmin-card" data-coadmin-card="${esc(u.id)}">
+          <div class="coadmin-card-head">
+            <div>
+              <strong>${this.renderNameWithCrown(u.displayName, false, true, u.isVerified)}</strong>
+              <small>@${esc(u.username || u.id)} · ${esc(formatActivityLabel(u.activity, u.online, u.inMatch))}</small>
+            </div>
+            <div class="coadmin-card-actions">
+              <button type="button" class="admin-act-btn" data-do="admin-coadmin-save" data-id="${esc(u.id)}">Lưu quyền</button>
+              <button type="button" class="admin-act-btn is-danger" data-do="admin-coadmin-kick" data-id="${esc(u.id)}">Gỡ & Đá</button>
+            </div>
+          </div>
+          <div class="coadmin-perm-grid">${checks}</div>
         </article>`;
       })
       .join('');
@@ -2116,6 +2999,24 @@ export class MenuOverlay {
       'Xác nhận khóa'
     );
   }
+  private openAdminRevokeMailDialog(mail: AdminSentMailDTO) {
+    const targetText = mail.isBroadcast
+      ? 'toàn bộ người chơi (*)'
+      : mail.targetUsername
+      ? `${mail.targetDisplayName || mail.targetUsername} (@${mail.targetUsername})`
+      : mail.targetDisplayName || mail.targetUserId;
+    const claimedNote =
+      mail.claimedCount > 0
+        ? ` Lưu ý: ${mail.claimedCount} lượt đã nhận quà sẽ giữ nguyên phần thưởng; các bản chưa nhận/chưa đọc sẽ bị gỡ ngay.`
+        : '';
+    this.open(
+      'admin-mail-revoke',
+      'Thu hồi thư đã gửi',
+      `<input type="hidden" name="mailId" value="${esc(mail.id)}">
+       <p class="join-role-note">Thu hồi thư <strong>${esc(mail.title)}</strong> gửi tới <strong>${esc(targetText)}</strong>?${esc(claimedNote)}</p>`,
+      'Thu hồi'
+    );
+  }
   private openAdminDeleteDialog(user: AdminUserRecord) {
     this.open(
       'admin-delete',
@@ -2160,15 +3061,15 @@ export class MenuOverlay {
   private refreshModels() {
     const page = this.page;
     const backdropCloth: ClothId =
-      page === 'ranked' || page === 'ranked-stage' || this.room?.isRanked
+      page === 'wardrobe' && this.wardrobeTab === 'cloth'
+        ? this.selectedCloth
+        : page === 'ranked' || page === 'ranked-stage' || this.room?.isRanked
         ? DEFAULT_CLOTH_ID
         : page === 'room' && this.room
         ? normalizeClothId(this.room.clothId)
-        : page === 'wardrobe' && this.wardrobeTab === 'cloth'
-        ? this.selectedCloth
         : this.equippedCloth;
     this.cb.onPreviewCloth?.(backdropCloth);
-    this.preview.idleSmoking = page === 'room' || page === 'ranked-stage';
+    this.preview.idleSmoking = page === 'home' || page === 'room' || page === 'ranked-stage';
     const version = ++this.modelVersion;
     const show =
       ['home','wardrobe','profile','offline','online-mode','settings','setup','room','ranked-stage'].includes(page) &&
@@ -2195,7 +3096,7 @@ export class MenuOverlay {
         ids = [this.equipped];
       }
     } else {
-      ids = [page==='wardrobe'?this.selected:this.equipped];
+      ids = [page==='wardrobe' && this.wardrobeTab==='champion' ? this.selected : this.equipped];
       slots = 1;
     }
     const btn = this.pane.querySelector<HTMLButtonElement>('[data-do="equip"], [data-do="equip-cue"]');
@@ -2204,7 +3105,15 @@ export class MenuOverlay {
     const cues = page==='room' ? this.seats.map((seat,i)=>i===this.seat?mine:seat.showCue===false?undefined:normalizeCueId(seat.cue))
       : page==='ranked-stage' && this.rankQueueMode==='2v2' && this.rankParty?.members.length
         ? this.rankParty.members.map(m=>m.uid===this.profileMgr?.getProfile().id?mine:m.showCue===false?undefined:normalizeCueId(m.cue))
-        : [page==='wardrobe'?this.selectedCue:mine];
+        : [page==='wardrobe'
+            ? (this.wardrobeTab==='cue'
+                ? this.selectedCue
+                : this.wardrobeTab==='emote'
+                ? (this.selectedEmote==='cue_flex' || this.showLobbyCue ? this.equippedCue : undefined)
+                : this.showLobbyCue
+                ? this.selectedCue
+                : undefined)
+            : mine];
     this.preview.show(ids, slots, undefined, cues).then(()=>{
       if (version!==this.modelVersion) return;
       this.modelsReady=true;
@@ -2277,7 +3186,7 @@ export class MenuOverlay {
           ${this.presencePill()}
         </div>
         <nav><button data-do="online-mode">Online</button><button data-do="offline">Offline</button>
-        <button data-do="wardrobe">Tủ đồ</button><button data-do="leaderboard">Bảng xếp hạng</button><button data-do="settings">Cài đặt</button></nav>
+        <button data-do="wardrobe">Tủ đồ</button><button data-do="leaderboard">Bảng xếp hạng</button><button data-do="guide">Hướng dẫn</button><button data-do="settings">Cài đặt</button></nav>
         ${this.frontFooter()}
         </section>`;
       case 'profile': {
@@ -2360,19 +3269,19 @@ export class MenuOverlay {
             ${renderRankBadgeSVG(prog.tier, { size: 56 })}
             <div class="profile-rank-info">
               <div class="profile-rank-top">
-                <strong>Hạng ${prog.tier.name} · ${rp} RP</strong>
-                <span class="wallet-chip">${icon('coins')} <b>${coins} Xu</b></span>
+                <strong>${t('Hạng {0} · {1} RP', t(prog.tier.name), rp)}</strong>
+                <span class="wallet-chip">${icon('coins')} <b>${t('{0} Xu', coins)}</b></span>
               </div>
               <div class="rank-progress-track" aria-label="Tiến độ bậc Rank">
                 <div class="rank-progress-fill" style="width:${prog.pct}%;background:${prog.tier.color};"></div>
               </div>
-              <small>${prog.next ? `Còn ${prog.remaining} RP lên ${prog.next.name}` : 'Bậc cao nhất'} · Đỉnh mùa: ${esc(peakTier.name)} (${peakRp} RP)</small>
+              <small>${prog.next ? t('Còn {0} RP lên {1}', prog.remaining, t(prog.next.name)) : t('Bậc cao nhất')} · ${t('Đỉnh mùa: {0} ({1} RP)', t(peakTier.name), peakRp)}</small>
             </div>
             <button type="button" class="ghost-btn is-compact" data-do="rank-tiers">${icon('award')} Bậc</button>
           </div>
           <label>Tên trong game<input name="nick" value="${esc(this.nick)}" maxlength="22"></label>
           <label>Chữ ký ngắn<input name="bio" value="${esc(bio)}" placeholder="Tối đa 60 ký tự" maxlength="60"></label>
-          <div class="profile-meta"><span>Trang bị · Sưu tập</span><strong>${esc(CHAMPIONS[this.equipped].name)} · ${esc(CUES[this.equippedCue].shortName)} (${ownedChampCount}/${champions.length} NV · ${ownedCueCount}/${CUE_IDS.length} Cơ)</strong></div>
+          <div class="profile-meta"><span>Trang bị · Sưu tập</span><strong>${esc(t(CHAMPIONS[this.equipped].name))} · ${esc(t(CUES[this.equippedCue].shortName))} (${t('{0}/{1} NV · {2}/{3} Cơ', ownedChampCount, champions.length, ownedCueCount, CUE_IDS.length)})</strong></div>
           <div class="profile-data-sheet">
             <div class="profile-stats" aria-label="Thành tích cơ bản">
               <div><strong>${matches}</strong><span>Số ván</span></div>
@@ -2381,8 +3290,8 @@ export class MenuOverlay {
               <div><strong>${highRun}</strong><span>Cơ cao</span></div>
             </div>
             <div class="profile-mode-split" aria-label="Thống kê theo thể thức">
-              <div><span>Bi lỗ (8/9 bi)</span><strong>${poolStats.wins}T / ${poolStats.matches} ván · ${poolRate}</strong></div>
-              <div><span>Bi phăng (Líp/3C)</span><strong>${caromStats.wins}T / ${caromStats.matches} ván · ${caromRate}</strong></div>
+              <div><span>Bi lỗ (8/9 bi)</span><strong>${t('{0}T / {1} ván · {2}', poolStats.wins, poolStats.matches, poolRate)}</strong></div>
+              <div><span>Bi phăng (Líp/3C)</span><strong>${t('{0}T / {1} ván · {2}', caromStats.wins, caromStats.matches, caromRate)}</strong></div>
             </div>
           </div>
           ${recentHtml}
@@ -2392,6 +3301,7 @@ export class MenuOverlay {
       }
       case 'offline':return `${this.head('Offline')}<nav class="branch">
         <button data-do="ai">Đấu với AI</button><button data-do="practice">Tập luyện</button></nav>`;
+      case 'halls':return this.head('Sảnh lớn');
       case 'online-mode':
         return `${this.head('Online')}<nav class="branch">
           <button data-do="ranked">Đấu Rank</button><button data-do="online">Đấu Thường</button></nav>`;
@@ -2403,14 +3313,14 @@ export class MenuOverlay {
           <div class="ranked-crest">
             ${renderRankBadgeSVG(prog.tier, { size: 78 })}
             <div class="ranked-crest-title">
-              <strong>${prog.tier.name}</strong>
+              <strong>${t(prog.tier.name)}</strong>
               <span>${rp} RP</span>
             </div>
             <div class="ranked-hairline" aria-label="Tiến độ bậc Rank">
               <i style="width:${prog.pct}%;background:${prog.tier.color};"></i>
             </div>
             <div class="ranked-crest-meta">
-              <span>Thắng +${prog.tier.win} · Thua ${prog.tier.loss > 0 ? `-${prog.tier.loss}` : '0'} · +50/+20 Xu</span>
+              <span>${t('Thắng +{0} · Thua {1} · +50/+20 Xu', prog.tier.win, prog.tier.loss > 0 ? `-${prog.tier.loss}` : '0')}</span>
               <button type="button" class="ranked-link-btn" data-do="rank-tiers">Xem các bậc</button>
             </div>
           </div>
@@ -2439,7 +3349,7 @@ export class MenuOverlay {
         let seatsHtml = '';
         if (!is2v2) {
           const f0 = this.rankSeatFrameAttrs(rp);
-          const seatTag = this.rankSearching ? 'Đang tìm trận' : `${tier.name} · ${rp} RP`;
+          const seatTag = (this.rankSearching ? 'Đang tìm trận' : `${tier.name} · ${rp} RP`);
           seatsHtml = `<div><span class="${f0.cls}" style="${f0.style}"><i class="seat-host-tag" data-rank-seat-tag>${esc(seatTag)}</i><span class="seat-name" title="${esc(this.nick)}">${this.renderNameWithCrown(this.nick, this.isStrictAdmin())}</span></span></div>`;
         } else {
           const m0 = members[0];
@@ -2448,8 +3358,8 @@ export class MenuOverlay {
           const tag0 = this.rankSearching
             ? 'Đang ghép'
             : memberCount === 2
-              ? `Trưởng nhóm · ${t0.name}`
-              : `${t0.name} · ${m0.rankPoints} RP`;
+              ? `${t('Trưởng nhóm')} · ${t(t0.name)}`
+              : `${t(t0.name)} · ${m0.rankPoints} RP`;
           const slot0 = `<div><span class="${f0.cls}" style="${f0.style}"><i class="seat-host-tag" data-rank-seat-tag>${esc(tag0)}</i><span class="seat-name" title="${esc(m0.displayName)}">${this.renderInspectablePlayer(m0.displayName, m0.uid, m0.isAdmin)}</span><em class="seat-voice-ind" data-voice-seat-ind="0" hidden>${icon('mic')}</em></span></div>`;
           let slot1 = '';
           if (members[1]) {
@@ -2460,7 +3370,7 @@ export class MenuOverlay {
               isLeader && !this.rankSearching
                 ? `<button type="button" class="seat-kick-btn" data-do="rank-party-kick" data-id="${esc(m1.uid)}" aria-label="Mời rời tổ đội" title="Mời rời tổ đội">${icon('x')}</button>`
                 : '';
-            slot1 = `<div><span class="${f1.cls}" style="${f1.style}"><i class="seat-host-tag">${esc(t1.name)} · ${m1.rankPoints} RP</i><span class="seat-name" title="${esc(m1.displayName)}">${this.renderInspectablePlayer(m1.displayName, m1.uid, m1.isAdmin)}</span><em class="seat-voice-ind" data-voice-seat-ind="1" hidden>${icon('mic')}</em>${kickBtn}</span></div>`;
+            slot1 = `<div><span class="${f1.cls}" style="${f1.style}"><i class="seat-host-tag">${esc(t(t1.name))} · ${m1.rankPoints} RP</i><span class="seat-name" title="${esc(m1.displayName)}">${this.renderInspectablePlayer(m1.displayName, m1.uid, m1.isAdmin)}</span><em class="seat-voice-ind" data-voice-seat-ind="1" hidden>${icon('mic')}</em>${kickBtn}</span></div>`;
           } else if (this.rankSearching) {
             slot1 = `<div><button type="button" class="rank-slot-searching" disabled aria-label="Đang ghép đồng đội">${icon('users')}</button><span><i class="seat-host-tag">Ngẫu nhiên</i>Đang ghép đồng đội…</span></div>`;
           } else {
@@ -2491,7 +3401,7 @@ export class MenuOverlay {
           <div class="seats" style="--slots:${is2v2 ? 2 : 1}">${seatsHtml}</div>
           <footer>
             <button type="button" class="room-chat-btn" data-do="chat" aria-label="Kênh thế giới">${icon('message-circle')}<b class="wchat-badge is-btn-badge" data-room-chat-btn-badge hidden>0</b></button>
-            ${this.cueToggle()}<button type="button" data-do="gestures" aria-label="Hành động" title="Hành động">${icon('smile')}</button>
+            ${this.cueToggle()}<button type="button" data-do="wardrobe" aria-label="Tủ đồ" title="Thay đồ" ${this.rankSearching ? 'disabled' : ''}>${icon('shirt')}</button><button type="button" data-do="gestures" aria-label="Hành động" title="Hành động">${icon('smile')}</button>
             ${
               is2v2
                 ? `<button type="button" class="room-voice-btn" data-do="voice-mic" aria-label="Bật/Tắt mic" aria-pressed="false" title="Bật/Tắt mic">${icon('mic-off')}</button>
@@ -2513,6 +3423,7 @@ export class MenuOverlay {
           <div class="lb-tabs" role="tablist" aria-label="Chế độ bảng xếp hạng">
             <button type="button" role="tab" class="lb-tab-btn" data-do="lb-tab" data-id="rank" aria-selected="${this.leaderboardTab === 'rank'}">${icon('award')}<span>Điểm xếp hạng</span></button>
             <button type="button" role="tab" class="lb-tab-btn" data-do="lb-tab" data-id="wins" aria-selected="${this.leaderboardTab === 'wins'}">${icon('trophy')}<span>Số trận thắng</span></button>
+            <button type="button" role="tab" class="lb-tab-btn" data-do="lb-tab" data-id="highrun" aria-selected="${this.leaderboardTab === 'highrun'}">${icon('flame')}<span>Top bi cao</span></button>
           </div>
           ${this.renderLeaderboardBody()}
         </section>`;
@@ -2521,8 +3432,17 @@ export class MenuOverlay {
       case 'settings': {
         const bgmPct = Math.round(this.cb.getBgmVolume() * 100);
         const sfxPct = Math.round(this.cb.getSfxVolume() * 100);
+        const gfx = loadGraphicsSettings();
+        const gfxScalePct = Math.max(0, Math.min(100, ((gfx.renderScale - 50) / 50) * 100));
         return `${this.head('Cài đặt')}<form id="settings" class="controls settings-form" novalidate>
           <label>Tên trong game<input name="nick" value="${esc(this.nick)}" maxlength="22"></label>
+          <fieldset class="gfx-settings lang-settings">
+            <legend>Ngôn ngữ</legend>
+            <div class="lang-switch" role="group" aria-label="Chọn ngôn ngữ">
+              <button type="button" class="lang-switch-btn" data-do="set-lang" data-lang="vi" data-id="vi" aria-pressed="${getLocale() === 'vi'}">Tiếng Việt</button>
+              <button type="button" class="lang-switch-btn" data-do="set-lang" data-lang="en" data-id="en" aria-pressed="${getLocale() === 'en'}">English</button>
+            </div>
+          </fieldset>
           <div class="volume-control">
             <div class="volume-head">
               <button type="button" class="volume-mute-btn" data-do="toggle-bgm" aria-label="Bật hoặc tắt nhanh nhạc nền" title="Nhấn để tắt / mở nhanh nhạc nền">
@@ -2543,20 +3463,62 @@ export class MenuOverlay {
             </div>
             <input type="range" class="club-range" name="sfxVolume" min="0" max="100" step="1" value="${sfxPct}" style="--pct:${sfxPct}%" aria-label="Âm lượng hiệu ứng">
           </div>
+          <fieldset class="gfx-settings">
+            <legend>Đồ họa</legend>
+            ${document.fullscreenEnabled ? `<button type="button" class="settings-layout-btn" data-do="fullscreen">
+              <span class="fullscreen-on">Toàn màn hình</span><span class="fullscreen-off">Thoát toàn màn hình</span>
+            </button>` : ''}
+            <label>Chất lượng tổng<select name="gfxPreset">${options({
+              auto: 'Tự động (khuyến nghị)',
+              low: 'Thấp',
+              medium: 'Vừa',
+              high: 'Cao',
+              ultra: 'Ultra',
+              custom: 'Tùy chỉnh',
+            }, gfx.preset)}</select></label>
+            <div class="volume-control">
+              <div class="volume-head">
+                <span>Tỷ lệ kết xuất (Render Scale)</span>
+                <span class="volume-val" data-gfx-scale-val>${gfx.renderScale}%</span>
+              </div>
+              <input type="range" class="club-range" name="gfxRenderScale" min="50" max="100" step="5" value="${gfx.renderScale}" style="--pct:${gfxScalePct}%" aria-label="Tỷ lệ kết xuất đồ họa">
+            </div>
+            <label>Độ phân giải tối đa (DPR)<select name="gfxMaxDpr">${options({
+              '1': '1.0x (tiết kiệm)',
+              '1.25': '1.25x',
+              '1.5': '1.5x',
+              '1.75': '1.75x',
+              '2': '2.0x',
+              '2.5': '2.5x',
+              '3': '3.0x (nét nhất)',
+            }, String(gfx.maxDpr))}</select></label>
+            <div class="gfx-toggles">
+              <label><span>Viền bàn Neon</span><input type="checkbox" name="tableNeon" ${gfx.neon ? 'checked' : ''}></label>
+              <label><span>Quầng sáng (Bloom)</span><input type="checkbox" name="gfxBloom" ${gfx.bloom ? 'checked' : ''}></label>
+              <label><span>Đổ bóng</span><input type="checkbox" name="gfxShadows" ${gfx.shadows ? 'checked' : ''}></label>
+              <label><span>Khử răng cưa (MSAA)</span><input type="checkbox" name="gfxAntialias" ${gfx.antialias ? 'checked' : ''}></label>
+              <label><span>Hiệu ứng hạt</span><input type="checkbox" name="gfxParticles" ${gfx.particles ? 'checked' : ''}></label>
+              <label><span>Làm mờ kính</span><input type="checkbox" name="gfxBlur" ${gfx.blur ? 'checked' : ''}></label>
+              <label><span>Tự động giảm nét khi tụt FPS</span><input type="checkbox" name="gfxAdaptive" ${gfx.adaptiveQuality ? 'checked' : ''}></label>
+            </div>
+            <p class="gfx-hint">Khử răng cưa áp dụng sau khi tải lại trang; các tùy chọn khác có hiệu lực ngay khi lưu.</p>
+          </fieldset>
           <label>Giảm chuyển động<input type="checkbox" name="motion" ${this.reduced?'checked':''}></label>
+          <button type="button" class="settings-layout-btn" data-do="hud-layout">${icon('settings')}<span>Chỉnh bố cục & cỡ nút trong trận</span></button>
           <p class="form-error" data-form-error role="alert" hidden></p>
           <button class="gold">Lưu</button></form>`;
       }
       case 'setup':return `${this.head(cfg.matchMode==='ai'?'Đấu với AI':'Tập luyện')}
         <form class="controls" id="setup" novalidate>
         <label>Loại bàn<select name="gameMode">${options(modes,cfg.gameMode)}</select></label>
-        <label>Bản đồ<select name="mapId">${options(MAP_LABELS,normalizeMapId(cfg.mapId))}</select></label>
+        <label>Bản đồ<select name="mapId">${options({ random: 'Ngẫu nhiên', ...MAP_LABELS }, this.mapPickerChoice)}</select></label>
         ${cfg.matchMode==='ai'?`<label>Độ khó<select name="level">${options({easy:'Dễ',medium:'Trung bình',pro:'Cao thủ'},cfg.aiDifficulty)}</select></label>`:''}
         ${this.rules(cfg)}
         <p class="form-error" data-form-error role="alert" hidden></p>
         <button class="gold">Chơi</button></form>`;
-      case 'online':return `<section class="browser"><header class="browser-head"><button type="button" data-do="back" aria-label="Quay lại">${icon('arrow-left')}</button><h2>Online</h2>${this.presencePill('is-inline')}</header>
-        <div class="filters"><input name="search" placeholder="Tìm bàn hoặc chủ bàn" value="${esc(this.search)}">
+      case 'online':return `<section class="browser"><header class="browser-head"><button type="button" data-do="back" aria-label="Quay lại">${icon('arrow-left')}</button><h2>Đấu Thường</h2>${this.presencePill('is-inline')}</header>
+        <div class="hall-strip" data-hall-strip>${this.renderHallStrip()}</div>
+        <div class="filters"><input name="search" placeholder="Tìm bàn riêng hoặc chủ bàn" value="${esc(this.search)}">
         <select name="filter" aria-label="Loại bàn">${options({all:'Tất cả',...modes},this.filter)}</select>
         <button data-do="refresh" aria-label="Làm mới">${icon('refresh-cw')}</button>
         <button data-do="code">Nhập mã</button><button class="gold" data-do="create">${icon('plus')} Tạo bàn</button></div>
@@ -2575,9 +3537,12 @@ export class MenuOverlay {
         </header>
         <div class="admin-tabs" role="tablist" aria-label="Phân khu quản trị">
           <button type="button" role="tab" class="admin-tab-btn" data-do="admin-tab" data-id="users" aria-selected="${this.adminTab === 'users'}">Người chơi</button>
-          <button type="button" role="tab" class="admin-tab-btn" data-do="admin-tab" data-id="shop" aria-selected="${this.adminTab === 'shop'}">Giá cửa hàng</button>
+          ${this.isStrictAdmin() ? `<button type="button" role="tab" class="admin-tab-btn" data-do="admin-tab" data-id="coadmin" aria-selected="${this.adminTab === 'coadmin'}">Đồng QT</button>` : ''}
+          ${this.isStrictAdmin() ? `<button type="button" role="tab" class="admin-tab-btn" data-do="admin-tab" data-id="shop" aria-selected="${this.adminTab === 'shop'}">Giá cửa hàng</button>` : ''}
           <button type="button" role="tab" class="admin-tab-btn" data-do="admin-tab" data-id="rooms" aria-selected="${this.adminTab === 'rooms'}">Bàn đang mở</button>
-          <button type="button" role="tab" class="admin-tab-btn" data-do="admin-tab" data-id="mail" aria-selected="${this.adminTab === 'mail'}">Thư & Code</button>
+          <button type="button" role="tab" class="admin-tab-btn" data-do="admin-tab" data-id="halls" aria-selected="${this.adminTab === 'halls'}">Sảnh lớn</button>
+          ${this.isStrictAdmin() ? `<button type="button" role="tab" class="admin-tab-btn" data-do="admin-tab" data-id="mail" aria-selected="${this.adminTab === 'mail'}">Thư & Code</button>` : ''}
+          <button type="button" role="tab" class="admin-tab-btn" data-do="admin-tab" data-id="activity" aria-selected="${this.adminTab === 'activity'}">Nhật ký</button>
         </div>
         <div class="admin-scroll">
           <div class="admin-sec" data-admin-sec="users" ${this.adminTab === 'users' ? '' : 'hidden'}>
@@ -2587,20 +3552,32 @@ export class MenuOverlay {
                 <button type="button" data-do="admin-filter" data-id="all" aria-pressed="${this.adminFilter === 'all'}">Tất cả</button>
                 <button type="button" data-do="admin-filter" data-id="online" aria-pressed="${this.adminFilter === 'online'}">Online</button>
                 <button type="button" data-do="admin-filter" data-id="inMatch" aria-pressed="${this.adminFilter === 'inMatch'}">Đang đấu</button>
+                <button type="button" data-do="admin-filter" data-id="hall" aria-pressed="${this.adminFilter === 'hall'}">Trong sảnh</button>
                 <button type="button" data-do="admin-filter" data-id="banned" aria-pressed="${this.adminFilter === 'banned'}">Bị khóa</button>
+                <button type="button" data-do="admin-filter" data-id="coadmin" aria-pressed="${this.adminFilter === 'coadmin'}">Đồng QT</button>
+                <button type="button" data-do="admin-filter" data-id="verified" aria-pressed="${this.adminFilter === 'verified'}">Xác minh</button>
               </div>
             </div>
             <div class="admin-list" data-admin-list></div>
           </div>
-          <div class="admin-sec" data-admin-sec="shop" ${this.adminTab === 'shop' ? '' : 'hidden'}>
+          <div class="admin-sec" data-admin-sec="coadmin" ${this.isStrictAdmin() && this.adminTab === 'coadmin' ? '' : 'hidden'}>
+            <div class="admin-coadmin-host" data-admin-coadmin></div>
+          </div>
+          <div class="admin-sec" data-admin-sec="shop" ${this.isStrictAdmin() && this.adminTab === 'shop' ? '' : 'hidden'}>
             <div class="admin-shop-host" data-admin-shop></div>
           </div>
           <div class="admin-sec" data-admin-sec="rooms" ${this.adminTab === 'rooms' ? '' : 'hidden'}>
             <div class="admin-rooms" data-admin-rooms></div>
             <div class="admin-rooms" data-admin-nets hidden></div>
           </div>
+          <div class="admin-sec" data-admin-sec="halls" ${this.adminTab === 'halls' ? '' : 'hidden'}>
+            <div class="admin-halls-host" data-admin-halls></div>
+          </div>
           <div class="admin-sec" data-admin-sec="mail" ${this.adminTab === 'mail' ? '' : 'hidden'}>
             <div data-admin-mail-host></div>
+          </div>
+          <div class="admin-sec" data-admin-sec="activity" ${this.adminTab === 'activity' ? '' : 'hidden'}>
+            <div class="admin-actlog-list" data-admin-actlogs></div>
           </div>
         </div>
       </section>`;
@@ -2612,17 +3589,34 @@ export class MenuOverlay {
         <button data-do="rules" aria-label="Cài đặt bàn">${icon('settings')}</button></div>
         <div class="spectator-strip" hidden></div>
         <div class="seats"></div><footer><button type="button" class="room-chat-btn" data-do="chat" aria-label="Trò chuyện">${icon('message-circle')}<b class="wchat-badge is-btn-badge" data-room-chat-btn-badge hidden>0</b></button>
-        ${this.spectator?'':this.cueToggle()}<button data-do="gestures" aria-label="Hành động" title="Hành động">${icon('smile')}</button>
+        ${this.spectator?'':this.cueToggle()}<button type="button" data-do="wardrobe" aria-label="Tủ đồ" title="Thay đồ trong phòng đợi">${icon('shirt')}</button><button data-do="gestures" aria-label="Hành động" title="Hành động">${icon('smile')}</button>
         <button type="button" class="room-voice-btn" data-do="voice-mic" aria-label="Bật/Tắt mic" aria-pressed="false" title="Bật/Tắt mic">${icon('mic-off')}</button>
         <button type="button" class="room-voice-btn" data-do="voice-mixer" aria-label="Âm thanh mic phòng" title="Chỉnh âm lượng & tắt mic người khác">${icon('volume-2')}</button>
         <small></small><button class="gold" data-do="play"></button></footer></section>`;
     }
   }
+  getRoomSeats(): readonly Seat[] {
+    return this.seats;
+  }
+
   private getChampionPriceInfo(id: ChampionId) {
     if (this.profileMgr) return this.profileMgr.getChampionPricing(id);
     const base = CHAMPION_ORIGINAL_PRICES[id] ?? CHAMPION_PRICES[id] ?? 0;
     return { basePrice: base, discountPct: 0, finalPrice: base };
   }
+  private ownsCue(id:CueId) {
+    return this.profileMgr?.hasUnlockedCue(id) ?? FREE_CUES.includes(id);
+  }
+
+  private async equipOwnedCue(id:CueId) {
+    if(!this.ownsCue(id)) return 'Cơ này không còn trong tủ đồ.';
+    this.selectedCue=this.equippedCue=this.config.p1Cue=id;
+    save('cue',id);
+    const result=await this.profileMgr?.saveProfile({selectedCue:id});
+    if(result && (!result.ok || result.user.selectedCue!==id)) return 'Không thể trang bị cơ này.';
+    return result && !result.synced ? 'Đã lưu trên thiết bị.' : '';
+  }
+
   private getCuePriceInfo(id: CueId) {
     if (this.profileMgr) return this.profileMgr.getCuePricing(id);
     const base = CUE_ORIGINAL_PRICES[id] ?? CUE_PRICES[id] ?? 0;
@@ -2637,52 +3631,158 @@ export class MenuOverlay {
     if (this.wardrobeTab === 'cloth') return CLOTH_IDS.map(id => ({
       id, name: CLOTHS[id].name, caption: CLOTHS[id].shortName, subtitle: CLOTHS[id].subtitle, price: this.getClothPriceInfo(id),
       rankReq: null,
+      quality: null,
       owned: this.profileMgr?.hasUnlockedCloth(id) ?? (id === DEFAULT_CLOTH_ID),
       equipped: id === this.equippedCloth, selected: id === this.selectedCloth,
       image: `<img src="${getClothCardThumbnailDataUrl(id)}" alt="">`,
     }));
-    if (this.wardrobeTab === 'cue') return CUE_IDS.map(id => ({
-      id, name: CUES[id].name, caption: CUES[id].shortName, subtitle: CUES[id].subtitle, price: this.getCuePriceInfo(id),
-      rankReq: getCueRankRequirement(id),
-      owned: this.profileMgr?.hasUnlockedCue(id) ?? true,
-      equipped: id === this.equippedCue, selected: id === this.selectedCue,
-      image: `<img src="${getCueCardThumbnailDataUrl(id)}" alt="">`,
-    }));
+    if (this.wardrobeTab === 'cue') return CUE_IDS.map(id => {
+      const price = this.getCuePriceInfo(id);
+      const rankReq = getCueRankRequirement(id);
+      return {
+        id, name: CUES[id].name, caption: CUES[id].shortName, subtitle: CUES[id].subtitle, price,
+        rankReq,
+        quality: getCueQuality(price.basePrice, rankReq),
+        owned: this.profileMgr?.hasUnlockedCue(id) ?? true,
+        equipped: id === this.equippedCue, selected: id === this.selectedCue,
+        image: `<img src="${getCueCardThumbnailDataUrl(id)}" alt="">`,
+      };
+    });
     return champions.map(id => ({
       id, name: CHAMPIONS[id].name, caption: CHAMPIONS[id].name, subtitle: CHAMPIONS[id].title, price: this.getChampionPriceInfo(id),
       rankReq: null,
+      quality: null,
       owned: this.profileMgr?.hasUnlockedChampion(id) ?? true,
       equipped: id === this.equipped, selected: id === this.selected,
       image: `<img data-face="${id}" alt="">`,
     }));
   }
 
+  private emoteIconName(id: EmoteId): string {
+    switch (id) {
+      case 'cue_flex': return 'sparkles';
+      case 'laugh': return 'laugh';
+      case 'clap': return 'hand';
+      case 'jump': return 'arrow-up';
+      case 'wave': return 'smile';
+      case 'flex': return 'flame';
+      case 'shrug': return 'meh';
+    }
+  }
+
+  private wardrobeTabs() {
+    const tabs: Array<{ id: 'champion' | 'cue' | 'cloth' | 'emote' | 'music'; label: string }> = [
+      { id: 'champion', label: 'Nhân vật' },
+      { id: 'cue', label: 'Cơ bida' },
+      { id: 'cloth', label: 'Nỉ bàn' },
+      { id: 'emote', label: 'Biểu cảm' },
+      { id: 'music', label: 'Âm thanh' },
+    ];
+    return `<div class="kit-tabs" role="tablist" aria-label="Danh mục tủ đồ">${tabs
+      .map(
+        (t) =>
+          `<button type="button" role="tab" data-do="wardrobe-tab" data-id="${t.id}" aria-pressed="${this.wardrobeTab === t.id}" aria-selected="${this.wardrobeTab === t.id}">${t.label}</button>`
+      )
+      .join('')}</div>`;
+  }
+
   private wardrobeScreen() {
     const cue = this.wardrobeTab === 'cue';
     const cloth = this.wardrobeTab === 'cloth';
-    const items = this.wardrobeItems();
+    const emote = this.wardrobeTab === 'emote';
     const coins = this.profileMgr?.getProfile().coins ?? 100;
+    if (this.wardrobeTab === 'music') {
+      const selected = musicPack(this.selectedMusic);
+      const equipped = this.cb.getEquippedMusic();
+      const currentPlaying = this.cb.getCurrentMusic();
+      const preview = this.cb.getPreviewMusic();
+      const shuffleOn = this.cb.isMusicShuffle();
+      const bgmMuted = this.cb.getBgmVolume() <= 0.001;
+      const activeDiscId = preview ?? (shuffleOn ? currentPlaying : equipped);
+      const backTip = this.wardrobeReturnPage === 'room' ? 'Quay lại phòng đợi' : 'Quay lại';
+      return `<header class="kit-header"><button data-do="back" aria-label="${backTip}" title="${backTip}">${icon('arrow-left')}</button><h2>Tủ đồ</h2><div class="kit-header-right"><span class="kit-count-pill">${MUSIC_PACKS.length} bản nhạc</span><span>${icon('coins')} ${coins.toLocaleString('vi-VN')} Xu</span></div></header>
+      <section class="kit-library">${this.wardrobeTabs()}<div class="kit-grid kit-music-grid">${MUSIC_PACKS.map(p => {
+        const isSpinning = !bgmMuted && p.id === activeDiscId;
+        const isEq = p.id === equipped;
+        return `<button type="button" class="kit-item kit-music-card music-art-${p.art} ${isSpinning ? 'is-playing' : ''}" data-do="select-music" data-id="${p.id}" aria-pressed="${p.id === selected.id}">
+          <span class="music-vinyl-stage" aria-hidden="true">
+            <span class="music-vinyl-disc ${isSpinning ? 'is-spinning' : ''}">
+              <span class="music-vinyl-label"><small>${p.tag}</small></span>
+              <span class="music-vinyl-hole"></span>
+            </span>
+          </span>
+          ${isEq ? `<span class="kit-check" aria-label="Đang dùng">${icon('check')}</span>` : ''}
+          <span class="kit-caption">${esc(p.name)}</span>
+        </button>`;
+      }).join('')}</div></section>
+      <section class="kit-selection kit-music-selection" aria-live="polite">
+        <div>
+          <small>${esc(selected.subtitle)}</small>
+          <h3>${esc(selected.name)}</h3>
+          <p>${shuffleOn ? 'Đang bật phối trộn: tự động chuyển bài ngẫu nhiên khi hết bài.' : 'Phát lặp bản nhạc đang trang bị.'}</p>
+          ${bgmMuted ? '<p class="music-muted-warn">Âm lượng nhạc nền đang tắt trong cài đặt.</p>' : ''}
+        </div>
+        <div class="music-actions">
+          <button type="button" class="music-preview-btn ${preview === selected.id ? 'is-active' : ''}" data-do="preview-music" aria-label="${preview === selected.id ? 'Dừng nghe thử' : 'Nghe thử'} ${esc(selected.name)}">${icon(preview === selected.id ? 'square' : 'play')} ${preview === selected.id ? 'Dừng thử' : 'Nghe thử'}</button>
+          <button type="button" class="music-equip-btn" data-do="equip-music" ${equipped === selected.id ? 'disabled' : ''}>${equipped === selected.id ? `${icon('check')} Đang trang bị` : 'Trang bị'}</button>
+          <button type="button" class="music-shuffle-btn ${shuffleOn ? 'is-on' : ''}" data-do="toggle-music-shuffle" aria-pressed="${shuffleOn}" title="Tự động chuyển sang bản nhạc khác khi hết bài">${icon('shuffle')} Phối trộn${shuffleOn ? ' · Bật' : ''}</button>
+        </div>
+      </section>`;
+    }
+    if (emote) {
+      const slotButtons = Array.from({ length: MAX_EMOTE_SLOTS }, (_, idx) => {
+        const eid = this.emoteLoadout[idx];
+        const def = eid ? EMOTES.find(e => e.id === eid) : null;
+        const active = this.selectedEmoteSlot === idx;
+        return `<button type="button" class="kit-emote-slot ${def ? '' : 'is-empty'}" data-do="select-emote-slot" data-id="${idx}" aria-pressed="${active}">
+          <span class="kit-slot-key">F${idx + 1}</span>
+          ${def ? `${icon(this.emoteIconName(def.id))}<span class="kit-slot-name">${esc(def.label)}</span>` : '<span class="kit-slot-name">Trống</span>'}
+        </button>`;
+      }).join('');
+      const backTip = this.wardrobeReturnPage === 'room' ? 'Quay lại phòng đợi' : 'Quay lại';
+      return `<header class="kit-header">
+        <button data-do="back" aria-label="${backTip}" title="${backTip}">${icon('arrow-left')}</button><h2>Tủ đồ</h2>
+        <div class="kit-header-right"><span class="kit-count-pill" aria-label="Đã gắn">${this.emoteLoadout.length} / ${MAX_EMOTE_SLOTS}</span><span>${icon('coins')} ${coins.toLocaleString('vi-VN')} Xu</span></div>
+      </header>
+      <section class="kit-library">
+        ${this.wardrobeTabs()}
+        <div class="kit-emote-slots" role="group" aria-label="Thứ tự biểu cảm đã gắn">${slotButtons}</div>
+        <div class="kit-grid kit-emotes">
+          ${EMOTES.map((em) => {
+            const slotIdx = this.emoteLoadout.indexOf(em.id);
+            const selected = em.id === this.selectedEmote;
+            return `<button type="button" class="kit-item kit-emote-card ${em.cueAction ? 'is-cue-emote' : ''}" data-do="try-emote" data-id="${em.id}" aria-pressed="${selected}">
+              ${slotIdx >= 0 ? `<span class="kit-emote-slot-badge">F${slotIdx + 1}</span>` : ''}
+              ${em.cueAction ? '<span class="kit-emote-kind">Gậy</span>' : ''}
+              <span class="kit-emote-glyph">${icon(this.emoteIconName(em.id))}</span>
+              <span class="kit-caption">${esc(em.label)}</span>
+            </button>`;
+          }).join('')}
+        </div>
+      </section>
+      <section class="kit-selection" aria-live="polite">${this.wardrobeEmoteAction()}</section>`;
+    }
+    const items = this.wardrobeItems();
     const tryAct = cloth ? 'try-cloth' : cue ? 'try-cue' : 'try';
+    const ownedCount = items.filter(i => i.owned).length;
+    const backTip = this.wardrobeReturnPage === 'room' ? 'Quay lại phòng đợi' : 'Quay lại';
     return `<header class="kit-header">
-      <button data-do="back" aria-label="Quay lại">${icon('arrow-left')}</button><h2>Tủ đồ</h2>
-      <div class="kit-header-right">${!cue && !cloth ? this.cueToggle() : ''}<span>${icon('coins')} ${coins.toLocaleString('vi-VN')} Xu</span></div>
+      <button data-do="back" aria-label="${backTip}" title="${backTip}">${icon('arrow-left')}</button><h2>Tủ đồ</h2>
+      <div class="kit-header-right">${!cue && !cloth ? this.cueToggle() : ''}<span class="kit-count-pill" aria-label="Đã sở hữu">${ownedCount} / ${items.length}</span><span>${icon('coins')} ${coins.toLocaleString('vi-VN')} Xu</span></div>
     </header>
     <section class="kit-library">
-      <div class="kit-tabs" role="group" aria-label="Danh mục tủ đồ">
-        <button data-do="wardrobe-tab" data-id="champion" aria-pressed="${!cue && !cloth}">Nhân vật</button>
-        <button data-do="wardrobe-tab" data-id="cue" aria-pressed="${cue}">Cơ bida</button>
-        <button data-do="wardrobe-tab" data-id="cloth" aria-pressed="${cloth}">Nỉ bàn</button>
-        <span aria-label="Đã sở hữu">${items.filter(i => i.owned).length} / ${items.length}</span>
-      </div>
+      ${this.wardrobeTabs()}
       <div class="kit-grid ${cue || cloth ? 'kit-cues' : ''} ${cloth ? 'kit-cloths' : ''}">
-        ${items.map(({id,caption,selected,equipped,owned,price,rankReq,image}) => {
+        ${items.map(({id,caption,selected,equipped,owned,price,rankReq,quality,image}) => {
           const sale = !owned && !rankReq && price.discountPct > 0 && price.finalPrice < price.basePrice;
+          const end=this.profileMgr?.getProfile().itemExpiries?.[this.wardrobeTab+':'+id];
           const lockLabel = owned
-            ? ''
+            ? end ? `<small title="${new Date(end).toLocaleString('vi-VN')}">${Math.max(1,Math.ceil((end-Date.now())/3600000))}h</small>` : ''
             : rankReq
             ? `<small class="kit-rank">${icon('award')} ${esc(rankReq.tierName)}</small>`
             : `<small>${icon('coins')} ${price.finalPrice}</small>`;
-          return `<button class="kit-item" data-do="${tryAct}" data-id="${id}" aria-pressed="${selected}">
+          const qualityAttr = quality ? ` data-quality="${quality.id}" title="${esc(quality.label)}"` : '';
+          return `<button class="kit-item" data-do="${tryAct}" data-id="${id}" aria-pressed="${selected}"${qualityAttr}>
             ${image}
             ${equipped ? `<span class="kit-check" aria-label="Đang dùng">${icon('check')}</span>` : ''}
             ${sale ? `<span class="kit-sale">−${price.discountPct}%</span>` : ''}
@@ -2692,6 +3792,29 @@ export class MenuOverlay {
       </div>
     </section>
     <section class="kit-selection" aria-live="polite">${this.wardrobeAction()}</section>`;
+  }
+
+  private wardrobeEmoteAction() {
+    const def = EMOTES.find(e => e.id === this.selectedEmote) ?? EMOTES[0];
+    const slotIdx = this.emoteLoadout.indexOf(def.id);
+    const targetSlot = this.emoteLoadout.length < MAX_EMOTE_SLOTS
+      ? Math.min(this.selectedEmoteSlot, this.emoteLoadout.length)
+      : Math.max(0, Math.min(MAX_EMOTE_SLOTS - 1, this.selectedEmoteSlot));
+    const controls = slotIdx >= 0
+      ? `<div class="kit-emote-controls">
+          <button type="button" class="kit-emote-ctl" data-do="move-emote-left" ${slotIdx <= 0 ? 'disabled' : ''} title="Đưa lên trước">${icon('chevron-left')} Trái</button>
+          <button type="button" class="kit-emote-ctl" data-do="move-emote-right" ${slotIdx >= this.emoteLoadout.length - 1 ? 'disabled' : ''} title="Đưa xuống sau">Phải ${icon('chevron-right')}</button>
+          <button type="button" class="kit-emote-ctl" data-do="unequip-emote" ${this.emoteLoadout.length <= 1 ? 'disabled' : ''}>Gỡ (F${slotIdx + 1})</button>
+          <button type="button" class="gold kit-emote-preview-btn" data-do="preview-emote">Xem thử</button>
+        </div>`
+      : `<div class="kit-emote-controls">
+          <button type="button" class="gold" data-do="equip-emote">Gắn vào ô F${targetSlot + 1}</button>
+          <button type="button" class="kit-emote-ctl" data-do="preview-emote">Xem thử</button>
+        </div>`;
+    return `${def.cueAction ? '<span class="kit-quality-tag" data-quality="legendary">Hành động gậy</span>' : ''}
+      <h3>${esc(def.label)}</h3>
+      ${def.tagline ? `<p class="kit-cloth-note">${esc(def.tagline)}</p>` : ''}
+      ${controls}`;
   }
 
   private wardrobeAction() {
@@ -2707,15 +3830,18 @@ export class MenuOverlay {
     const label = item.owned
       ? 'Trang bị'
       : item.rankReq
-      ? `Mở ở hạng ${esc(item.rankReq.tierName)} · ${item.rankReq.minRankPoints} RP`
+      ? `Mở ở hạng ${esc(t(item.rankReq.tierName))} · ${item.rankReq.minRankPoints} RP`
       : coins < finalPrice
       ? `Thiếu ${finalPrice - coins} Xu`
       : `Mở khóa · ${cost} Xu`;
     const lockedDisabled = !item.owned && (Boolean(item.rankReq) || coins < finalPrice);
+    const qualityBadge = cue && item.quality
+      ? `<span class="kit-quality-tag" data-quality="${item.quality.id}">${esc(item.quality.label)}</span>`
+      : '';
     const note = cloth
       ? `<p class="kit-cloth-note">${esc(CLOTHS[item.id as ClothId]?.tagline || '')}</p>`
       : '';
-    return `<h3>${esc(item.name)}</h3>${note}
+    return `${qualityBadge}<h3>${esc(item.name)}</h3>${note}
       ${item.equipped ? `<span class="kit-current">${icon('check')} Đang dùng</span>` :
         `<button class="gold" data-do="${action}" ${lockedDisabled ? 'disabled' : ''}>${label}</button>`}`;
   }
@@ -2742,8 +3868,13 @@ export class MenuOverlay {
   }
   private renderLeaderboardBody(): string {
     const isRankTab = this.leaderboardTab === 'rank';
-    const entries = isRankTab ? this.rankEntries : this.winsEntries;
-    const me = isRankTab ? this.rankMe : this.winsMe;
+    const isHighRunTab = this.leaderboardTab === 'highrun';
+    const entries = isRankTab
+      ? this.rankEntries
+      : isHighRunTab
+      ? this.highRunEntries
+      : this.winsEntries;
+    const me = isRankTab ? this.rankMe : isHighRunTab ? this.highRunMe : this.winsMe;
     if (this.leaderboardLoading && entries.length === 0) {
       return '<div class="leaderboard-status">Đang tải bảng xếp hạng…</div>';
     }
@@ -2760,35 +3891,36 @@ export class MenuOverlay {
       const wins = isRankTab ? e.rankWins : e.wins;
       const total = isRankTab ? e.rankWins + e.rankLosses : e.matchesPlayed;
       const rate = total ? Math.round(wins / total * 100) + '%' : '—';
+      const highRun = Math.max(0, Math.floor(Number(e.highRun) || 0));
       const identity = isRankTab ? tier.name : CHAMPIONS[e.selectedChampion]?.name || e.selectedChampion;
       const progress = getTierProgress(e.rankPoints);
-      const detail = isRankTab && progress.next ? `Còn ${progress.remaining} RP để lên ${progress.next.name}` : '';
+      const detail = isRankTab && progress.next ? t('Còn {0} RP để lên {1}', progress.remaining, t(progress.next.name)) : '';
       return `<tr class="lb-row ${isMe ? 'is-me' : ''}" ${isMe ? 'aria-current="true"' : ''} data-place="${e.rank}">
         <td class="lb-pos">${e.rank}</td>
         <th scope="row"><div class="lb-name">
           ${isRankTab ? renderRankBadgeSVG(tier, { size: 32, animated: false }) : ''}
-          <span><strong title="${esc(e.displayName)}">${this.renderInspectablePlayer(e.displayName, e.id, e.isAdmin, 'lb-player-btn')}</strong><small>${esc(identity)}</small></span>
+          <span><strong title="${esc(e.displayName)}">${this.renderInspectablePlayer(e.displayName, e.id, e.isAdmin, 'lb-player-btn', e.isCoAdmin, e.isVerified)}</strong><small>${esc(identity)}</small></span>
           ${isMe ? '<em>Bạn</em>' : ''}
         </div></th>
         <td class="lb-detail">${esc(identity)}</td>
         <td>${isRankTab ? wins : total}</td>
-        <td>${isRankTab ? e.rankLosses : Math.max(0, Math.floor(Number(e.highRun) || 0))}</td>
+        <td>${isRankTab ? e.rankLosses : isHighRunTab ? wins : highRun}</td>
         <td>${rate}</td>
-        <td class="lb-score" title="${detail}">${isRankTab ? e.rankPoints : wins}</td>
+        <td class="lb-score" title="${detail}">${isRankTab ? e.rankPoints : isHighRunTab ? highRun : wins}</td>
       </tr>`;
     };
     const pinned = me && !entries.some(e => e.id === me.id);
     const progress = me && isRankTab ? getTierProgress(me.rankPoints) : null;
-    const note = progress?.next ? `Còn ${progress.remaining} RP để lên ${progress.next.name}` :
-      isRankTab ? 'Chỉ tính các trận đấu xếp hạng' : 'Cơ cao nhất trong một lượt đánh';
+    const note = progress?.next ? t('Còn {0} RP để lên {1}', progress.remaining, t(progress.next.name)) :
+      isRankTab ? 'Chỉ tính các trận đấu xếp hạng' : isHighRunTab ? 'Số bi ăn liên tiếp cao nhất trong một lượt' : 'Cơ cao nhất trong một lượt đánh';
     return `<div class="lb-list" tabindex="0" aria-label="Danh sách cơ thủ">
       <table class="club-table lb-table">
         <thead><tr><th scope="col">#</th><th scope="col">Cơ thủ</th>
         <th scope="col" class="lb-detail">${isRankTab ? 'Bậc' : 'Nhân vật'}</th>
         <th scope="col">${isRankTab ? 'Thắng' : 'Số trận'}</th>
-        <th scope="col">${isRankTab ? 'Thua' : 'Cơ cao'}</th>
+        <th scope="col">${isRankTab ? 'Thua' : isHighRunTab ? 'Thắng' : 'Cơ cao'}</th>
         <th scope="col">Tỉ lệ thắng</th>
-        <th scope="col">${isRankTab ? 'RP' : 'Thắng'}</th></tr></thead>
+        <th scope="col">${isRankTab ? 'RP' : isHighRunTab ? 'Bi cao' : 'Thắng'}</th></tr></thead>
         <tbody>${entries.map(renderRow).join('')}</tbody>
         ${me && pinned ? `<tfoot>${renderRow(me)}</tfoot>` : ''}
       </table>
@@ -2813,6 +3945,8 @@ export class MenuOverlay {
       this.rankMe = res.rankMe;
       this.winsEntries = res.winsEntries;
       this.winsMe = res.winsMe;
+      this.highRunEntries = res.highRunEntries;
+      this.highRunMe = res.highRunMe;
     }
     if (this.page === 'leaderboard') {
       this.pane.innerHTML = this.screen();
@@ -2858,23 +3992,24 @@ export class MenuOverlay {
     }
     if (live.state === 'lobby') {
       return {
-        html: `<span class="live-tag is-on"><i class="live-dot"></i>Đang ở sảnh</span>`,
+        html: `<span class="live-tag is-on"><i class="live-dot"></i>${esc(t('Đang ở sảnh'))}</span>`,
         canJoinCode: '',
         joinAsSpectator: false,
       };
     }
     if (live.room) {
-      const mLabel = modes[live.room.gameMode as GameMode] || live.room.gameMode;
+      const mLabel = t(modes[live.room.gameMode as GameMode] || live.room.gameMode);
       const isPlaying = live.state === 'in_match' || live.room.status === 'playing';
       const isFull = live.room.players >= live.room.maxPlayers;
+      const stateLabel = t(isPlaying ? 'Đang đấu' : 'Phòng chờ');
       return {
-        html: `<span class="live-tag ${isPlaying ? 'is-match' : 'is-room'}"><i class="live-dot"></i>${isPlaying ? 'Đang đấu' : 'Phòng chờ'} · ${esc(mLabel)} (${live.room.players}/${live.room.maxPlayers})</span>`,
+        html: `<span class="live-tag ${isPlaying ? 'is-match' : 'is-room'}"><i class="live-dot"></i>${esc(stateLabel)} · ${esc(mLabel)} (${live.room.players}/${live.room.maxPlayers})</span>`,
         canJoinCode: live.room.code,
         joinAsSpectator: isPlaying || isFull,
       };
     }
     return {
-      html: `<span class="live-tag ${live.state === 'in_match' ? 'is-match' : 'is-room'}"><i class="live-dot"></i>${live.state === 'in_match' ? 'Đang trong trận' : 'Đang ở bàn riêng'}</span>`,
+      html: `<span class="live-tag ${live.state === 'in_match' ? 'is-match' : 'is-room'}"><i class="live-dot"></i>${esc(t(live.state === 'in_match' ? 'Đang trong trận' : 'Đang ở bàn riêng'))}</span>`,
       canJoinCode: '',
       joinAsSpectator: false,
     };
@@ -2968,7 +4103,7 @@ export class MenuOverlay {
           <div class="pcard-crest">${renderRankBadgeSVG(tier, { size: 54, animated: false })}</div>
           <div class="pcard-ident">
             <div class="pcard-name-row">
-              <strong>${this.renderNameWithCrown(p.displayName, p.isAdmin)}</strong>
+              <strong>${this.renderNameWithCrown(p.displayName, p.isAdmin, p.isCoAdmin, p.isVerified)}</strong>
               ${p.username ? `<button type="button" class="pcard-handle-btn" data-do="copy-pcard-handle" data-id="@${esc(p.username)}" title="Sao chép @${esc(p.username)}">@${esc(p.username)} ${icon('copy')}</button>` : ''}
             </div>
             ${liveInfo.html}
@@ -2978,15 +4113,15 @@ export class MenuOverlay {
 
         <div class="pcard-loadout">
           <div class="pcard-rank-line">
-            <span>Hạng hiện tại <b style="color:${tier.color}">${esc(tier.name)} · ${p.rankPoints} RP</b></span>
-            <small>Đỉnh mùa ${esc(peakTier.name)} (${Math.max(p.rankPoints, p.peakRankPoints || 0)} RP)</small>
+            <span>Hạng hiện tại <b style="color:${tier.color}">${esc(t(tier.name))} · ${p.rankPoints} RP</b></span>
+            <small>${t('Đỉnh mùa {0} ({1} RP)', t(peakTier.name), Math.max(p.rankPoints, p.peakRankPoints || 0))}</small>
           </div>
           <div class="pcard-kit-row">
             <div class="pcard-kit-text">
-              <span>${esc(champInfo.name)} · <b>${esc(CUES[cueId].name)}</b></span>
-              <small>Sưu tập ${p.collection.champions}/${champions.length} nhân vật · ${p.collection.cues}/${CUE_IDS.length} cơ</small>
+              <span>${esc(t(champInfo.name))} · <b>${esc(t(CUES[cueId].name))}</b></span>
+              <small>${t('Sưu tập {0}/{1} nhân vật · {2}/{3} cơ', p.collection.champions, champions.length, p.collection.cues, CUE_IDS.length)}</small>
             </div>
-            <img class="pcard-cue-thumb" src="${cueThumb}" alt="${esc(CUES[cueId].name)}">
+            <img class="pcard-cue-thumb" src="${cueThumb}" alt="${esc(t(CUES[cueId].name))}">
           </div>
         </div>
 
@@ -2999,8 +4134,8 @@ export class MenuOverlay {
         </div>
 
         <div class="profile-mode-split pcard-mode-split">
-          <div><span>Bi lỗ (8/9 bi)</span><strong>${pool.wins}T / ${pool.matches} ván · ${poolRate}</strong></div>
-          <div><span>Bi phăng (Líp/3C)</span><strong>${caromSt.wins}T / ${caromSt.matches} ván · ${caromRate}</strong></div>
+          <div><span>Bi lỗ (8/9 bi)</span><strong>${t('{0}T / {1} ván · {2}', pool.wins, pool.matches, poolRate)}</strong></div>
+          <div><span>Bi phăng (Líp/3C)</span><strong>${t('{0}T / {1} ván · {2}', caromSt.wins, caromSt.matches, caromRate)}</strong></div>
         </div>
         </div>
 
@@ -3155,7 +4290,7 @@ export class MenuOverlay {
             <div class="friend-main">
               ${renderRankBadgeSVG(tier, { size: 30, animated: false })}
               <div class="friend-text">
-                <strong>${this.renderInspectablePlayer(r.displayName, r.id, r.isAdmin)}</strong>
+                <strong>${this.renderInspectablePlayer(r.displayName, r.id, r.isAdmin, '', r.isCoAdmin, r.isVerified)}</strong>
                 <small>${r.username ? `@${esc(r.username)} · ` : ''}${esc(tier.name)} (${r.rankPoints} RP)</small>
               </div>
             </div>
@@ -3181,7 +4316,7 @@ export class MenuOverlay {
           <div class="friend-main">
             ${renderRankBadgeSVG(tier, { size: 30, animated: false })}
             <div class="friend-text">
-              <strong>${this.renderInspectablePlayer(f.displayName, f.id, f.isAdmin)}</strong>
+              <strong>${this.renderInspectablePlayer(f.displayName, f.id, f.isAdmin, '', f.isCoAdmin, f.isVerified)}</strong>
               <small>${f.username ? `@${esc(f.username)} · ` : ''}Muốn kết bạn với bạn</small>
             </div>
           </div>
@@ -3199,7 +4334,7 @@ export class MenuOverlay {
               <div class="friend-main">
                 ${renderRankBadgeSVG(tier, { size: 28, animated: false })}
                 <div class="friend-text">
-                  <strong>${this.renderInspectablePlayer(f.displayName, f.id, f.isAdmin)}</strong>
+                  <strong>${this.renderInspectablePlayer(f.displayName, f.id, f.isAdmin, '', f.isCoAdmin, f.isVerified)}</strong>
                   <small>${f.username ? `@${esc(f.username)} · ` : ''}Đang chờ phản hồi</small>
                 </div>
               </div>
@@ -3228,7 +4363,7 @@ export class MenuOverlay {
           <div class="friend-main">
             ${renderRankBadgeSVG(tier, { size: 30, animated: false })}
             <div class="friend-text">
-              <strong>${this.renderInspectablePlayer(r.displayName, r.id, r.isAdmin)}</strong>
+              <strong>${this.renderInspectablePlayer(r.displayName, r.id, r.isAdmin, '', r.isCoAdmin, r.isVerified)}</strong>
               <small>${r.lastWon ? 'Bạn thắng' : 'Bạn thua'} · ${esc(mLabel)} · ${esc(this.formatRelativeTime(r.lastTs))}</small>
             </div>
           </div>
@@ -3259,7 +4394,7 @@ export class MenuOverlay {
         <div class="friend-main">
           ${renderRankBadgeSVG(tier, { size: 32, animated: false })}
           <div class="friend-text">
-            <strong>${this.renderInspectablePlayer(f.displayName, f.id, f.isAdmin)}</strong>
+            <strong>${this.renderInspectablePlayer(f.displayName, f.id, f.isAdmin, '', f.isCoAdmin, f.isVerified)}</strong>
             ${live.html}
           </div>
         </div>
@@ -3287,7 +4422,7 @@ export class MenuOverlay {
       return `Đang tìm ${is2v2 ? '2v2' : '1v1'} (${count}/${needed}) · ${mm}:${ss}`;
     }
     if (!is2v2) {
-      return `Thắng +${winRp} RP · Thua ${lossRp > 0 ? `-${lossRp} RP` : '0 RP'} · +50/+20 Xu`;
+      return t('Thắng +{0} · Thua {1} · +50/+20 Xu', `${winRp} RP`, lossRp > 0 ? `-${lossRp} RP` : '0 RP');
     }
     if (memberCount >= 2) {
       return isLeader ? 'Tổ đội 2/2 · Sẵn sàng tìm trận' : 'Đang trong tổ đội · Chờ trưởng nhóm tìm trận';
@@ -3324,6 +4459,7 @@ export class MenuOverlay {
       this.rankSearchTick = 0;
     }
     this.cb.onLeaveRankQueue?.();
+    if (this.page === 'ranked-stage') this.emitPageActivity('ranked-stage');
     if (rerender && this.page === 'ranked-stage') {
       this.pane.innerHTML = this.screen();
       this.syncWorldChatBadge();
@@ -3352,6 +4488,7 @@ export class MenuOverlay {
       }
     }
     if (this.visible && this.page === 'ranked-stage') {
+      this.emitPageActivity('ranked-stage');
       this.pane.innerHTML = this.screen();
       this.syncWorldChatBadge();
       icons();
@@ -3444,9 +4581,19 @@ export class MenuOverlay {
         '',
         this.seat===0 ? 'Đóng bàn' : 'Rời bàn'
       );
+    } else if (this.page === 'wardrobe') {
+      const target: Page =
+        this.wardrobeReturnPage === 'room' && this.room
+          ? 'room'
+          : this.wardrobeReturnPage === 'ranked-stage'
+          ? 'ranked-stage'
+          : 'home';
+      this.wardrobeReturnPage = 'home';
+      this.cb.stopMusicPreview();
+      this.go(target);
     } else if (this.page === 'setup') {
       this.go('offline');
-    } else if (this.page === 'online' || this.page === 'ranked') {
+    } else if (this.page === 'halls' || this.page === 'online' || this.page === 'ranked') {
       this.go('online-mode');
     } else {
       this.go('home');
@@ -3473,9 +4620,9 @@ export class MenuOverlay {
     const cfg=this.room ?? this.config;
     const chalkChecked = this.room?.chalkEnabled !== false;
     this.open(edit?'edit':'create',edit?'Cài đặt bàn':'Tạo bàn',`
-      ${edit?'':'<label>Tên bàn<input name="title" maxlength="42" value="Giao lưu"></label>'}
+      ${edit?'':`<label>Tên bàn<input name="title" maxlength="42" value="${t('Giao lưu')}"></label>`}
       <label>Loại bàn<select name="gameMode">${options(modes,cfg.gameMode)}</select></label>
-      <label>Bản đồ<select name="mapId">${options(MAP_LABELS,normalizeMapId(cfg.mapId))}</select></label>
+      <label>Bản đồ<select name="mapId">${options({ random: 'Ngẫu nhiên', ...MAP_LABELS }, edit ? normalizeMapId(cfg.mapId) : this.mapPickerChoice)}</select></label>
       <label>Số người<select name="capacity"></select></label>
       ${edit?'':'<label class="world-invite-opt"><span>Mời kênh thế giới</span><input name="inviteWorld" type="checkbox" checked></label>'}
       <details ${edit?'open':''}><summary>Tùy chỉnh</summary>${this.rules(cfg)}
@@ -3495,6 +4642,32 @@ export class MenuOverlay {
     input.innerHTML=values.map(i=>`<option ${i===n?'selected':''}>${i}</option>`).join('');
     this.dialog.querySelector<HTMLButtonElement>('.gold')!.disabled=!values.length;
   }
+  private fillGraphicsForm(gfx: GraphicsSettings) {
+    const form = this.pane.querySelector<HTMLFormElement>('#settings');
+    if (!form) return;
+    const preset = form.querySelector<HTMLSelectElement>('select[name="gfxPreset"]');
+    if (preset) preset.value = gfx.preset;
+    const scaleInput = form.querySelector<HTMLInputElement>('input[name="gfxRenderScale"]');
+    if (scaleInput) {
+      scaleInput.value = String(gfx.renderScale);
+      scaleInput.style.setProperty('--pct', `${((gfx.renderScale - 50) / 50) * 100}%`);
+    }
+    const scaleLbl = form.querySelector<HTMLElement>('[data-gfx-scale-val]');
+    if (scaleLbl) scaleLbl.textContent = `${gfx.renderScale}%`;
+    const dprSelect = form.querySelector<HTMLSelectElement>('select[name="gfxMaxDpr"]');
+    if (dprSelect) dprSelect.value = String(gfx.maxDpr);
+    const setCheck = (name: string, checked: boolean) => {
+      const box = form.querySelector<HTMLInputElement>(`input[name="${name}"]`);
+      if (box) box.checked = checked;
+    };
+    setCheck('gfxBloom', gfx.bloom);
+    setCheck('gfxShadows', gfx.shadows);
+    setCheck('gfxAntialias', gfx.antialias);
+    setCheck('gfxParticles', gfx.particles);
+    setCheck('gfxBlur', gfx.blur);
+    setCheck('gfxAdaptive', gfx.adaptiveQuality);
+  }
+
   private syncSettingsSliderDOM(kind: 'bgm' | 'sfx', pct: number) {
     const clamped = Math.max(0, Math.min(100, Math.round(pct)));
     const slider = this.pane.querySelector<HTMLInputElement>(
@@ -3530,6 +4703,18 @@ export class MenuOverlay {
       if (pct > 0) this.cb.onUiClick?.('tap');
       return;
     }
+    if (input.name === 'gfxPreset') {
+      const preset = input.value as GraphicsPreset;
+      if (preset !== 'custom') {
+        this.fillGraphicsForm(getGraphicsPresetSettings(preset));
+      }
+      return;
+    }
+    if (input.name.startsWith('gfx')) {
+      const preset = this.pane.querySelector<HTMLSelectElement>('select[name="gfxPreset"]');
+      if (preset && preset.value !== 'custom') preset.value = 'custom';
+      return;
+    }
     if (input instanceof HTMLInputElement && input.dataset.voiceVolSeat !== undefined) {
       const seatIdx = Number(input.dataset.voiceVolSeat);
       const pct = Math.max(0, Math.min(100, Math.round(Number(input.value))));
@@ -3545,6 +4730,7 @@ export class MenuOverlay {
     }
     if (input.name === 'mapId') {
       const nextMap = normalizeMapId(input.value);
+      this.mapPickerChoice = input.value === 'random' ? 'random' : nextMap;
       this.config.mapId = nextMap;
       this.cb.onPreviewMap?.(nextMap);
       this.cb.onUiClick?.('tap');
@@ -3584,6 +4770,16 @@ export class MenuOverlay {
     switch(action) {
       case 'back':this.back(); break;
       case 'close':this.dialog.close(); break;
+      case 'set-lang':
+        if (id === 'vi' || id === 'en') setLocale(id);
+        break;
+      case 'fullscreen': {
+        const toggle = document.fullscreenElement
+          ? document.exitFullscreen()
+          : document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+        void toggle.catch(() => this.showExitNotice('Trình duyệt không cho phép đổi chế độ toàn màn hình.'));
+        break;
+      }
       case 'toggle-bgm': {
         const next = this.cb.toggleBgmMute();
         this.syncSettingsSliderDOM('bgm', Math.round(next * 100));
@@ -3594,6 +4790,14 @@ export class MenuOverlay {
         const pct = Math.round(next * 100);
         this.syncSettingsSliderDOM('sfx', pct);
         if (pct > 0) this.cb.onUiClick?.('tap');
+        break;
+      }
+      case 'hud-layout': {
+        const isDesktop = window.matchMedia('(pointer: fine) and (min-width: 901px) and (min-height: 541px)').matches;
+        openHudLayoutEditor({
+          profile: getHudProfile(isDesktop),
+          onSave: () => this.showExitNotice('Đã lưu bố cục điều khiển trong trận.'),
+        });
         break;
       }
       case 'toggle-wchat':this.toggleWorldChat(); break;
@@ -3667,20 +4871,32 @@ export class MenuOverlay {
         if (!this.profileMgr || !this.isStrictAdmin()) break;
         const pm = this.profileMgr;
         const box = this.pane.querySelector<HTMLElement>('[data-admin-mail-form]');
-        const target = box?.querySelector<HTMLInputElement>('[name="mailTarget"]')?.value.trim() || '*';
+        if(!box || Array.from(box.querySelectorAll('input,textarea')).some(v=>!(v as HTMLInputElement).reportValidity()))break;
+        const submit=box.querySelector<HTMLButtonElement>('.send-gift')!;
+        if(submit.disabled)break;
+        const attachment=this.rewardSelection(box);
+        const hiddenTarget = box?.querySelector<HTMLInputElement>('[name="mailTarget"]')?.value.trim() || '';
+        const searchText = box?.querySelector<HTMLInputElement>('[data-mail-target-search]')?.value.trim() || '';
+        const target = hiddenTarget || (searchText === '*' || searchText.startsWith('@') ? searchText : '');
+        if(!target){this.showExitNotice('Vui lòng chọn người nhận trong danh sách hoặc chọn Tất cả người chơi.');break;}
+        const displayTarget = target === '*' ? 'toàn bộ người chơi' : (searchText || target);
         const title = box?.querySelector<HTMLInputElement>('[name="mailTitle"]')?.value.trim() || '';
         const body = box?.querySelector<HTMLInputElement>('[name="mailBody"]')?.value.trim() || '';
         const coins = Number(box?.querySelector<HTMLInputElement>('[name="mailCoins"]')?.value || 0);
         void (async () => {
-          const res = await pm.adminSendMail({ target, title, body, coins });
+          submit.disabled=true;
+          const res = await pm.adminSendMail({ target, title, body, coins,...attachment });
+          submit.disabled=false;
+          if(res.ok)this.clearRewards(box);
           if (!res.ok) this.showExitNotice(res.error || 'Gửi thư thất bại.');
           else {
-            this.showExitNotice(target === '*' ? 'Đã gửi thư tới toàn bộ người chơi' : `Đã gửi thư tới ${target}`);
+            this.showExitNotice(target === '*' ? 'Đã gửi thư tới toàn bộ người chơi' : `Đã gửi thư tới ${displayTarget}`);
             const tInp = box?.querySelector<HTMLInputElement>('[name="mailTitle"]');
             const bInp = box?.querySelector<HTMLInputElement>('[name="mailBody"]');
             if (tInp) tInp.value = '';
             if (bInp) bInp.value = '';
             void this.refreshUnreadMailBadge();
+            void this.refreshAdminSentMails();
           }
         })();
         break;
@@ -3689,13 +4905,20 @@ export class MenuOverlay {
         if (!this.profileMgr || !this.isStrictAdmin()) break;
         const pm = this.profileMgr;
         const box = this.pane.querySelector<HTMLElement>('[data-admin-gc-form]');
+        if(!box || Array.from(box.querySelectorAll('input,textarea')).some(v=>!(v as HTMLInputElement).reportValidity()))break;
+        const submit=box.querySelector<HTMLButtonElement>('.send-gift')!;
+        if(submit.disabled)break;
+        const attachment=this.rewardSelection(box);
         const code = box?.querySelector<HTMLInputElement>('[name="gcCode"]')?.value.trim() || '';
         const coins = Number(box?.querySelector<HTMLInputElement>('[name="gcCoins"]')?.value || 0);
         const maxUses = Number(box?.querySelector<HTMLInputElement>('[name="gcMaxUses"]')?.value || 0);
         const expiresInDays = Number(box?.querySelector<HTMLInputElement>('[name="gcDays"]')?.value || 0);
         const note = box?.querySelector<HTMLInputElement>('[name="gcNote"]')?.value.trim() || '';
         void (async () => {
-          const res = await pm.adminCreateGiftcode({ code, coins, maxUses, expiresInDays, note });
+          submit.disabled=true;
+          const res = await pm.adminCreateGiftcode({ code, coins, maxUses, expiresInDays, note,...attachment });
+          submit.disabled=false;
+          if(res.ok)this.clearRewards(box);
           if (!res.ok) this.showExitNotice(res.error || 'Tạo Giftcode thất bại.');
           else {
             this.showExitNotice(`Đã tạo Giftcode ${code.toUpperCase()}`);
@@ -3723,6 +4946,12 @@ export class MenuOverlay {
           await pm.adminDeleteGiftcode(id);
           await this.refreshAdminGiftcodes();
         })();
+        break;
+      }
+      case 'admin-mail-revoke': {
+        if (!id || !this.isStrictAdmin()) break;
+        const mail = this.adminSentMails.find((m) => m.id === id);
+        if (mail) this.openAdminRevokeMailDialog(mail);
         break;
       }
       case 'friends-tab':
@@ -3861,19 +5090,138 @@ export class MenuOverlay {
         const toggle=this.pane.querySelector('.cue-toggle');
         if(toggle) toggle.outerHTML=this.cueToggle();
         icons(this.pane);
-        if(this.page==='room' && this.seat>=0) this.cb.send({type:'lobby_cue',visible:this.showLobbyCue});
+        if(this.page==='room') this.cb.send({type:'lobby_cue',visible:this.showLobbyCue});
         if(this.page==='ranked-stage' && this.rankParty) this.cb.onPartyCue?.(this.showLobbyCue);
         this.refreshModels();
         break;
       }
-      case 'wardrobe':this.selected=this.equipped; this.selectedCue=this.equippedCue; this.selectedCloth=this.equippedCloth; this.go('wardrobe'); break;
+      case 'wardrobe':
+        if (this.page === 'ranked-stage' && this.rankSearching) break;
+        this.wardrobeReturnPage =
+          this.page === 'room' || this.page === 'ranked-stage' ? this.page : 'home';
+        this.selected=this.equipped; this.selectedCue=this.equippedCue; this.selectedCloth=this.equippedCloth;
+        this.go('wardrobe');
+        break;
       case 'wardrobe-tab': {
-        const nextTab = id === 'cloth' ? 'cloth' : id === 'cue' ? 'cue' : 'champion';
+        const nextTab = id === 'cloth' ? 'cloth' : id === 'cue' ? 'cue' : id === 'emote' ? 'emote' : id === 'music' ? 'music' : 'champion';
         if (this.wardrobeTab !== nextTab) {
+          if (this.wardrobeTab === 'music') this.cb.stopMusicPreview();
           this.wardrobeTab = nextTab;
+          if (nextTab === 'music') this.selectedMusic = this.cb.getEquippedMusic();
+          if (nextTab === 'emote') {
+            this.emoteLoadout = loadEmoteLoadout();
+            this.selectedEmote = this.emoteLoadout[this.selectedEmoteSlot] ?? this.emoteLoadout[0] ?? 'cue_flex';
+          }
           if (this.page === 'wardrobe') {
             this.pane.innerHTML = this.screen();
             this.refreshModels();
+            icons();
+          }
+        }
+        break;
+      }
+      case 'select-music':
+      case 'preview-music':
+      case 'equip-music':
+      case 'toggle-music-shuffle': {
+        if (action === 'select-music') this.selectedMusic = musicPack(id).id;
+        if (action === 'preview-music') this.cb.previewMusic(this.selectedMusic);
+        if (action === 'equip-music') this.cb.equipMusic(this.selectedMusic);
+        if (action === 'toggle-music-shuffle') this.cb.toggleMusicShuffle();
+        this.pane.innerHTML = this.screen();
+        icons(this.pane);
+        break;
+      }
+      case 'select-emote-slot': {
+        const idx = Math.max(0, Math.min(MAX_EMOTE_SLOTS - 1, Math.trunc(Number(id) || 0)));
+        this.selectedEmoteSlot = idx;
+        const assigned = this.emoteLoadout[idx];
+        if (assigned) this.selectedEmote = assigned;
+        if (this.page === 'wardrobe' && this.wardrobeTab === 'emote') {
+          this.pane.innerHTML = this.screen();
+          this.refreshModels();
+          icons();
+          if (assigned) this.preview.gesture(0, assigned);
+        }
+        break;
+      }
+      case 'try-emote': {
+        const eid = normalizeEmoteId(id);
+        if (!eid) break;
+        this.selectedEmote = eid;
+        const existingSlot = this.emoteLoadout.indexOf(eid);
+        if (existingSlot >= 0) this.selectedEmoteSlot = existingSlot;
+        if (this.page === 'wardrobe' && this.wardrobeTab === 'emote') {
+          this.pane.innerHTML = this.screen();
+          this.refreshModels();
+          icons();
+          this.preview.gesture(0, eid);
+        }
+        break;
+      }
+      case 'preview-emote': {
+        this.preview.gesture(0, this.selectedEmote);
+        break;
+      }
+      case 'equip-emote': {
+        const next = [...this.emoteLoadout];
+        if (!next.includes(this.selectedEmote)) {
+          if (next.length < MAX_EMOTE_SLOTS) {
+            const insertAt = Math.max(0, Math.min(next.length, this.selectedEmoteSlot));
+            next.splice(insertAt, 0, this.selectedEmote);
+            this.selectedEmoteSlot = insertAt;
+          } else {
+            const replaceAt = Math.max(0, Math.min(MAX_EMOTE_SLOTS - 1, this.selectedEmoteSlot));
+            next[replaceAt] = this.selectedEmote;
+            this.selectedEmoteSlot = replaceAt;
+          }
+          this.emoteLoadout = saveEmoteLoadout(next);
+          this.showExitNotice(`Đã gắn ${EMOTES.find(e => e.id === this.selectedEmote)?.label || 'biểu cảm'} vào ô F${this.selectedEmoteSlot + 1}`);
+        }
+        if (this.page === 'wardrobe' && this.wardrobeTab === 'emote') {
+          this.pane.innerHTML = this.screen();
+          this.refreshModels();
+          icons();
+          this.preview.gesture(0, this.selectedEmote);
+        }
+        break;
+      }
+      case 'unequip-emote': {
+        const idx = this.emoteLoadout.indexOf(this.selectedEmote);
+        if (idx >= 0 && this.emoteLoadout.length > 1) {
+          const next = this.emoteLoadout.filter((_, i) => i !== idx);
+          this.emoteLoadout = saveEmoteLoadout(next);
+          this.selectedEmoteSlot = Math.min(idx, this.emoteLoadout.length - 1);
+          if (this.page === 'wardrobe' && this.wardrobeTab === 'emote') {
+            this.pane.innerHTML = this.screen();
+            icons();
+          }
+        }
+        break;
+      }
+      case 'move-emote-left': {
+        const idx = this.emoteLoadout.indexOf(this.selectedEmote);
+        if (idx > 0) {
+          const next = [...this.emoteLoadout];
+          [next[idx], next[idx - 1]] = [next[idx - 1], next[idx]];
+          this.emoteLoadout = saveEmoteLoadout(next);
+          this.selectedEmoteSlot = idx - 1;
+          if (this.page === 'wardrobe' && this.wardrobeTab === 'emote') {
+            this.pane.innerHTML = this.screen();
+            icons();
+          }
+        }
+        break;
+      }
+      case 'move-emote-right': {
+        const idx = this.emoteLoadout.indexOf(this.selectedEmote);
+        if (idx >= 0 && idx < this.emoteLoadout.length - 1) {
+          const next = [...this.emoteLoadout];
+          [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+          this.emoteLoadout = saveEmoteLoadout(next);
+          this.selectedEmoteSlot = idx + 1;
+          if (this.page === 'wardrobe' && this.wardrobeTab === 'emote') {
+            this.pane.innerHTML = this.screen();
             icons();
           }
         }
@@ -3899,6 +5247,7 @@ export class MenuOverlay {
               this.equippedCloth = clothId;
               this.config.clothId = clothId;
               save('cloth', clothId);
+              this.syncWardrobeToActiveRoom();
               this.showExitNotice(`Đã mở khóa & trang bị ${CLOTHS[clothId].name}`);
             }
             if (this.page === 'wardrobe') {
@@ -3921,8 +5270,15 @@ export class MenuOverlay {
         this.config.clothId = this.equippedCloth;
         save('cloth', this.equippedCloth);
         void this.profileMgr?.saveProfile({ selectedCloth: this.equippedCloth });
+        this.syncWardrobeToActiveRoom();
         this.showExitNotice(`Đã trang bị ${CLOTHS[this.equippedCloth].name}`);
-        this.go('home');
+        if (this.wardrobeReturnPage === 'room' || this.wardrobeReturnPage === 'ranked-stage') {
+          this.pane.innerHTML = this.screen();
+          this.refreshModels();
+          icons();
+        } else {
+          this.go('home');
+        }
         break;
       }
       case 'try-cue': {
@@ -3945,6 +5301,7 @@ export class MenuOverlay {
               this.equippedCue = cueId;
               this.config.p1Cue = cueId;
               save('cue', cueId);
+              this.syncWardrobeToActiveRoom();
               this.showExitNotice(`Đã mở khóa & trang bị ${CUES[cueId].name}`);
             }
             if (this.page === 'wardrobe') {
@@ -3959,7 +5316,7 @@ export class MenuOverlay {
         break;
       }
       case 'equip-cue': {
-        if (this.profileMgr && !this.profileMgr.hasUnlockedCue(this.selectedCue)) {
+        if (!this.ownsCue(this.selectedCue)) {
           const rankReq = getCueRankRequirement(this.selectedCue);
           this.showExitNotice(
             rankReq
@@ -3968,12 +5325,16 @@ export class MenuOverlay {
           );
           break;
         }
-        this.equippedCue = this.selectedCue;
-        this.config.p1Cue = this.equippedCue;
-        save('cue', this.equippedCue);
-        void this.profileMgr?.saveProfile({ selectedCue: this.equippedCue });
+        void this.equipOwnedCue(this.selectedCue);
+        this.syncWardrobeToActiveRoom();
         this.showExitNotice(`Đã trang bị ${CUES[this.equippedCue].name}`);
-        this.go('home');
+        if (this.wardrobeReturnPage === 'room' || this.wardrobeReturnPage === 'ranked-stage') {
+          this.pane.innerHTML = this.screen();
+          this.refreshModels();
+          icons();
+        } else {
+          this.go('home');
+        }
         break;
       }
       case 'try': {
@@ -3996,6 +5357,7 @@ export class MenuOverlay {
               this.equipped = champId;
               this.config.p1Champion = champId;
               save('champ', champId);
+              this.syncWardrobeToActiveRoom();
               this.showExitNotice(`Đã mở khóa & chọn ${CHAMPIONS[champId].name}!`);
             }
             if (this.page === 'wardrobe') {
@@ -4017,7 +5379,16 @@ export class MenuOverlay {
         this.equipped=this.selected; this.config.p1Champion=this.equipped;
         save('champ',this.equipped);
         void this.profileMgr?.saveProfile({selectedChampion:this.equipped});
-        this.go('home');break;
+        this.syncWardrobeToActiveRoom();
+        this.showExitNotice(`Đã chọn ${CHAMPIONS[this.equipped].name}`);
+        if (this.wardrobeReturnPage === 'room' || this.wardrobeReturnPage === 'ranked-stage') {
+          this.pane.innerHTML = this.screen();
+          this.refreshModels();
+          icons();
+        } else {
+          this.go('home');
+        }
+        break;
       case 'auth-tab':
         this.authTab = id === 'register' ? 'register' : 'login';
         this.authError = '';
@@ -4027,9 +5398,59 @@ export class MenuOverlay {
         this.authError = 'Máy chủ chưa cấu hình GOOGLE_CLIENT_ID. Bạn có thể Đăng ký hoặc Đăng nhập tài khoản ngay phía trên.';
         this.go('auth');
         break;
-      case 'profile':case 'settings':case 'offline':case 'online':case 'online-mode':case 'ranked':case 'leaderboard':this.go(action);break;
+      case 'open-invite-event':
+        this.openInviteEventDialog();
+        break;
+      case 'invite-copy-link': {
+        const refUrl = this.profileMgr?.getReferralUrl() || '';
+        if (refUrl) {
+          void navigator.clipboard?.writeText(refUrl).then(
+            () => this.showExitNotice('Đã sao chép link mời bạn.'),
+            () => this.showExitNotice('Không tự sao chép được — hãy copy thủ công.')
+          );
+        }
+        break;
+      }
+      case 'invite-share-native': {
+        const refUrl = this.profileMgr?.getReferralUrl() || '';
+        if (typeof navigator.share === 'function' && refUrl) {
+          void navigator
+            .share({
+              title: 'Gitro — 3D Billiards',
+              text: 'Vào chơi bida 3D Gitro cùng mình nhé.',
+              url: refUrl,
+            })
+            .catch(() => {});
+        } else if (refUrl) {
+          void navigator.clipboard?.writeText(refUrl).catch(() => {});
+          this.showExitNotice('Đã sao chép link mời — dán vào Messenger hoặc Zalo để gửi bạn.');
+        }
+        break;
+      }
+      case 'invite-share-fb': {
+        const refUrl = this.profileMgr?.getReferralUrl() || '';
+        if (refUrl) {
+          const shareUrl = `https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(refUrl)}`;
+          window.open(shareUrl, '_blank', 'noopener,noreferrer');
+        }
+        break;
+      }
+      case 'guide':
+        this.guideModal?.open();
+        break;
+      case 'profile':case 'settings':case 'offline':case 'online':case 'online-mode':case 'halls':case 'ranked':case 'leaderboard':
+        if (action === 'halls') { this.activeHallId = 'hongvan'; this.returnHallTableIdx = null; }
+        this.go(action);
+        break;
+      case 'enter-hall': {
+        const hid = (id === 'lamdien' || id === 'moccang' ? id : 'hongvan') as HallId;
+        this.activeHallId = hid;
+        this.returnHallTableIdx = null;
+        this.go('halls');
+        break;
+      }
       case 'lb-tab':
-        if (id === 'rank' || id === 'wins') {
+        if (id === 'rank' || id === 'wins' || id === 'highrun') {
           this.leaderboardTab = id;
           if (this.page === 'leaderboard') {
             this.pane.innerHTML = this.screen();
@@ -4132,17 +5553,212 @@ export class MenuOverlay {
         this.cancelRankSearch(true);
         break;
       case 'admin':
-        if (this.isStrictAdmin()) this.go('admin');
+        if (this.canOpenAdminPanel()) this.go('admin');
         break;
       case 'admin-tab':
-        if (id === 'users' || id === 'shop' || id === 'rooms' || id === 'mail') {
+        if (id === 'users' || id === 'coadmin' || id === 'shop' || id === 'rooms' || id === 'halls' || id === 'mail' || id === 'activity') {
+          if (!this.isStrictAdmin() && (id === 'coadmin' || id === 'shop' || id === 'mail')) break;
           this.adminTab = id;
           const scroller = this.pane.querySelector<HTMLElement>('.admin-scroll');
           if (scroller) scroller.scrollTop = 0;
           this.renderAdminPanel();
-          if (id === 'mail') void this.refreshAdminGiftcodes();
+          if (id === 'mail') {
+            void this.refreshAdminGiftcodes();
+            void this.refreshAdminSentMails();
+          }
+          if (id === 'halls') void this.refreshAdminHalls();
         }
         break;
+      case 'admin-halls-save-global': {
+        if (!this.isStrictAdmin() || !this.profileMgr) break;
+        const autoChk = this.pane.querySelector<HTMLInputElement>('[data-hall-auto-scale]');
+        const thrInput = this.pane.querySelector<HTMLInputElement>('[data-hall-threshold]');
+        const maxInput = this.pane.querySelector<HTMLInputElement>('[data-hall-max]');
+        const cur = this.adminHallPolicy ?? this.defaultHallPolicyLocal();
+        const nextPolicy: HallAdminPolicy = {
+          ...cur,
+          autoScaleEnabled: autoChk ? autoChk.checked : cur.autoScaleEnabled,
+          unlockThresholdPct: Math.max(10, Math.min(100, Math.round(Number(thrInput?.value) || 50))),
+          maxPlayersPerHall: Math.max(4, Math.min(24, Math.round(Number(maxInput?.value) || HALL_MAX_PLAYERS))),
+          halls: { ...cur.halls },
+        };
+        this.busy = true;
+        void this.profileMgr
+          .adminUpdateHallPolicy(nextPolicy)
+          .then((res) => {
+            if (res.ok && res.policy) {
+              this.adminHallPolicy = res.policy;
+              if (res.halls) {
+                this.adminHallDetails = res.halls;
+                this.applyHalls(res.halls);
+              }
+              this.showExitNotice('Đã lưu cơ chế tự mở sảnh lớn');
+              this.renderAdminPanel();
+            } else {
+              this.showExitNotice(res.error || 'Không thể lưu cơ chế sảnh.');
+            }
+          })
+          .finally(() => {
+            this.busy = false;
+          });
+        break;
+      }
+      case 'admin-hall-mode': {
+        if (!this.isStrictAdmin() || !this.profileMgr) break;
+        const [hallIdRaw, modeRaw] = id.split(':');
+        const hallId = hallIdRaw as HallId;
+        const mode = modeRaw as HallAccessMode;
+        if (!['hongvan', 'lamdien', 'moccang'].includes(hallId) || !['auto', 'open', 'closed'].includes(mode)) break;
+        const cur = this.adminHallPolicy ?? this.defaultHallPolicyLocal();
+        const prevCfg = cur.halls[hallId] ?? { mode: 'auto', maxPlayers: 0, notice: '' };
+        const nextPolicy: HallAdminPolicy = {
+          ...cur,
+          halls: {
+            ...cur.halls,
+            [hallId]: { ...prevCfg, mode },
+          },
+        };
+        this.busy = true;
+        void this.profileMgr
+          .adminUpdateHallPolicy(nextPolicy)
+          .then((res) => {
+            if (res.ok && res.policy) {
+              this.adminHallPolicy = res.policy;
+              if (res.halls) {
+                this.adminHallDetails = res.halls;
+                this.applyHalls(res.halls);
+              }
+              const hName = HALL_CATALOG.find((h) => h.id === hallId)?.name || hallId;
+              const modeTxt = mode === 'open' ? 'Mở ngay' : mode === 'closed' ? 'Khóa bảo trì' : 'Tự động';
+              this.showExitNotice(`${hName}: đã chuyển sang chế độ ${modeTxt}`);
+              this.renderAdminPanel();
+            } else {
+              this.showExitNotice(res.error || 'Không thể đổi chế độ sảnh.');
+            }
+          })
+          .finally(() => {
+            this.busy = false;
+          });
+        break;
+      }
+      case 'admin-hall-save-cfg': {
+        if (!this.isStrictAdmin() || !this.profileMgr) break;
+        const hallId = id as HallId;
+        if (!['hongvan', 'lamdien', 'moccang'].includes(hallId)) break;
+        const capEl = this.pane.querySelector<HTMLInputElement>(`[data-hall-cap="${hallId}"]`);
+        const noticeEl = this.pane.querySelector<HTMLInputElement>(`[data-hall-notice="${hallId}"]`);
+        const rawCap = Math.round(Number(capEl?.value) || 0);
+        const maxPlayers = rawCap >= 4 ? Math.min(24, rawCap) : 0;
+        const notice = (noticeEl?.value || '').trim().slice(0, 90);
+        const cur = this.adminHallPolicy ?? this.defaultHallPolicyLocal();
+        const prevCfg = cur.halls[hallId] ?? { mode: 'auto', maxPlayers: 0, notice: '' };
+        const nextPolicy: HallAdminPolicy = {
+          ...cur,
+          halls: {
+            ...cur.halls,
+            [hallId]: { ...prevCfg, maxPlayers, notice },
+          },
+        };
+        this.busy = true;
+        void this.profileMgr
+          .adminUpdateHallPolicy(nextPolicy)
+          .then((res) => {
+            if (res.ok && res.policy) {
+              this.adminHallPolicy = res.policy;
+              if (res.halls) {
+                this.adminHallDetails = res.halls;
+                this.applyHalls(res.halls);
+              }
+              const hName = HALL_CATALOG.find((h) => h.id === hallId)?.name || hallId;
+              this.showExitNotice(`Đã lưu cấu hình Sảnh ${hName}`);
+              this.renderAdminPanel();
+            } else {
+              this.showExitNotice(res.error || 'Không thể lưu cấu hình sảnh.');
+            }
+          })
+          .finally(() => {
+            this.busy = false;
+          });
+        break;
+      }
+      case 'admin-hall-broadcast': {
+        if (!this.isStrictAdmin() || !this.profileMgr) break;
+        const hallId = (id === 'all' ? 'all' : id) as HallId | 'all';
+        const input = this.pane.querySelector<HTMLInputElement>(`[data-hall-bcast="${hallId}"]`);
+        const text = (input?.value || '').trim();
+        if (!text) {
+          this.showExitNotice('Vui lòng nhập nội dung thông báo.');
+          break;
+        }
+        this.busy = true;
+        void this.profileMgr
+          .adminHallAction({ action: 'broadcast_notice', hallId, text })
+          .then((res) => {
+            if (res.ok) {
+              if (input) input.value = '';
+              this.showExitNotice(`Đã phát thông báo tới ${res.delivered ?? 0} người trong sảnh`);
+            } else {
+              this.showExitNotice(res.error || 'Không gửi được thông báo sảnh.');
+            }
+          })
+          .finally(() => {
+            this.busy = false;
+          });
+        break;
+      }
+      case 'admin-hall-reset-table': {
+        if (!this.isStrictAdmin() || !this.profileMgr) break;
+        const [hallIdRaw, idxRaw] = id.split(':');
+        const hallId = hallIdRaw as HallId;
+        const tableIndex = Math.trunc(Number(idxRaw));
+        if (!['hongvan', 'lamdien', 'moccang'].includes(hallId) || !Number.isInteger(tableIndex)) break;
+        this.busy = true;
+        void this.profileMgr
+          .adminHallAction({ action: 'reset_table', hallId, tableIndex })
+          .then((res) => {
+            if (res.ok) {
+              if (res.halls) {
+                this.adminHallDetails = res.halls;
+                this.applyHalls(res.halls);
+              }
+              this.showExitNotice(`Đã reset Bàn 0${tableIndex + 1}`);
+              this.renderAdminPanel();
+            } else {
+              this.showExitNotice(res.error || 'Không thể reset bàn.');
+            }
+          })
+          .finally(() => {
+            this.busy = false;
+          });
+        break;
+      }
+      case 'admin-hall-kick': {
+        if (!this.isStrictAdmin() || !this.profileMgr) break;
+        const sep = id.indexOf(':');
+        if (sep <= 0) break;
+        const hallId = id.slice(0, sep) as HallId;
+        const cid = id.slice(sep + 1);
+        if (!['hongvan', 'lamdien', 'moccang'].includes(hallId) || !cid) break;
+        this.busy = true;
+        void this.profileMgr
+          .adminHallAction({ action: 'kick_visitor', hallId, cid })
+          .then((res) => {
+            if (res.ok) {
+              if (res.halls) {
+                this.adminHallDetails = res.halls;
+                this.applyHalls(res.halls);
+              }
+              this.showExitNotice('Đã mời người chơi rời khỏi sảnh');
+              this.renderAdminPanel();
+            } else {
+              this.showExitNotice(res.error || 'Không thể mời người chơi khỏi sảnh.');
+            }
+          })
+          .finally(() => {
+            this.busy = false;
+          });
+        break;
+      }
       case 'admin-shop-preset': {
         if (!this.isStrictAdmin()) break;
         const pct = Math.max(0, Math.min(100, Math.round(Number(id) || 0)));
@@ -4207,6 +5823,7 @@ export class MenuOverlay {
       case 'admin-refresh':
         this.adminShopDirty = false;
         void this.refreshAdminOverview();
+        if (this.adminTab === 'halls') void this.refreshAdminHalls();
         break;
       case 'admin-toggle-discord': {
         if (!this.isStrictAdmin() || !this.profileMgr) break;
@@ -4239,11 +5856,68 @@ export class MenuOverlay {
         break;
       }
       case 'admin-filter':
-        if (id === 'all' || id === 'online' || id === 'inMatch' || id === 'banned') {
+        if (id === 'all' || id === 'online' || id === 'inMatch' || id === 'hall' || id === 'banned' || id === 'coadmin' || id === 'verified') {
           this.adminFilter = id;
           this.renderAdminPanel();
         }
         break;
+      case 'admin-toggle-verify': {
+        const target = this.adminOverview?.users.find((u) => u.id === id);
+        if (!target || !this.profileMgr?.hasCoAdminPerm('grant_verified')) break;
+        const nextV = !target.isVerified;
+        void this.profileMgr.adminSetUserVerified(target.id, nextV).then((res) => {
+          if (res.ok) {
+            this.showExitNotice(nextV ? `Đã cấp tích xác minh cho ${target.displayName}` : `Đã gỡ tích xác minh của ${target.displayName}`);
+            void this.refreshAdminOverview();
+          } else {
+            this.showExitNotice(res.error || 'Không thể cập nhật tích xác minh.');
+          }
+        });
+        break;
+      }
+      case 'admin-quick-coadmin': {
+        const target = this.adminOverview?.users.find((u) => u.id === id);
+        if (!target || target.isAdmin || !this.isStrictAdmin() || !this.profileMgr) break;
+        const nextRole = target.isCoAdmin ? 'player' : 'coadmin';
+        void this.profileMgr.adminSetUserRole(target.id, { role: nextRole, kick: nextRole === 'player' }).then((res) => {
+          if (res.ok) {
+            this.showExitNotice(nextRole === 'coadmin' ? `Đã cấp Đồng quản trị cho ${target.displayName}` : `Đã gỡ & đá Đồng QT ${target.displayName}`);
+            void this.refreshAdminOverview();
+          } else {
+            this.showExitNotice(res.error || 'Không thể cập nhật vai trò.');
+          }
+        });
+        break;
+      }
+      case 'admin-coadmin-save': {
+        if (!this.isStrictAdmin() || !this.profileMgr || !id) break;
+        const perms: Record<string, boolean> = {};
+        for (const p of COADMIN_PERM_LABELS) {
+          const el = this.pane.querySelector<HTMLInputElement>(`[data-coadmin-perm="${id}:${p.key}"]`);
+          if (el) perms[p.key] = el.checked;
+        }
+        void this.profileMgr.adminSetUserRole(id, { role: 'coadmin', perms }).then((res) => {
+          if (res.ok) {
+            this.showExitNotice('Đã lưu quyền đồng quản trị.');
+            void this.refreshAdminOverview();
+          } else {
+            this.showExitNotice(res.error || 'Không thể lưu quyền.');
+          }
+        });
+        break;
+      }
+      case 'admin-coadmin-kick': {
+        if (!this.isStrictAdmin() || !this.profileMgr || !id) break;
+        void this.profileMgr.adminSetUserRole(id, { role: 'player', kick: true }).then((res) => {
+          if (res.ok) {
+            this.showExitNotice('Đã gỡ quyền & đá đồng quản trị.');
+            void this.refreshAdminOverview();
+          } else {
+            this.showExitNotice(res.error || 'Không thể gỡ đồng quản trị.');
+          }
+        });
+        break;
+      }
       case 'admin-edit': {
         const target = this.adminOverview?.users.find((u) => u.id === id);
         if (target) this.openAdminEditDialog(target);
@@ -4394,7 +6068,17 @@ export class MenuOverlay {
       case 'create':this.settings(false);break;
       case 'rules':
         if (this.seat===0 && this.serverTable) this.settings(true);
-        else this.open('view','Luật bàn',`<p>${modes[this.room!.gameMode]} · ${this.room!.maxPlayers} chỗ · ${assists[this.room!.assistLevel]}${carom(this.room!.gameMode)?' · '+this.room!.targetScore+' điểm':''} · ${this.room!.isRanked || this.room!.chalkEnabled !== false ? 'Có tẹt cơ' : 'Không tẹt cơ'}</p>`,'Đóng');
+        else {
+          const rulesRoom = this.room!;
+          const rulesParts = [
+            t(modes[rulesRoom.gameMode]),
+            t('{0} chỗ', rulesRoom.maxPlayers),
+            t(assists[rulesRoom.assistLevel]),
+          ];
+          if (carom(rulesRoom.gameMode)) rulesParts.push(t('{0} điểm', rulesRoom.targetScore));
+          rulesParts.push(t(rulesRoom.isRanked || rulesRoom.chalkEnabled !== false ? 'Có tẹt cơ' : 'Không tẹt cơ'));
+          this.open('view', t('Luật bàn'), `<p>${esc(rulesParts.join(' · '))}</p>`, t('Đóng'));
+        }
         break;
       case 'code':this.open('join-code','Vào bằng mã','<input aria-label="Mã bàn" name="code" placeholder="Nhập mã bàn (vd: AB12CD)" maxlength="16">','Tiếp tục');break;
       case 'join':
@@ -4407,11 +6091,16 @@ export class MenuOverlay {
         navigator.clipboard.writeText(link.href).then(()=>this.showExitNotice('Đã sao chép liên kết'),()=>this.showExitNotice(link.href));
         break;
       }
-      case 'gestures':
-        this.open('gestures','Hành động', '<div class="gestures">'+EMOTES.map(e=>
-          '<button type="button" data-do="gesture" data-id="'+e.id+'">'+e.label+'</button>'
+      case 'gestures': {
+        const loadout = loadEmoteLoadout();
+        const ordered = loadout
+          .map(eid => EMOTES.find(e => e.id === eid))
+          .filter((e): e is (typeof EMOTES)[number] => Boolean(e));
+        this.open('gestures','Hành động', '<div class="gestures">'+ordered.map((e, idx)=>
+          '<button type="button" data-do="gesture" data-id="'+e.id+'"><small class="gesture-slot-k">F'+(idx+1)+'</small> '+esc(e.label)+'</button>'
         ).join('')+'</div>', 'Đóng');
         break;
+      }
       case 'voice-mic':
         this.cb.onToggleMic?.();
         break;
@@ -4453,6 +6142,28 @@ export class MenuOverlay {
           const ready=!this.seats[this.seat].ready;
           this.cb.send({type:'guest_pick',...this.profile,ready});
           if (!this.serverTable) { this.seats[this.seat].ready=ready;this.updateAction(); }
+        } else if (this.room && this.seats.length < 2 && parseHallTableCode(this.room.code)) {
+          // Solo fallback inside a Hall 1v1 room when nobody has joined yet -> immediate solo practice!
+          const hallInfo = parseHallTableCode(this.room.code)!;
+          this.returnHallId = hallInfo.hallId;
+          this.returnHallTableIdx = hallInfo.tableIndex;
+          const r = this.room;
+          this.cb.onLeaveOnlineRoom();
+          this.clearRoom();
+          this.config = {
+            ...this.config,
+            matchMode: 'practice',
+            gameMode: r.gameMode,
+            assistLevel: r.assistLevel,
+            targetScore: r.targetScore,
+            autoChalk: r.chalkEnabled === false,
+            mapId: 'club',
+            clothId: this.equippedCloth,
+            seats: undefined,
+            isRanked: false,
+            teamSize: 1,
+          };
+          void this.cb.onStartMatch({ ...this.config });
         } else void this.start();
         break;
     }
@@ -4508,8 +6219,8 @@ export class MenuOverlay {
     const isFullOrPlaying = room.status === 'playing' || room.players >= room.maxPlayers;
     if (isFullOrPlaying) {
       if (room.hasPassword) {
-        const reason = room.status === 'playing' ? 'Bàn đang thi đấu' : 'Bàn đã đủ người chơi';
-        this.password(room.code, true, `${reason} — Bạn sẽ vào với tư cách <strong>Khán giả</strong>.`);
+        const reason = t(room.status === 'playing' ? 'Bàn đang thi đấu' : 'Bàn đã đủ người chơi');
+        this.password(room.code, true, `${reason} — ${t('Bạn sẽ vào với tư cách')} <strong>${t('Khán giả')}</strong>.`);
       } else {
         await this.join(room.code, '', sourceForm, true);
       }
@@ -4735,6 +6446,39 @@ export class MenuOverlay {
         if (Number.isFinite(sfxRaw)) {
           this.cb.setSfxVolume(Math.max(0, Math.min(100, sfxRaw)) / 100);
         }
+        const gfxPresetRaw = String(data.get('gfxPreset') || 'auto');
+        const gfxPreset = (['auto', 'low', 'medium', 'high', 'ultra', 'custom'].includes(gfxPresetRaw)
+          ? gfxPresetRaw
+          : 'auto') as GraphicsPreset;
+        let nextGfx: GraphicsSettings;
+        if (gfxPreset === 'custom') {
+          const dprRaw = Number(data.get('gfxMaxDpr'));
+          const maxDpr = GRAPHICS_DPR_OPTIONS.reduce(
+            (best, candidate) =>
+              Math.abs(candidate - dprRaw) < Math.abs(best - dprRaw) ? candidate : best,
+            1.75
+          );
+          const renderScale = Math.max(
+            50,
+            Math.min(100, Math.round((Number(data.get('gfxRenderScale')) || 100) / 5) * 5)
+          );
+          nextGfx = {
+            preset: 'custom',
+            renderScale,
+            maxDpr,
+            bloom: data.has('gfxBloom'),
+            neon: data.has('tableNeon'),
+            shadows: data.has('gfxShadows'),
+            antialias: data.has('gfxAntialias'),
+            particles: data.has('gfxParticles'),
+            blur: data.has('gfxBlur'),
+            adaptiveQuality: data.has('gfxAdaptive'),
+          };
+        } else {
+          nextGfx = getGraphicsPresetSettings(gfxPreset);
+        }
+        nextGfx.neon = data.has('tableNeon');
+        saveGraphicsSettings(nextGfx);
         this.reduced = data.has('motion');
         this.preview.reduced = this.reduced;
         save('nick', this.nick);
@@ -4746,7 +6490,9 @@ export class MenuOverlay {
       case 'setup': {
         const validScore = this.validateCaromScore(form, gameMode);
         if (validScore === null) return;
-        const mapId = normalizeMapId(value('mapId') || this.config.mapId);
+        const rawMap = value('mapId');
+        const mapId = rawMap === 'random' ? pickRandomMapId() : normalizeMapId(rawMap || this.config.mapId);
+        this.mapPickerChoice = rawMap === 'random' ? 'random' : mapId;
         Object.assign(this.config,{gameMode,mapId,assistLevel,autoChalk:this.config.matchMode==='practice',targetScore:validScore,aiDifficulty:value('level')||'medium',
           p1Name:this.nick,p1Champion:this.equipped,p1Cue:this.equippedCue,p1RankPoints:this.profile.rankPoints,seats:undefined});
         await this.start();
@@ -4786,7 +6532,11 @@ export class MenuOverlay {
           }
           const parts: string[] = [];
           if (res.coinsAdded && res.coinsAdded > 0) parts.push(`+${res.coinsAdded.toLocaleString('vi-VN')} Xu`);
-          if (res.itemUnlocked) parts.push(`mở khóa ${res.itemUnlocked.split(':')[1] || res.itemUnlocked}`);
+          if(res.itemUnlocked) for(const key of res.itemUnlocked.split(',')){
+            const [kind,id]=key.split(':');
+            const end=this.profileMgr.getProfile().itemExpiries?.[key];
+            parts.push(this.formatRewardSummary(0,kind,id)+(end?' đến '+new Date(end).toLocaleString('vi-VN'):''));
+          }
           const msg = parts.length > 0 ? `Đổi mã ${res.code} thành công: ${parts.join(' · ')}` : `Đổi mã ${res.code} thành công`;
           if (okEl) {
             okEl.textContent = msg;
@@ -4875,7 +6625,8 @@ export class MenuOverlay {
       case 'edit': {
         const validScore = this.validateCaromScore(form, gameMode);
         if (validScore === null) return;
-        const mapId = normalizeMapId(value('mapId') || this.room?.mapId || this.config.mapId);
+        const rawMap = value('mapId');
+        const mapId = rawMap === 'random' ? pickRandomMapId() : normalizeMapId(rawMap || this.room?.mapId || this.config.mapId);
         const chalkEnabled = data.has('chalkEnabled');
         this.config.autoChalk = !chalkEnabled;
         this.dialog.close();
@@ -4957,6 +6708,30 @@ export class MenuOverlay {
           this.dialog.close();
           this.showExitNotice('Đã khóa tài khoản người chơi');
           void this.refreshAdminOverview();
+        } finally {
+          this.busy = false;
+          if (submitBtn && submitBtn.isConnected) submitBtn.disabled = false;
+        }
+        break;
+      }
+      case 'admin-mail-revoke': {
+        const mailId = value('mailId');
+        this.busy = true;
+        if (submitBtn) submitBtn.disabled = true;
+        try {
+          const res = await this.profileMgr?.adminRevokeMail(mailId);
+          if (!res?.ok) {
+            this.setFormError(form, res?.error || 'Không thể thu hồi thư.');
+            return;
+          }
+          this.dialog.close();
+          const note =
+            (res.claimedCount ?? 0) > 0
+              ? `Đã thu hồi thư (${res.claimedCount} lượt đã nhận quà trước đó)`
+              : 'Đã thu hồi thư';
+          this.showExitNotice(note);
+          await this.refreshAdminSentMails();
+          void this.refreshUnreadMailBadge();
         } finally {
           this.busy = false;
           if (submitBtn && submitBtn.isConnected) submitBtn.disabled = false;
@@ -5051,7 +6826,9 @@ export class MenuOverlay {
           submitBtn.textContent = 'Đang tạo…';
         }
         try {
-          const mapId = normalizeMapId(value('mapId') || this.config.mapId);
+          const rawMap = value('mapId');
+          const mapId = rawMap === 'random' ? pickRandomMapId() : normalizeMapId(rawMap || this.config.mapId);
+          this.mapPickerChoice = rawMap === 'random' ? 'random' : mapId;
           this.config.mapId = mapId;
           const shouldInviteWorld = data.has('inviteWorld') && maxPlayers >= 2;
           const chalkEnabled = data.has('chalkEnabled');
@@ -5172,8 +6949,30 @@ export class MenuOverlay {
       p2Cue:normalizeCueId(seats[1]?.cue)});
     this.cb.onPreviewMap?.(normalizeMapId(room.mapId));
     if(!this.visible) return;
-    if(this.page!=='room') this.go('room');
-    else {this.updateAction(); this.refreshModels();}
+    if (this.page !== 'room' && !(this.page === 'wardrobe' && this.wardrobeReturnPage === 'room')) this.go('room');
+    else if (this.page === 'room') { this.emitPageActivity('room'); this.updateAction(); this.refreshModels(); }
+  }
+  private syncWardrobeToActiveRoom() {
+    if (this.room) {
+      if (this.seat >= 0 && this.seats[this.seat]) {
+        this.seats[this.seat].champion = this.equipped;
+        this.seats[this.seat].cue = this.equippedCue;
+      }
+      if (this.seat === 0 && !this.room.isRanked) {
+        this.room.clothId = this.equippedCloth;
+      }
+      this.cb.send({
+        type: 'seat_wardrobe',
+        champion: this.equipped,
+        cue: this.equippedCue,
+        ...(this.seat === 0 && !this.room.isRanked ? { clothId: this.equippedCloth } : {}),
+      });
+    }
+    if (this.wardrobeReturnPage === 'ranked-stage' && this.rankParty) {
+      const myUid = this.profileMgr?.getProfile().id || '';
+      const mine = this.rankParty.members.find((m) => (myUid ? m.uid === myUid : m.isLeader));
+      if (mine) mine.champion = this.equipped;
+    }
   }
   legacyGuest(guest:Seat) {
     if (!this.serverTable && this.room) this.setTable({type:'table_state',room:this.room,seat:0,seats:[this.seats[0],guest]},false);
@@ -5206,8 +7005,8 @@ export class MenuOverlay {
         ? `<span class="seat-rank-mini">${renderRankBadgeSVG(s.rankPoints, { size: 18, animated: false })} <span>${getRankTier(s.rankPoints).name}</span></span>`
         : '';
       const seatLabel = s.userId
-        ? this.renderInspectablePlayer(s.name, s.userId, s.isAdmin)
-        : this.renderNameWithCrown(s.name, s.isAdmin);
+        ? this.renderInspectablePlayer(s.name, s.userId, s.isAdmin, '', s.isCoAdmin, s.isVerified)
+        : this.renderNameWithCrown(s.name, s.isAdmin, s.isCoAdmin, s.isVerified);
       const kickBtn =
         !isRanked && !this.spectator && this.seat === 0 && i > 0
           ? `<button type="button" class="seat-kick-btn" data-do="room-kick-seat" data-id="${i}" title="Mời ${esc(s.name)} khỏi phòng (khóa 30s)" aria-label="Mời ${esc(s.name)} khỏi phòng">${icon('x')}</button>`
@@ -5218,8 +7017,12 @@ export class MenuOverlay {
     const mapId = normalizeMapId(room.mapId);
     const mapLabel = MAP_LABELS[mapId];
     const canPickMap = !isRanked && !this.spectator && this.seat === 0;
-    this.pane.querySelector('.summary')!.textContent =
-      `${isRanked ? (isTeam2v2 ? 'RANK 2v2 · ' : 'RANK 1v1 · ') : ''}${modes[room.gameMode]}${canPickMap ? '' : ' · ' + mapLabel} · ${this.seats.length}/${n}`;
+    const summaryParts = [
+      `${isRanked ? (isTeam2v2 ? 'RANK 2v2' : 'RANK 1v1') : ''}${isRanked ? ' · ' : ''}${t(modes[room.gameMode])}`,
+    ];
+    if (!canPickMap) summaryParts.push(t(mapLabel));
+    summaryParts.push(`${this.seats.length}/${n}`);
+    this.pane.querySelector('.summary')!.textContent = summaryParts.join(' · ');
     const mapSel = this.pane.querySelector<HTMLSelectElement>('[data-room-map-select]');
     if (mapSel) {
       mapSel.hidden = !canPickMap;
@@ -5229,9 +7032,9 @@ export class MenuOverlay {
     if (specStrip) {
       if (specCount > 0) {
         const names = this.spectators
-          .map((s) => (s.userId ? this.renderInspectablePlayer(s.name, s.userId, s.isAdmin) : this.renderNameWithCrown(s.name, s.isAdmin)))
+          .map((s) => (s.userId ? this.renderInspectablePlayer(s.name, s.userId, s.isAdmin, '', s.isCoAdmin, s.isVerified) : this.renderNameWithCrown(s.name, s.isAdmin, s.isCoAdmin, s.isVerified)))
           .join(', ');
-        specStrip.innerHTML = `${icon('eye')}<span>Khán giả (${specCount}): ${names}</span>`;
+        specStrip.innerHTML = `${icon('eye')}<span>${esc(t('Khán giả'))} (${specCount}): ${names}</span>`;
         specStrip.hidden = false;
       } else {
         specStrip.hidden = true;
@@ -5287,11 +7090,27 @@ export class MenuOverlay {
       return;
     }
     play.hidden = false;
-    play.textContent=this.seat>0?(this.seats[this.seat]?.ready?'Hủy sẵn sàng':'Sẵn sàng'):n===1?'Chơi':'Bắt đầu';
-    const reason=this.busy||!this.modelsReady?'Đang tải…':n===1?'':this.seats.length<2?'Chờ người chơi':
-      !this.connected?'Đang kết nối…':this.seat===0 && this.seats.some(s=>!s.ready)?'Chờ sẵn sàng':'';
-    this.pane.querySelector('footer > small')!.textContent=reason;
-    play.disabled=!!reason;
+    const isSoloHallWait = Boolean(this.seat === 0 && this.seats.length < 2 && parseHallTableCode(room.code));
+    play.textContent = this.seat > 0
+      ? (this.seats[this.seat]?.ready ? 'Hủy sẵn sàng' : 'Sẵn sàng')
+      : n === 1
+      ? 'Chơi'
+      : isSoloHallWait
+      ? 'Đánh 1 mình'
+      : 'Bắt đầu';
+    const reason = this.busy || !this.modelsReady
+      ? 'Đang tải…'
+      : n === 1 || isSoloHallWait
+      ? ''
+      : this.seats.length < 2
+      ? 'Chờ người chơi'
+      : !this.connected
+      ? 'Đang kết nối…'
+      : this.seat === 0 && this.seats.some(s => !s.ready)
+      ? 'Chờ sẵn sàng'
+      : '';
+    this.pane.querySelector('footer > small')!.textContent = isSoloHallWait ? 'Chưa có đối thủ · Đánh tập ngay hoặc đợi người vào' : reason;
+    play.disabled = !!reason;
     this.syncWorldChatBadge();
     icons();
     this.syncVoiceDom();
@@ -5429,8 +7248,16 @@ export class MenuOverlay {
   }
   status(connected:boolean) {this.connected=connected; this.updateAction();}
   private clearRoom() {
+    this.wardrobeReturnPage = 'home';
     this.room=undefined;this.seats=[];this.spectators=[];this.roomMessages=[];this.roomUnread=0;this.roomChatOpen=false;this.chatChannel='world';this.seat=0;this.spectator=false;
     this.config.seats=undefined;this.connected=false;this.serverTable=false;
+    // A timed item may have expired while the table kept its original lineup.
+    const profile = this.profileMgr?.getProfile();
+    if (profile) {
+      if (!profile.unlockedChampions.includes(this.equipped)) this.equipped = profile.selectedChampion;
+      if (!profile.unlockedCues.includes(this.equippedCue)) this.equippedCue = profile.selectedCue;
+      if (!profile.unlockedCloths.includes(this.equippedCloth)) this.equippedCloth = profile.selectedCloth;
+    }
     this.root.firstElementChild?.removeAttribute('data-count');
     if(location.search.includes('room=')) history.replaceState(null,'',location.pathname);
   }
@@ -5440,14 +7267,155 @@ export class MenuOverlay {
     this.cb.onPresenceStateChange?.({ inMatch: false });
     this.leave();
   }
+  applyHalls(hallsList: HallSummary[]) {
+    if (!Array.isArray(hallsList) || hallsList.length === 0) return;
+    this.hallSummaries = hallsList;
+    const strip = this.pane?.querySelector<HTMLElement>('[data-hall-strip]');
+    if (strip && this.page === 'online') {
+      strip.innerHTML = this.renderHallStrip();
+    }
+  }
+
+  private renderHallStrip(): string {
+    const unlocked = this.hallSummaries.filter((h) => h.unlocked && h.mode !== 'closed');
+    const closedList = this.hallSummaries.filter((h) => h.mode === 'closed');
+    const nextLocked = this.hallSummaries.find((h) => !h.unlocked && h.mode !== 'closed');
+    const cards =
+      unlocked.length > 0
+        ? unlocked
+            .map((h) => {
+              const full = h.players >= h.maxPlayers;
+              const rawNotice = h.notice || '';
+              const translatedNotice = t(rawNotice);
+              const noticeHtml = rawNotice
+                ? `<div class="hall-card-notice"${translatedNotice === rawNotice ? ' data-i18n-skip' : ''}>${esc(translatedNotice)}</div>`
+                : '';
+              return `<button type="button" class="hall-card ${full ? 'is-full' : ''}" data-do="enter-hall" data-id="${h.id}" style="--h-accent:${h.accent}" ${full ? 'disabled' : ''}>
+          <div class="hall-card-top">
+            <strong>${esc(t(h.name))}</strong>
+            <span class="hall-card-pop">${h.players}/${h.maxPlayers}</span>
+          </div>
+          <div class="hall-card-sub">
+            <span>${esc(t(h.subtitle))} · ${t('{0}/4 bàn', h.activeTables)}</span>
+            <b>${full ? t('Đầy') : t('Vào sảnh →')}</b>
+          </div>
+          ${noticeHtml}
+        </button>`;
+            })
+            .join('')
+        : `<div class="hall-strip-empty">Các sảnh lớn hiện đang tạm đóng để bảo trì.</div>`;
+    const hintParts: string[] = [];
+    if (nextLocked) {
+      hintParts.push(t('{0} tự mở khi sảnh trước đạt ngưỡng', t(nextLocked.name)));
+    }
+    if (closedList.length > 0) {
+      hintParts.push(t('Bảo trì: {0}', closedList.map((c) => t(c.name)).join(', ')));
+    }
+    const hint = hintParts.length > 0 ? `<span class="hall-scale-note">${hintParts.join(' · ')}</span>` : '';
+    return `<div class="hall-strip-head"><span>Sảnh lớn (4 bàn · Giao lưu tự do)</span>${hint}</div>
+      <div class="hall-strip-grid">${cards}</div>`;
+  }
+
+  private async enterHallTable(req: HallEnterTableRequest) {
+    if (this.busy) return;
+    this.returnHallId = req.hallId;
+    this.activeHallId = req.hallId;
+    this.returnHallTableIdx = req.tableIndex;
+    this.tour?.dispose();
+    this.tour = undefined;
+
+    // Immediate solo play on an empty Hall table (just like Practice mode, returning straight to this table!)
+    if (req.soloPractice) {
+      this.busy = true;
+      try {
+        this.config = {
+          ...this.config,
+          matchMode: 'practice',
+          gameMode: req.gameMode,
+          assistLevel: req.assistLevel,
+          targetScore: req.targetScore,
+          autoChalk: !req.chalkEnabled,
+          mapId: 'club',
+          clothId: this.equippedCloth,
+          p1Champion: this.equipped,
+          p1Cue: this.equippedCue,
+          p1Name: this.nick,
+          seats: undefined,
+          isRanked: false,
+          teamSize: 1,
+        };
+        await this.cb.onStartMatch({ ...this.config });
+      } catch {
+        this.showExitNotice('Không thể vào bàn tập. Hãy thử lại.');
+        this.go('halls');
+      } finally {
+        this.busy = false;
+      }
+      return;
+    }
+
+    if (req.spectate || req.tableStatus === 'playing') {
+      const ok = await this.join(req.roomCode, '', undefined, true);
+      if (!ok) this.go('halls');
+      return;
+    }
+
+    if (req.tableStatus === 'waiting') {
+      const ok = await this.join(req.roomCode, '', undefined, false);
+      if (ok) return;
+    }
+
+    // Empty table (or just vacated): open table as seat 0 with deterministic Hall Table code
+    this.busy = true;
+    try {
+      this.config.autoChalk = !req.chalkEnabled;
+      const room = await this.cb.onCreateOnlineRoom({
+        code: req.roomCode,
+        gameMode: req.gameMode,
+        mapId: 'club',
+        maxPlayers: 2,
+        assistLevel: req.assistLevel,
+        targetScore: req.targetScore,
+        chalkEnabled: req.chalkEnabled,
+        hostName: this.nick,
+        hostChampion: this.equipped,
+        hostCue: this.equippedCue,
+        hostCloth: this.equippedCloth,
+        hostRankPoints: this.profile.rankPoints,
+        roomName: `Bàn 0${req.tableIndex + 1}`,
+        isPublic: true,
+      });
+      if (!this.serverTable) this.fallback(room, 0);
+    } catch {
+      // Another player opened this table milliseconds earlier -> join seat 2 seamlessly
+      this.busy = false;
+      const joined = await this.join(req.roomCode, '', undefined, false);
+      if (!joined) this.go('halls');
+      return;
+    } finally {
+      this.busy = false;
+      this.updateAction();
+    }
+  }
+
   leave() {
     const wasRanked = Boolean(this.room?.isRanked);
+    const hallCode = this.room?.code ? parseHallTableCode(this.room.code) : null;
+    const backHall = hallCode?.hallId ?? this.returnHallId;
     if (this.seat === 0 && this.room?.code) {
       const closingCode = this.room.code;
       this.recentlyClosed.set(closingCode, Date.now() + 4000);
       this.rooms = this.rooms.filter(r => r.code !== closingCode);
     }
-    this.cb.onLeaveOnlineRoom();this.clearRoom();this.go(wasRanked ? 'ranked' : 'online');
+    this.cb.onLeaveOnlineRoom();
+    this.clearRoom();
+    if (!wasRanked && backHall) {
+      this.activeHallId = backHall;
+      this.go('halls');
+    } else {
+      this.returnHallId = null;
+      this.go(wasRanked ? 'ranked' : 'online');
+    }
   }
   playGesture(seat:number,id:EmoteId, idleSinceMs?:number) {
     if (idleSinceMs && this.seats[seat]) {
@@ -5500,12 +7468,12 @@ export class MenuOverlay {
     const columns = '<div class="room-columns"><span>Tên bàn</span><span>Chủ bàn</span><span>Loại bàn</span><span>Người chơi</span><span>Trạng thái</span></div>';
     list.innerHTML=(rooms.length ? columns : '') + rooms.map(r=>{
       const fullOrPlaying = r.status==='playing' || r.players>=r.maxPlayers;
-      const specInfo = (r.spectators ?? 0) > 0 ? ` · ${r.spectators} xem` : '';
-      const actionText = r.status==='playing' ? 'Đang đấu · Xem →' : r.players>=r.maxPlayers ? 'Đầy · Vào xem →' : 'Vào bàn →';
+      const specInfo = (r.spectators ?? 0) > 0 ? ` · ${t('{0} xem', r.spectators ?? 0)}` : '';
+      const actionText = t(r.status==='playing' ? 'Đang đấu · Xem →' : r.players>=r.maxPlayers ? 'Đầy · Vào xem →' : 'Vào bàn →');
       return `<button class="entry ${fullOrPlaying ? 'is-spectate' : ''}" data-do="join" data-id="${esc(r.code)}">
       <strong>${esc(r.name)} ${r.hasPassword?icon('lock'):''}</strong><span>${this.renderNameWithCrown(r.hostName)}</span>
-      <span>${modes[r.gameMode]}</span><span>${r.players}/${r.maxPlayers}${specInfo}</span>
-      <b>${actionText}</b></button>`;
+      <span>${esc(t(modes[r.gameMode]))}</span><span>${r.players}/${r.maxPlayers}${specInfo}</span>
+      <b>${esc(actionText)}</b></button>`;
     }).join('') ||
       `<p>${this.loading?'Đang tìm bàn…':this.rooms.length?'Không có kết quả':'Chưa có bàn công khai'}</p>`;
     list.scrollTop=scroll;

@@ -2,8 +2,8 @@ import { disposeStroke } from './StrokeInk';
 import { buildGitroClub } from './GitroClub';
 import { buildGitroTable } from './GitroTables';
 import { createTableSpec } from '../physics/BilliardsPhysics';
-import type { WorldCueLine } from '../scene/CueStroke';
-import { restoreSmokePose, updateIdleSmoke } from './IdleSmoke';
+import { orientCue, type WorldCueLine } from '../scene/CueStroke';
+import { resetIdleSmoke, restoreSmokePose, updateIdleSmoke } from './IdleSmoke';
 import * as THREE from 'three';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
@@ -16,6 +16,7 @@ import {
   buildProceduralCueTemplates,
   updateCueEffects,
   buildTournamentBalls,
+  buildGitroChalkCube,
 } from './ProceduralCueAndBalls';
 import { getMapDefinition, type MapLightingPreset } from '../scene/MapConfig';
 import {
@@ -27,6 +28,7 @@ import {
   wardrobeTip,
   updateSafeLegacyRig,
   type ActiveEmotePose,
+  type MatchCarry,
   type ArmMetrics,
   type BoneRestFrame,
   type HumanoidBones,
@@ -162,15 +164,18 @@ export function makeProceduralMapEnv(
 
   const lampRgb = preset?.envLampColor ?? [4.5, 4.1, 3.2];
   // Overhead pool lamp / sky bright softbox for authentic phenolic ball specular reflections
-  const lampGeo = new THREE.PlaneGeometry(2.6, 0.9);
+  const lampGeo = new THREE.PlaneGeometry(1.12, .57);
   const lampMat = new THREE.MeshBasicMaterial({
     color: new THREE.Color(lampRgb[0], lampRgb[1], lampRgb[2]),
     side: THREE.DoubleSide,
   });
-  const lamp = new THREE.Mesh(lampGeo, lampMat);
-  lamp.position.set(0, 2.4, 0);
-  lamp.rotation.x = Math.PI / 2;
-  envScene.add(lamp);
+  // Separate lamp reflections remain legible in the clearcoat at shallow angles.
+  for (const x of [-.69, .69]) {
+    const lamp = new THREE.Mesh(lampGeo, lampMat);
+    lamp.position.set(x, 2.4, 0);
+    lamp.rotation.x = Math.PI / 2;
+    envScene.add(lamp);
+  }
 
   const wallGeo = new THREE.PlaneGeometry(8, 4);
   const wallMat1 = new THREE.MeshBasicMaterial({
@@ -240,40 +245,14 @@ export class AssetLoader {
     return loader;
   }
 
-  /**
-   * Lazy-loads a compressed map GLB (Meshopt + WebP) on demand so low-end devices
-   * never download or keep unused map geometry/textures in VRAM.
-   */
-  async loadMapEnvironment(mapId: MapId): Promise<THREE.Group | null> {
-    const def = getMapDefinition(mapId);
-    if (!def.modelUrl) return null;
-    const url = def.modelUrl;
-    const raw = await new Promise<THREE.Group>((resolve, reject) => {
-      const loader = this.createGltfLoader();
-      loader.load(url, (gltf) => resolve(gltf.scene), undefined, reject);
-    });
-
-    raw.traverse((ch) => {
-      if (!(ch instanceof THREE.Mesh)) return;
-      ch.castShadow = false;
-      ch.receiveShadow = false;
-      const mats = Array.isArray(ch.material) ? ch.material : [ch.material];
-      for (const m of mats) {
-        if (!m) continue;
-        if ('map' in m && m.map instanceof THREE.Texture) {
-          m.map.colorSpace = THREE.SRGBColorSpace;
-          m.map.anisotropy = 4;
-          m.map.needsUpdate = true;
-        }
-      }
-    });
-
-    const wrapper = new THREE.Group();
-    wrapper.name = `map_env_${mapId}`;
-    raw.scale.set(def.scale[0], def.scale[1], def.scale[2]);
-    raw.position.set(def.offset[0], def.offset[1], def.offset[2]);
-    wrapper.add(raw);
-    return wrapper;
+  async loadMapEnvironment(mapId: MapId, low = false): Promise<THREE.Group | null> {
+    if (mapId === 'intersection') {
+      const { buildIntersection } = await import('./IntersectionMap');
+      return buildIntersection(low);
+    }
+    if (mapId === 'club') return null;
+    const { buildOutdoor } = await import('./OutdoorMaps');
+    return buildOutdoor(getMapDefinition(mapId),low);
   }
 
   /**
@@ -349,7 +328,7 @@ export class AssetLoader {
       });
     }
     return new Promise((resolve, reject) => {
-      const loader = new GLTFLoader();
+      const loader = this.createGltfLoader();
       loader.load(
         url,
         (gltf) => {
@@ -431,14 +410,7 @@ export class AssetLoader {
     step(5, 'Đang tạo bản đồ ánh sáng & tải song song tài nguyên 3D...');
     const envTexture = makeProceduralRoomEnv(renderer);
 
-    const [chalkRaw, mixamoData] = await Promise.all([
-      this.loadOBJWithMTL(
-        './assets/chalk/pool_chalk_977de03af93efb9e/pool_chalk_977de03af93efb9e.obj',
-        './assets/chalk/pool_chalk_977de03af93efb9e/pool_chalk_977de03af93efb9e.mtl',
-        './assets/chalk/pool_chalk_977de03af93efb9e/'
-      ),
-      loadMixamoAssets(),
-    ]);
+    const mixamoData = await loadMixamoAssets();
 
     step(55, 'Đang dựng phòng bida, bàn 6 lỗ & bàn Carom...');
     const room = buildGitroClub();
@@ -449,13 +421,8 @@ export class AssetLoader {
     const cueTemplates = buildProceduralCueTemplates(envTexture);
     const cueTemplate = cueTemplates.classic;
 
-    // 4. Wolfenstein II Pool Chalk
-    enhanceTextures(chalkRaw, 4, false);
-    const chalkTemplate = new THREE.Group();
-    chalkRaw.scale.setScalar(0.9);
-    const chBox = new THREE.Box3().setFromObject(chalkRaw);
-    chalkRaw.position.y = -chBox.min.y;
-    chalkTemplate.add(chalkRaw);
+    // 4. Custom Gitro 'G' Billiard Chalk Cube (navy wrap, gold G, blue chalk dish)
+    const chalkTemplate = buildGitroChalkCube(envTexture);
 
     // 5. High-Contrast Phenolic Tournament Balls (0..15 + Carom 100..102)
     const { ballGeometry, ballMaterials } = buildTournamentBalls(envTexture);
@@ -747,6 +714,51 @@ const gaze = new WeakMap<ChampionRig, {
   yaw:number; pitch:number; roll:number;
 }>();
 
+// Rest changes use the same age as the idle actions. Leave the hands free
+// for the ten-second cue performance and ease back to carrying when walking.
+const restStates=new WeakMap<ChampionRig, MatchCarry & {elapsed:number}>();
+function restPose(rig:ChampionRig,still:boolean,dt:number,age?:number,reduced=false){
+  let p=restStates.get(rig);
+  const first=!p;
+  if(!p){
+    if(!still)return;
+    p={elapsed:0,tip:wardrobeTip.clone(),grounded:0,across:0,weight:1,sword:rig.cueId==='katana'};
+    restStates.set(rig,p);
+  }
+  p.sword=rig.cueId==='katana';
+  p.elapsed=still?(age && age>0?age:p.elapsed+dt):0;
+  const t=p.elapsed;
+  const smooth=THREE.MathUtils.smoothstep;
+  const window=(time:number,start:number,end:number,ramp:number)=>
+    smooth(time,start,start+ramp)*(1-smooth(time,end-ramp,end));
+  // Overlap the release and catch slightly so the cue passes through
+  // upright without pausing for an extra pose between the two holds.
+  const cycle = Math.floor(t / 10);
+  const rest = window(t % 10, 6.44, 9.96, .96);
+  // Between performances, leave every other short break at rest.
+  const ground = cycle === 0 ? window(t, 2.6, 6.65, 1.13) : cycle % 4 === 1 ? rest : 0;
+  const across = cycle === 0 ? window(t, 6.42, 9.98, 1.24) : cycle % 4 === 3 ? rest : 0;
+  const step=Math.min(1,Math.max(0,dt)*4);
+  // Lift off the floor before letting the walk cycle swing the arm.
+  const releasing=!still&&(p.grounded>0||p.across>0);
+  if(!releasing)p.weight=THREE.MathUtils.clamp(p.weight+(still?step:-step),0,1);
+  const approach=(value:number,target:number)=>{
+    if(first)return target;
+    const limit=dt*(still?2.1:1.65);
+    return value+THREE.MathUtils.clamp(target-value,-limit,limit);
+  };
+  p.grounded=approach(p.grounded,still&&!reduced?ground:0);
+  p.across=approach(p.across,still&&!reduced?across:0);
+  p.tip.copy(wardrobeTip);
+  if(p.sword && p.grounded>0){
+    // Rest the point rather than sliding the hand past the guard.
+    const angle=Math.atan(.19)+2.76*p.grounded;
+    p.tip.set(Math.sin(angle),Math.cos(angle),-.14-.18*Math.sin(p.grounded*Math.PI)).normalize();
+  }else if(p.grounded)p.tip.lerp(new THREE.Vector3(-.035,1,-.04),p.grounded).normalize();
+  if(p.across)p.tip.lerp(new THREE.Vector3(-.856,.51,-.072),p.across).normalize();
+  return p.weight>0?p:undefined;
+}
+
 export function poseChampionAvatar(
   rig: ChampionRig,
   opts: {
@@ -754,6 +766,7 @@ export function poseChampionAvatar(
     walkSpeed: number;
     time: number;
     dt?: number;
+    onIdleSound?: (kind:'recon'|'angler')=>void;
     idleClock?: number;
     syncedIdleAge?: number;
     lookYaw?: number;
@@ -764,6 +777,7 @@ export function poseChampionAvatar(
     elevationDeg?: number;
     showCue?: boolean;
     wardrobe?: boolean;
+    matchCarry?: boolean;
     reducedMotion?: boolean;
     emote?: ActiveEmotePose | null;
     worldCue?: WorldCueLine | null;
@@ -782,6 +796,9 @@ export function poseChampionAvatar(
     worldCue = null,
   } = opts;
 
+  // Keep the reel and thick bamboo butt clear of the jacket and legs.
+  const raisedGrip = opts.wardrobe || (showCue && (rig.cueId === 'pointer' || rig.cueId === 'phonglon' || rig.cueId === 'angler' || rig.cueId === 'recon' ||
+    ((rig.info.id === 'gentleman'||rig.info.id==='banhkha') && rig.cueId === 'dongson')) && (mode === 'idle' || mode === 'walk'));
   restoreSmokePose(rig);
   const {head,neck} = rig.bones;
   const prior = gaze.get(rig);
@@ -789,6 +806,11 @@ export function poseChampionAvatar(
     head?.quaternion.copy(prior.head);
     neck?.quaternion.copy(prior.neck);
   }
+  const isCueFlex = emote?.id === 'cue_flex';
+  const bodyEmote = isCueFlex ? null : emote;
+  const canRest=opts.matchCarry && rig.nativeMixamoAnim && showCue && !emote && !worldCue && (mode==='idle'||mode==='walk');
+  if(!canRest)restStates.delete(rig);
+  const carry=canRest?restPose(rig,mode==='idle'&&walkSpeed<.08,dt,opts.syncedIdleAge,opts.reducedMotion):undefined;
   const aimCue = rig.nativeMixamoAnim
     ? updateNativeMixamoRig({
         root: rig.root,
@@ -796,7 +818,8 @@ export function poseChampionAvatar(
         anim: rig.nativeMixamoAnim,
         bones: rig.bones,
         armMetrics: rig.armMetrics,
-        wardrobe: opts.wardrobe,
+        wardrobe: raisedGrip,
+        matchCarry: carry,
         restFrames: rig.restFrames,
         mode,
         walkSpeed,
@@ -804,7 +827,7 @@ export function poseChampionAvatar(
         strikeThrust,
         elevationDeg,
         dt,
-        emote,
+        emote: bodyEmote,
         worldCue,
       })
     : updateSafeLegacyRig({
@@ -817,7 +840,7 @@ export function poseChampionAvatar(
         pullback,
         strikeThrust,
         elevationDeg,
-        emote,
+        emote: bodyEmote,
       });
 
   if (head && Number.isFinite(opts.lookYaw) && opts.lookYaw !== undefined && !emote && mode !== 'aim') {
@@ -840,11 +863,21 @@ export function poseChampionAvatar(
     applyLook(head,neck ? .66 : 1);
     gaze.set(rig,turn);
   } else if (prior) gaze.delete(rig);
-  updateIdleSmoke(rig, mode === 'idle' && walkSpeed < .08 && !emote && !worldCue
-    ? opts.idleClock : undefined, mode === 'walk' && !emote ? dt : undefined, opts.syncedIdleAge);
-  const activeEmoteHidesCue = Boolean(emote && mode !== 'aim');
-  rig.cueAnchor.visible = showCue && !activeEmoteHidesCue && mode !== 'sit';
-  if (!rig.cueAnchor.visible) return;
+  const needsCue = rig.cueId === 'pointer' || rig.cueId === 'katana' || rig.cueId === 'phonglon' || rig.cueId === 'dongson' || rig.cueId === 'angler' || rig.cueId === 'recon';
+  const idle = mode === 'idle' && walkSpeed < .08 && !bodyEmote && !worldCue;
+  const forceCueActionTime = isCueFlex && mode !== 'aim' && mode !== 'sit' ? emote!.time : undefined;
+  const actionControlsCue = updateIdleSmoke(
+    rig,
+    forceCueActionTime !== undefined || (idle && (showCue || !needsCue)) ? (opts.idleClock ?? performance.now() / 1000) : undefined,
+    mode === 'walk' && !bodyEmote && forceCueActionTime === undefined ? dt : undefined,
+    opts.syncedIdleAge,
+    raisedGrip || !!carry,
+    opts.onIdleSound,
+    forceCueActionTime
+  );
+  const activeEmoteHidesCue = Boolean(bodyEmote && mode !== 'aim');
+  rig.cueAnchor.visible = (showCue || isCueFlex) && !activeEmoteHidesCue && mode !== 'sit';
+  if (!rig.cueAnchor.visible || actionControlsCue) return;
   updateCueEffects(rig.cueSlot.children[0], rig.cueId, performance.now(), opts.reducedMotion, mode==='aim'?pullback:0, mode==='aim'?strikeThrust:0);
 
   const action = rig.nativeMixamoAnim?.actions.aim;
@@ -854,7 +887,8 @@ export function poseChampionAvatar(
     rig.lastAim.grip = aimCue.gripAt ?? 0.9;
     if (blend >= 0.999 || !rig.nativeMixamoAnim) {
       rig.cueAnchor.position.copy(aimCue.tipPosRig);
-      rig.cueAnchor.quaternion.setFromUnitVectors(_cueZAxis, aimCue.buttDirRig);
+      if (rig.cueId === 'angler' || rig.cueId === 'phonglon') orientCue(rig.cueAnchor.quaternion, aimCue.buttDirRig, rig.cueId);
+      else rig.cueAnchor.quaternion.setFromUnitVectors(_cueZAxis, aimCue.buttDirRig);
       updateExtension(rig, rig.lastAim.grip);
       return;
     }
@@ -880,16 +914,33 @@ export function poseChampionAvatar(
   const swing = mode === 'walk' ? Math.sin(time * 6.8) * Math.min(1, walkSpeed / 2.0) * 0.06 : 0;
   // Tip leans cleanly UP, slightly FORWARD (-Z), and slightly OUTWARD (+X) so it NEVER clips the shoulder or face!
   _carryTipDir.set(0.08, 0.97, -0.22 + swing).normalize();
-  if (opts.wardrobe) _carryTipDir.copy(wardrobeTip);
+  if (raisedGrip) _carryTipDir.copy(wardrobeTip);
+  if(carry)_carryTipDir.lerp(carry.tip,carry.weight).normalize();
   _carryButtDir.copy(_carryTipDir).negate();
   // Seat the palm on the wrapped handle, clear of the guard, emitter and optic.
-  const carryGrip = rig.cueId === 'katana' ? 1.202 : rig.cueId === 'flux' ? 1.218 : rig.cueId === 'recon' ? .975 : .90;
-  const gripFromTip = THREE.MathUtils.lerp(carryGrip, rig.lastAim.grip, blend);
+  const carryGrip = rig.cueId === 'pointer' ? 1.313 : rig.cueId === 'phonglon' ? 1.025 : rig.cueId === 'katana' ? 1.202 : rig.cueId === 'flux' ? 1.218 : (rig.cueId === 'recon' || rig.cueId === 'angler') ? .975 : .90;
+  // Slide the hand along the shaft instead of rescaling the cue to reach the floor.
+  const floorGrip=1.47-(_handRig.y-.012)/Math.max(.01,_carryTipDir.y);
+  const hold=carry?.sword?carryGrip+.14*carry.across*carry.weight:
+    THREE.MathUtils.lerp(carryGrip,floorGrip,(carry?.grounded??0)*(carry?.weight??0));
+  const gripFromTip = THREE.MathUtils.lerp(hold, rig.lastAim.grip, blend);
   _carryButtDir.lerp(rig.lastAim.direction, blend).normalize();
   updateExtension(rig, gripFromTip);
 
   rig.cueAnchor.position.copy(_handRig).addScaledVector(_carryButtDir, -gripFromTip);
   rig.cueAnchor.quaternion.setFromUnitVectors(_cueZAxis, _carryButtDir);
+  if(carry && blend===0){
+    // Transport the roll from the upright grip. A fresh +Z to -Y rotation
+    // at every tilt would turn sword blades edge-on between poses.
+    const down=wardrobeTip.clone().negate();
+    rig.cueAnchor.quaternion.setFromUnitVectors(_cueZAxis,down)
+      .premultiply(new THREE.Quaternion().setFromUnitVectors(down,_carryButtDir));
+  }
+  if ((rig.cueId === 'angler' || rig.cueId === 'phonglon') && blend > 0) {
+    const aimRotation = new THREE.Quaternion();
+    orientCue(aimRotation, _carryButtDir, rig.cueId);
+    rig.cueAnchor.quaternion.slerp(aimRotation, blend);
+  }
   if (rig.cueId === 'katana' || rig.cueId === 'recon') {
     rig.cueAnchor.rotateZ((1 - blend) * 1.25);
   }
@@ -903,6 +954,7 @@ export function setChampionRigCue(
   const targetId = normalizeCueId(cueIdRaw);
   if (rig.cueId === targetId && rig.cueSlot.children.length > 0) return;
   const tpl = cueTemplates[targetId] ?? cueTemplates.classic;
+  resetIdleSmoke(rig);
   disposeStroke(rig.cueSlot.children[0]);
   rig.cueSlot.clear();
   rig.cueSlot.add(tpl.clone());

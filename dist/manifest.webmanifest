@@ -4,6 +4,7 @@
   "description": "Gitro — Bida 3D 6 Lỗ, 3 Băng, Líp (Multiplayer & AI)",
   "start_url": "./",
   "scope": "./",
+  "display_override": ["fullscreen", "standalone"],
   "display": "standalone",
   "orientation": "landscape",
   "background_color": "#061113",

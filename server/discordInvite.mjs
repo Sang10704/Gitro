@@ -14,9 +14,10 @@ const MODE_LABELS = {
 
 const MAP_NAMES = {
   club: 'Gitro Gallery',
-  football: 'Sân banh',
-  square: 'Phòng vuông',
-  modern: 'Phòng Modern',
+  football: 'Vân Đảo',
+  square: 'Bích Hải',
+  modern: 'Thiên Đài',
+  intersection: 'Ngã Tư',
 };
 
 export const DISCORD_ROOM_COOLDOWN_MS = 90_000; // 90s per room
@@ -25,6 +26,9 @@ export const DISCORD_IP_COOLDOWN_MS = 45_000;   // 45s per IP hash
 export const DISCORD_GLOBAL_MIN_GAP_MS = 3_000; // max 1 req / 3s globally
 export const DISCORD_GLOBAL_PER_MIN = 10;       // max 10 req / 60s globally
 export const DISCORD_MAX_TOUCHES_PER_ROOM = 2;  // 1 initial POST + at most 1 PATCH update
+export const DISCORD_HALL_SESSION_TTL_MS = 20 * 60_000;    // 20 min per hall message before posting fresh
+export const DISCORD_HALL_PATCH_COOLDOWN_MS = 35_000;      // 35s min gap between in-place PATCH updates
+export const DISCORD_HALL_VISITOR_COOLDOWN_MS = 3 * 60_000; // 3 min per visitor per hall
 
 export function parseDiscordWebhookUrl(raw) {
   const trimmed = String(raw ?? '').trim();
@@ -120,10 +124,53 @@ export function buildDiscordInvitePayload(invite) {
   };
 }
 
+export function buildDiscordHallJoinPayload(info) {
+  const hallName = sanitizeDiscordText(info.hallName, 'Sảnh Gitro', 36);
+  const players = Math.max(1, Math.trunc(Number(info.players) || 1));
+  const maxPlayers = Math.max(players, Math.trunc(Number(info.maxPlayers) || 12));
+  const activeTables = Math.max(0, Math.min(4, Math.trunc(Number(info.activeTables) || 0)));
+  const seen = new Set();
+  const recentNames = [];
+  for (const raw of Array.isArray(info.recentNames) ? info.recentNames : []) {
+    const clean = sanitizeDiscordText(raw, 'Cơ thủ', 22);
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      recentNames.push(clean);
+      if (recentNames.length >= 4) break;
+    }
+  }
+  const latestName = recentNames[0] || sanitizeDiscordText(info.visitorName, 'Cơ thủ', 22);
+  const recentText = recentNames.join(', ');
+
+  return {
+    allowed_mentions: { parse: [] },
+    embeds: [
+      {
+        color: 0x34d399,
+        title: `${hallName} đang có người chơi`,
+        description: `${latestName} vừa vào ${hallName}.`,
+        fields: [
+          { name: 'Sĩ số', value: `${players}/${maxPlayers} người`, inline: true },
+          { name: 'Bàn hoạt động', value: `${activeTables}/4 bàn`, inline: true },
+          ...(recentText ? [{ name: 'Vừa vào', value: recentText, inline: false }] : []),
+        ],
+        footer: {
+          text: 'Gitro 3D Billiards · Thông báo Sảnh',
+        },
+        timestamp: new Date(info.ts || Date.now()).toISOString(),
+      },
+    ],
+  };
+}
+
 export class DiscordInviteDispatcher {
   constructor() {
     /** @type {Map<string, { messageId: string; lastSentAt: number; touches: number }>} */
     this.byRoom = new Map();
+    /** @type {Map<string, { messageId: string; createdAt: number; lastSentAt: number; recentNames: string[] }>} */
+    this.byHall = new Map();
+    /** @type {Map<string, number>} */
+    this.byHallVisitor = new Map();
     /** @type {Map<string, number>} */
     this.byUser = new Map();
     /** @type {Map<string, number>} */
@@ -140,6 +187,16 @@ export class DiscordInviteDispatcher {
         if (now - rec.lastSentAt > 30 * 60_000) this.byRoom.delete(k);
       }
     }
+    if (this.byHall.size > 20) {
+      for (const [k, rec] of this.byHall) {
+        if (now - rec.lastSentAt > 60 * 60_000) this.byHall.delete(k);
+      }
+    }
+    if (this.byHallVisitor.size > 400) {
+      for (const [k, ts] of this.byHallVisitor) {
+        if (now - ts > 15 * 60_000) this.byHallVisitor.delete(k);
+      }
+    }
     if (this.byUser.size > 400) {
       for (const [k, ts] of this.byUser) {
         if (now - ts > 10 * 60_000) this.byUser.delete(k);
@@ -153,6 +210,12 @@ export class DiscordInviteDispatcher {
     while (this.recentGlobalTs.length > 0 && now - this.recentGlobalTs[0] > 60_000) {
       this.recentGlobalTs.shift();
     }
+  }
+
+  clearHall(hallId) {
+    const key = String(hallId || '').trim();
+    if (!key) return;
+    this.byHall.delete(key);
   }
 
   clearRoom(code, isDuo = false) {
@@ -274,6 +337,114 @@ export class DiscordInviteDispatcher {
         if (rec) rec.messageId = data.id;
       }
       return { ok: true, edited: isPatch, messageId: data?.id || gate.existingMessageId || '' };
+    } catch {
+      return { ok: false, reason: 'network_error' };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Posts 1 embed per hall session and PATCHes it in-place as more players join.
+   * No links are included; zero-ping allowed_mentions enforced.
+   */
+  async dispatchHallJoin(params, fetchImpl = globalThis.fetch) {
+    const now = Date.now();
+    if (!params?.enabled) return { ok: false, reason: 'disabled' };
+    const parsed = parseDiscordWebhookUrl(params.webhookUrl);
+    if (!parsed) return { ok: false, reason: 'unconfigured' };
+    const hallId = String(params.hallId || '').trim();
+    const visitorKey = String(params.visitorKey || '').trim();
+    if (!hallId || !visitorKey) return { ok: false, reason: 'invalid_params' };
+    if (now < this.backoffUntil) return { ok: false, reason: 'discord_backoff' };
+
+    this.prune(now);
+    const visitorCacheKey = `${hallId}:${visitorKey}`;
+    const lastVisit = this.byHallVisitor.get(visitorCacheKey) || 0;
+    if (now - lastVisit < DISCORD_HALL_VISITOR_COOLDOWN_MS) {
+      return { ok: false, reason: 'visitor_cooldown' };
+    }
+
+    const existing = this.byHall.get(hallId);
+    const activeSession =
+      existing && existing.messageId && now - existing.createdAt < DISCORD_HALL_SESSION_TTL_MS;
+    if (activeSession && now - existing.lastSentAt < DISCORD_HALL_PATCH_COOLDOWN_MS) {
+      return { ok: false, reason: 'hall_patch_cooldown' };
+    }
+
+    if (now - this.lastGlobalAt < DISCORD_GLOBAL_MIN_GAP_MS) {
+      return { ok: false, reason: 'global_gap' };
+    }
+    if (this.recentGlobalTs.length >= DISCORD_GLOBAL_PER_MIN) {
+      return { ok: false, reason: 'global_minute_cap' };
+    }
+
+    const cleanVisitorName = sanitizeDiscordText(params.visitorName, 'Cơ thủ', 22);
+    const prevNames = activeSession ? existing.recentNames : [];
+    const recentNames = [cleanVisitorName, ...prevNames.filter((n) => n !== cleanVisitorName)].slice(0, 4);
+    const isPatch = Boolean(activeSession);
+    const existingMessageId = isPatch ? existing.messageId : '';
+
+    // Reserve slots synchronously to prevent burst races
+    this.byHallVisitor.set(visitorCacheKey, now);
+    this.byHall.set(hallId, {
+      messageId: existingMessageId,
+      createdAt: isPatch ? existing.createdAt : now,
+      lastSentAt: now,
+      recentNames,
+    });
+    this.lastGlobalAt = now;
+    this.recentGlobalTs.push(now);
+
+    const payload = buildDiscordHallJoinPayload({
+      hallName: params.hallName,
+      players: params.players,
+      maxPlayers: params.maxPlayers,
+      activeTables: params.activeTables,
+      recentNames,
+      visitorName: cleanVisitorName,
+      ts: now,
+    });
+
+    const targetUrl = isPatch
+      ? `${parsed.url}/messages/${encodeURIComponent(existingMessageId)}`
+      : `${parsed.url}?wait=true`;
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    try {
+      const res = await fetchImpl(targetUrl, {
+        method: isPatch ? 'PATCH' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: ctrl.signal,
+      });
+
+      if (res.status === 429) {
+        let retryMs = 15_000;
+        const hdr = Number(res.headers?.get?.('retry-after'));
+        if (Number.isFinite(hdr) && hdr > 0) {
+          retryMs = hdr > 100 ? hdr : Math.ceil(hdr * 1000);
+        }
+        this.backoffUntil = Date.now() + Math.min(120_000, Math.max(5_000, retryMs));
+        return { ok: false, reason: 'rate_limited_429' };
+      }
+
+      if (isPatch && res.status === 404) {
+        this.byHall.delete(hallId);
+        return { ok: false, reason: 'original_deleted' };
+      }
+
+      if (!res.ok) {
+        return { ok: false, reason: `http_${res.status}` };
+      }
+
+      const data = await res.json().catch(() => null);
+      if (data && typeof data.id === 'string' && data.id) {
+        const rec = this.byHall.get(hallId);
+        if (rec) rec.messageId = data.id;
+      }
+      return { ok: true, edited: isPatch, messageId: data?.id || existingMessageId || '' };
     } catch {
       return { ok: false, reason: 'network_error' };
     } finally {

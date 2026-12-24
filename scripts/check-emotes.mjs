@@ -17,6 +17,7 @@ const { buildBilliardsClipsOnXbot, palmOffset } = await vite.ssrLoadModule('/src
 await vite.close();
 
 globalThis.window = globalThis.self = globalThis;
+globalThis.createImageBitmap = async () => ({width:1,height:1});
 THREE.TextureLoader.prototype.load = () => new THREE.Texture();
 const buffer = path => Uint8Array.from(fs.readFileSync('public/assets/' + path)).buffer;
 const { scene, animations } = await new GLTFLoader().parseAsync(buffer('mixamo/xbot_mixamo.glb'), '');
@@ -27,12 +28,16 @@ const clips = {
 const loader = new AssetLoader();
 const vector = () => new THREE.Vector3();
 
-for (const {id} of EMOTES) {
+for (const {id, cueAction} of EMOTES) {
+  if (cueAction) continue;
   const sourceGroup = new FBXLoader().parse(buffer('mixamo-anims/' + id + '.fbx'), '');
   clips[id] = { sourceGroup, clip: sourceGroup.animations[0] };
 }
 for (const [id, info] of Object.entries(CHAMPIONS)) {
-  const raw = new FBXLoader().parse(buffer('mixamo-champions/' + id + '.fbx'), '');
+  const path = info.modelPath.replace('./assets/', '').split('?')[0];
+  const glb = path.endsWith('.glb') ? await new GLTFLoader().parseAsync(buffer(path), '') : null;
+  const raw = glb?.scene ?? new FBXLoader().parse(buffer(path), '');
+  if (glb) raw.animations = glb.animations;
   const wrapper = loader.normalizeCharacterWrapper(raw, info.heightMeters, Math.PI, true);
   wrapper.userData.tposeClip = raw.animations[0];
   const make = () => loader.createChampionRig(id, new Map([[id, wrapper]]), new THREE.Group(),
@@ -49,7 +54,8 @@ for (const [id, info] of Object.entries(CHAMPIONS)) {
   assert.equal(anim.actions.laugh, undefined);
   anim.mixamoData.pendingEmotes.clear();
   for (let i=0; i<30; i++) pose(b);
-  for (const {id: key} of EMOTES) {
+  for (const {id: key, cueAction} of EMOTES) {
+    if (cueAction) continue;
     let motion = 0;
     for (let i=0; i<90; i++) {
       const emote = { id:key, time:i/60, progress:i/90 };
@@ -72,7 +78,8 @@ for (const [id, info] of Object.entries(CHAMPIONS)) {
     for (let i=0; i<18; i++) { pose(a); pose(b); }
     assert.ok(a.cueAnchor.visible && b.cueAnchor.visible);
   }
-  for (const {id:key} of EMOTES) {
+  for (const {id:key, cueAction} of EMOTES) {
+    if (cueAction) continue;
     for (let i=0; i<5; i++) {
       const before = a.bones.rHand.getWorldPosition(vector());
       pose(a, {id:key, time:i/60, progress:i/90});

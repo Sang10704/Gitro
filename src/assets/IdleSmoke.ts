@@ -1,13 +1,19 @@
+import {bladeAction,clearCut} from './BladeAction';
+import {clearProps,playCueAction,type IdleSound} from './IdleProps';
+import {pipePose,retractPipe} from './DongSon';
 import * as T from 'three';
 import type { ChampionRig } from './AssetLoader';
-import { solveTwoBoneXbotArmIK } from './MixamoRetargeter';
+import { POINTER_RETRACTED_SHIFTS, setPointerExtension } from './PointerCue';
+import { wardrobeTip, palmOffset, solveTwoBoneXbotArmIK } from './MixamoRetargeter';
 
 const smooth = T.MathUtils.smoothstep;
 const V = T.Vector3, Q = T.Quaternion;
 const wait = 10, duration = 6.4;
+export const CUE_FLEX_DURATION = duration;
 // Height and forward distance from the head joint in metres, including masks.
 const lips: Record<ChampionRig['info']['id'], [number, number]> = {
   braum: [-.028, .12], ekko: [-.024, .108], masteryi: [-.031, .14],
+  gentleman: [-.019, .096], banhkha: [-.019, .096],
   nasus: [-.03, .235], spiderman: [-.031, .117], naruto: [-.022, .096],
 };
 
@@ -91,6 +97,7 @@ interface State {
   base:Map<T.Object3D,T.Quaternion>;
   raised:Map<T.Object3D,T.Quaternion>;
   release:number;
+  hipShift?:T.Vector3;
   effect?:Effect;
 }
 const states = new WeakMap<ChampionRig,State>();
@@ -102,14 +109,19 @@ export function restoreSmokePose(rig:ChampionRig) {
 }
 
 export function resetIdleSmoke(rig:ChampionRig, dispose=false) {
+  if (rig.cueId==='pointer' && rig.cueSlot.children[0]) setPointerExtension(rig.cueSlot.children[0],1);
+  clearCut(rig,dispose);
+  clearProps(rig,dispose);
   const state = states.get(rig);
   if (!state) return;
   restoreSmokePose(rig);
   state.base.clear();
   state.raised.clear();
   state.release=0;
+  state.hipShift=undefined;
   state.last = -Infinity;
   if (state.effect) {
+    if(rig.cueId==='dongson' && rig.cueSlot.children[0]?.getObjectByName('PipeBowl')) retractPipe(rig.cueSlot.children[0],0);
     state.effect.group.visible = false;
     if (dispose) {
       state.effect.cloud.dispose();
@@ -150,18 +162,83 @@ function plume(fx:Effect, t:number, mouth:T.Vector3, forward:T.Vector3, tip:T.Ve
   fx.cloud.instanceMatrix.needsUpdate=true;
 }
 
-export function updateIdleSmoke(rig:ChampionRig, now?:number, releaseDt?:number, syncedAge?:number) {
+// Retract while upright, turn the wrist, then make three short strokes.
+// Work in rig space so the gesture follows the avatar at any world heading.
+function scratchBelly(rig: ChampionRig, t: number, save: (bone:T.Object3D)=>T.Quaternion) {
+  const { root, bones, cueAnchor } = rig;
+  const { rShoulder: shoulder, rElbow: elbow, rHand: hand, spine1, head } = bones;
+  const cue = rig.cueSlot.children[0];
+  if (!cue || !shoulder || !elbow || !hand || !spine1) return;
+  const fold = smooth(t,0,.88)*(1-smooth(t,5.34,6.38));
+  const lift = smooth(t,.88,1.92)*(1-smooth(t,4.48,5.34));
+  const phase = Math.min(1,Math.max(0,(t-1.92)/2.56));
+  const wave = Math.sin(phase*6*Math.PI)*smooth(phase,0,.08)*(1-smooth(phase,.92,1));
+  setPointerExtension(cue,1-fold);
+  if (head) {
+    save(head);
+    head.rotateX(lift*(.19+.028*wave));
+  }
+  root.updateMatrixWorld(true);
+  const rootQ = root.getWorldQuaternion(new Q());
+  const local = (b:T.Object3D)=>root.worldToLocal(b.getWorldPosition(new V()));
+  const depth = {braum:.225,nasus:.21,masteryi:.155,ekko:.148,spiderman:.138,
+    naruto:.158,gentleman:.166,banhkha:.152}[rig.info.id];
+  const target = local(spine1).add(new V(.025+.057*wave,-.045+.036*wave,-depth));
+  const axis = new V(.85,.12-.28*wave,-.53).normalize();
+  const grip = 1.313;
+  const wristX = axis.clone().negate();
+  const wristY = new V(0,1,0).cross(axis).normalize();
+  const wristQ = new Q().setFromRotationMatrix(new T.Matrix4().makeBasis(
+    wristX,wristY,wristX.clone().cross(wristY)));
+  const wrist = target.addScaledVector(axis,grip-POINTER_RETRACTED_SHIFTS[4])
+    .sub(palmOffset(hand,false).applyQuaternion(wristQ));
+  const a=save(shoulder), b=save(elbow), c=save(hand);
+  solveTwoBoneXbotArmIK(shoulder,elbow,hand,root.localToWorld(wrist),
+    new V(.84,-1,.16).applyQuaternion(rootQ));
+  hand.quaternion.copy(elbow.getWorldQuaternion(new Q()).invert()).multiply(rootQ).multiply(wristQ);
+  shoulder.quaternion.slerp(a,1-lift);
+  elbow.quaternion.slerp(b,1-lift);
+  hand.quaternion.slerp(c,1-lift);
+  shoulder.updateWorldMatrix(true,true);
+  const palm = local(hand).add(palmOffset(hand,false)
+    .applyQuaternion(rootQ.invert().multiply(hand.getWorldQuaternion(new Q()))));
+  const z = new V(0,0,1);
+  const carry = wardrobeTip.clone().negate();
+  cueAnchor.quaternion.setFromUnitVectors(z,carry)
+    .premultiply(new Q().identity().slerp(new Q().setFromUnitVectors(carry,axis),lift));
+  cueAnchor.position.copy(palm).addScaledVector(z.applyQuaternion(cueAnchor.quaternion),-grip);
+  rig.extension.visible=false;
+  return true;
+}
+
+export function updateIdleSmoke(
+  rig:ChampionRig,
+  now?:number,
+  releaseDt?:number,
+  syncedAge?:number,
+  wardrobe=false,
+  sound?:IdleSound,
+  forcedTime?:number
+) {
   const {head,lShoulder:upper,lElbow:elbow,lHand:hand} = rig.bones;
   const {root} = rig;
+  const pointer=rig.cueId==='pointer' && rig.cueSlot.children[0];
+  const pipe=rig.cueId==='dongson' && rig.cueSlot.children[0]?.getObjectByName('PipeBowl') && rig.bones.rHand;
+  if(pipe && states.get(rig)?.effect?.group.visible) retractPipe(rig.cueSlot.children[0],0);
+  clearCut(rig);
   let state=states.get(rig);
-  if (now === undefined || !head || !upper || !elbow || !hand) {
+  const hasForced = forcedTime !== undefined && Number.isFinite(forcedTime) && forcedTime >= 0;
+  if ((now === undefined && !hasForced) || !head || !upper || !elbow || !hand) {
+    if (pointer) setPointerExtension(pointer,1);
     if (state) {
+      clearProps(rig);
       state.last=-Infinity;
       if (state.effect) state.effect.group.visible=false;
       // Release the raised wrist into locomotion. Aim and emotes take over
       // immediately, with their own pose blending and hand constraints.
       state.release = releaseDt === undefined ? 0 : Math.max(0,state.release-releaseDt/.24);
       if (state.release>0) {
+        if(state.hipShift)rig.modelHolder.position.lerp(state.hipShift,smooth(state.release,0,1));
         for (const [bone,raised] of state.raised) {
           state.base.get(bone)!.copy(bone.quaternion);
           bone.quaternion.slerp(raised,smooth(state.release,0,1));
@@ -173,25 +250,58 @@ export function updateIdleSmoke(rig:ChampionRig, now?:number, releaseDt?:number,
     }
     return;
   }
+  const effNow = now ?? performance.now() / 1000;
   if (!state) {
-    state={stillSince:now,last:now,origin:root.position.clone(),base:new Map(),raised:new Map(),release:0};
+    state={stillSince:effNow,last:effNow,origin:root.position.clone(),base:new Map(),raised:new Map(),release:0};
     states.set(rig,state);
   }
-  if (now-state.last>1.5 || now<state.last || root.position.distanceToSquared(state.origin)>.015**2) {
+  if (!hasForced && (effNow-state.last>1.5 || effNow<state.last || root.position.distanceToSquared(state.origin)>.015**2)) {
     state.origin.copy(root.position);
-    state.stillSince=now;
+    state.stillSince=effNow;
   }
-  state.last=now;
-  const t=syncedAge === undefined ? now-state.stillSince-wait
-    : Math.max(0,syncedAge) % (wait+duration) - wait;
+  state.last=effNow;
+  const age = syncedAge ?? effNow-state.stillSince;
+  const t = hasForced ? forcedTime! : (age<wait ? -1 : (age-wait)%wait);
   if (t<0 || t>=duration) {
-    if (t>=duration) state.stillSince=now;
+    if (pointer) setPointerExtension(pointer,1);
+    clearProps(rig);
     state.base.clear();
     state.release=0;
     state.raised.clear();
     if (state.effect) state.effect.group.visible=false;
     return;
   }
+  const save = (b:T.Object3D) => {
+    const q=state.base.get(b) ?? new Q();
+    state.base.set(b,q.copy(b.quaternion));
+    return q;
+  };
+  const rememberPose=()=>{
+    state.release=1;
+    for(const bone of state.base.keys()){
+      const q=state.raised.get(bone) ?? new Q();
+      state.raised.set(bone,q.copy(bone.quaternion));
+    }
+  };
+  if (pointer) {
+    clearProps(rig);
+    if(state.effect)state.effect.group.visible=false;
+    if (scratchBelly(rig,t,save)) {
+      rememberPose();
+      return true;
+    }
+    return;
+  }
+  const blade=rig.cueId==='katana'||rig.cueId==='phonglon';
+  if ((blade||rig.cueId==='angler'||rig.cueId==='recon') && rig.bones.rHand) {
+    if(state.effect) state.effect.group.visible=false;
+    if(blade)bladeAction(rig,t,save,wardrobe);
+    else playCueAction(rig,t,save,sound);
+    (state.hipShift ??=new V()).copy(rig.modelHolder.position);
+    rememberPose();
+    return true;
+  }
+  clearProps(rig);
   const fx=state.effect ??= makeEffect(root);
   if (!fx.group.visible || fx.lastTip>t || fx.lastTip<0) {
     fx.lastTip=.25-.075;
@@ -203,11 +313,6 @@ export function updateIdleSmoke(rig:ChampionRig, now?:number, releaseDt?:number,
   const lift=smooth(t,0,1.14)*(1-smooth(t,2.27,3.95));
   const draw=smooth(t,1.08,1.54)*(1-smooth(t,2.02,2.43));
   const blow=smooth(t,2.36,2.97)*(1-smooth(t,4.02,4.94));
-  const save = (b:T.Object3D) => {
-    const q=state.base.get(b) ?? new Q();
-    state.base.set(b,q.copy(b.quaternion));
-    return q;
-  };
   save(head);
   head.rotateX(.105*lift-.12*blow);
   head.rotateY(.095*lift+.32*blow);
@@ -218,6 +323,20 @@ export function updateIdleSmoke(rig:ChampionRig, now?:number, releaseDt?:number,
   const mouth=root.worldToLocal(head.getWorldPosition(new V()))
     .add(new V(.012,height,depth).applyQuaternion(headQ));
   const forward=new V(0,0,1).applyQuaternion(headQ);
+  fx.stick.visible=!pipe;
+  if(pipe) {
+    if(t<4.6){
+      const tip=pipePose(rig,t,mouth,rootQ,save,wardrobe);
+      fx.lastTip=Math.max(fx.lastTip,1.33);
+      plume(fx,t,mouth,forward,tip);
+      rememberPose();
+      return true;
+    }
+    for(const bone of state.base.keys())if(bone!==head){state.base.delete(bone);state.raised.delete(bone);}
+    plume(fx,t,mouth,forward,mouth);
+    rememberPose();
+    return;
+  }
   const axis=new V(-.39,-.17+.10*draw,-1).normalize();
   const wristQ=new Q().setFromAxisAngle(new V(0,0,1),-.85);
   const index=hand.children.find(c=>/Index1$/i.test(c.name));
@@ -239,11 +358,7 @@ export function updateIdleSmoke(rig:ChampionRig, now?:number, releaseDt?:number,
     digit.rotateX(curl*lift);
   }
   upper.updateMatrixWorld(true);
-  state.release=1;
-  for (const bone of state.base.keys()) {
-    const q=state.raised.get(bone) ?? new Q();
-    state.raised.set(bone,q.copy(bone.quaternion));
-  }
+  rememberPose();
   const liveQ=rootQ.clone().invert().multiply(hand.getWorldQuaternion(new Q()));
   const pinch=root.worldToLocal(hand.getWorldPosition(new V())).add(grip.applyQuaternion(liveQ));
   axis.applyQuaternion(wristQ.invert()).applyQuaternion(liveQ);

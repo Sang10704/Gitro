@@ -1,7 +1,14 @@
 import * as THREE from 'three';
 import { resetIdleSmoke } from '../assets/IdleSmoke';
 import { AssetLoader, poseChampionAvatar, setChampionRigCue, type ChampionRig, type LoadedGameAssets } from '../assets/AssetLoader';
+import { CUE_FLEX_DURATION } from '../assets/IdleSmoke';
 import { CHAMPIONS, type ChampionId, type CueId, type EmoteId } from '../types/game';
+import { getDeviceTier } from '../perf/DeviceTier';
+import {
+  getGraphicsDprCap,
+  loadGraphicsSettings,
+  onGraphicsSettingsChange,
+} from '../perf/GraphicsSettings';
 
 // A shared transparent scene keeps the lineup independent of the orbiting room camera.
 export class ChampionPreview3D {
@@ -42,10 +49,20 @@ export class ChampionPreview3D {
   private cues: (CueId | undefined)[] = [];
   reduced = false;
   active = true;
+  private lowEnd = false;
+  private previewDpr = 1.6;
 
   constructor(private canvas: HTMLCanvasElement, private assets: LoadedGameAssets) {
-    this.renderer = new THREE.WebGLRenderer({canvas, alpha:true, antialias:true});
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio,1.6));
+    const tier = getDeviceTier();
+    const gfx = loadGraphicsSettings();
+    this.lowEnd = tier.lowEnd;
+    this.previewDpr = Math.min(getGraphicsDprCap(gfx), 2);
+    this.renderer = new THREE.WebGLRenderer({canvas, alpha:true, antialias:gfx.antialias});
+    this.renderer.setPixelRatio(Math.min(devicePixelRatio, this.previewDpr));
+    onGraphicsSettingsChange((next) => {
+      this.previewDpr = Math.min(getGraphicsDprCap(next), 2);
+      this.renderer.setPixelRatio(Math.min(devicePixelRatio, this.previewDpr));
+    });
     this.renderer.autoClear = false;
     const key = new THREE.DirectionalLight(0xffe5c2,2.4);
     key.position.set(-3,4,4);
@@ -106,7 +123,7 @@ export class ChampionPreview3D {
     const rig = await this.model(id);
     if (!img.isConnected) return;
     if (!this.portraits.has(id)) {
-      const size = 384;
+      const size = this.lowEnd ? 256 : 384;
       const target = new THREE.WebGLRenderTarget(size,size);
       target.texture.colorSpace = THREE.SRGBColorSpace;
       const half = id === 'ekko' ? .31 : .36;
@@ -138,7 +155,8 @@ export class ChampionPreview3D {
   private draw = (now:number) => {
     requestAnimationFrame(this.draw);
     const w=this.canvas.clientWidth, h=this.canvas.clientHeight;
-    if (!this.active || !w || !h || document.hidden || now-this.last < (this.reduced && !this.gestures.size ? 80 : 24)) return;
+    const frameInterval = this.gestures.size ? 24 : this.reduced ? 80 : 24;
+    if (!this.active || !w || !h || document.hidden || now-this.last < frameInterval) return;
     const dt = Math.min(.05,(now-this.last)/1000);
     this.last = now;
     if (!this.reduced) this.time += dt;
@@ -151,7 +169,7 @@ export class ChampionPreview3D {
     const rows = Math.ceil(this.slots/columns);
     const width = w/columns, height = h/rows;
     const cam = this.camera;
-    const longGrip = this.cues.some(id=>id==='katana' || id==='flux');
+    const longGrip = this.cues.some(id=>id==='katana' || id==='flux' || id==='recon' || id==='angler');
     const span = Math.max(longGrip ? 2.32 : 2.02,1.38*height/width);
     cam.top = span/2; cam.bottom = -cam.top;
     cam.right = span*width/height/2; cam.left = -cam.right;
@@ -165,15 +183,21 @@ export class ChampionPreview3D {
       rig.root.rotation.y = Math.PI + (this.slots===1 ? facing+this.yaw : .08*(i-1)) + Math.sin(this.time*.67+i)*.055;
       const gesture = this.gestures.get(i);
       const data = this.assets.mixamoData;
-      const playing = gesture && !data.pendingEmotes.has(gesture.id);
-      const duration = gesture ? Math.min(5, data.clips[gesture.id]?.clip.duration || 2.5) : 0;
+      const isCueFlex = gesture?.id === 'cue_flex';
+      const playing = gesture && (isCueFlex || !data.pendingEmotes.has(gesture.id));
+      const duration = gesture
+        ? isCueFlex
+          ? CUE_FLEX_DURATION
+          : Math.min(5, data.clips[gesture.id]?.clip.duration || 2.5)
+        : 0;
       if (playing) gesture.time += dt;
       const emote = playing && gesture.time < duration
         ? {id:gesture.id, time:gesture.time, progress:gesture.time/duration} : null;
       // Let the mixer finish fading back to idle even with reduced motion.
       if (playing && gesture.time >= duration + .22) this.gestures.delete(i);
+      const showCueNow = !!this.cues[i] || Boolean(emote && isCueFlex);
       poseChampionAvatar(rig,{mode:'idle',walkSpeed:0,time:this.time+i,emote,
-        showCue:!!this.cues[i], wardrobe:!!this.cues[i], reducedMotion:this.reduced,
+        showCue:showCueNow, wardrobe:showCueNow, reducedMotion:this.reduced,
         idleClock:this.idleSmoking && !this.reduced ? now/1000 : undefined,
         syncedIdleAge:this.getIdleAge?.(i),
         dt:playing ? dt : this.reduced ? 0 : dt*(.9+i*.05)});

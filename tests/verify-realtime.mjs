@@ -1881,6 +1881,195 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     });
     console.log('[PASS] Security, Anti-Buff Rank, Two-Tab Leaderboard, Chalk Sync & Discord +500 Xu Anti-Repeat suites verified');
 
+    // --- Co-Admin, ID-Pinned Role, Duplicate DisplayName Guard, Free 0-Xu Shop, Verified Badge & Live Activity ---
+    const coUserReg = await registerWithPow({
+      username: 'coadmin_test_u',
+      displayName: 'Hoàng Lân Test',
+      email: 'coadmin.test@example.com',
+      password: 'coPassword123',
+      selectedChampion: 'braum',
+    });
+    assert.equal(coUserReg.status, 200, 'Register co-admin test account should succeed');
+    const coUserJson = await coUserReg.json();
+    const coToken = coUserJson.sessionToken;
+    const coId = coUserJson.user.id;
+    assert.equal(coUserJson.user.isCoAdmin, false);
+
+    // 1. Strict duplicate displayName rejection on rename (case + extra spacing variant against existing user)
+    const dupRenameAdmin = await fetch(`${BASE_HTTP}/api/profile`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coToken}` },
+      body: JSON.stringify({ displayName: 'Cần Thơ' }),
+    });
+    assert.equal(dupRenameAdmin.status, 409, 'Co-Admin rename to Cần Thơ must be rejected with 409');
+
+    const dupRenameExisting = await fetch(`${BASE_HTTP}/api/profile`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${dcToken}` },
+      body: JSON.stringify({ displayName: 'hoàng   lân test' }),
+    });
+    assert.equal(dupRenameExisting.status, 409, 'Duplicate displayName (case/spacing variant) must return 409');
+
+    // 2. Strict duplicate "Cơ thủ" guard via rename
+    const firstCoThu = await fetch(`${BASE_HTTP}/api/profile`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${dcToken}` },
+      body: JSON.stringify({ displayName: 'Cơ thủ' }),
+    });
+    assert.equal(firstCoThu.status, 200, 'First user claiming Cơ thủ should succeed');
+    const dupCoThu = await fetch(`${BASE_HTTP}/api/profile`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coToken}` },
+      body: JSON.stringify({ displayName: 'cơ   thủ' }),
+    });
+    assert.equal(dupCoThu.status, 409, 'Duplicate default displayName "Cơ thủ" must return 409');
+
+    // 3. Co-Admin promotion by Sole Admin
+    const promoteRes = await fetch(`${BASE_HTTP}/api/admin/users/${coId}/role`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ role: 'coadmin' }),
+    });
+    assert.equal(promoteRes.status, 200, 'Admin promoting user to Co-Admin must return 200');
+    const promoted = await promoteRes.json();
+    assert.equal(promoted.user.isCoAdmin, true);
+    assert.equal(promoted.user.coAdminPerms.view_overview, true);
+    assert.equal(promoted.user.coAdminPerms.free_shop, true);
+    assert.equal(promoted.user.coAdminPerms.grant_verified, false);
+
+    // 4. Co-Admin can read overview with PII stripped
+    const coOverviewRes = await fetch(`${BASE_HTTP}/api/admin/overview`, {
+      headers: { Authorization: `Bearer ${coToken}` },
+    });
+    assert.equal(coOverviewRes.status, 200);
+    const coOv = await coOverviewRes.json();
+    assert.equal(coOv.callerRole, 'coadmin');
+    assert.equal(coOv.bannedNetworks.length, 0, 'Co-Admin must not receive banned networks');
+    const coSelfRow = coOv.users.find((u) => u.id === coId);
+    assert.equal(coSelfRow.email, '', 'Co-Admin overview must strip email PII');
+    assert.equal(coSelfRow.ipHint, '', 'Co-Admin overview must strip ipHint PII');
+
+    // 5. Co-Admin MUST get 403 on edit/delete/shop/role/verify(before grant)
+    const coEditRes = await fetch(`${BASE_HTTP}/api/admin/users/${coId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coToken}` },
+      body: JSON.stringify({ coins: 99999 }),
+    });
+    assert.equal(coEditRes.status, 403, 'Co-Admin editing user must be 403');
+    const coDelRes = await fetch(`${BASE_HTTP}/api/admin/users/${coId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${coToken}` },
+    });
+    assert.equal(coDelRes.status, 403, 'Co-Admin deleting user must be 403');
+    const coShopRes = await fetch(`${BASE_HTTP}/api/admin/shop`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coToken}` },
+      body: JSON.stringify({}),
+    });
+    assert.equal(coShopRes.status, 403, 'Co-Admin editing shop prices must be 403');
+    const coVerifyDenied = await fetch(`${BASE_HTTP}/api/admin/users/${coId}/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coToken}` },
+      body: JSON.stringify({ verified: true }),
+    });
+    assert.equal(coVerifyDenied.status, 403, 'Co-Admin without grant_verified must get 403');
+
+    // 6. Co-Admin buys a paid champion (banhkha = 1599 Xu) for 0 Xu
+    const coinsBeforeBuy = coUserJson.user.coins;
+    const coFreeBuy = await fetch(`${BASE_HTTP}/api/shop/unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coToken}` },
+      body: JSON.stringify({ championId: 'banhkha', equip: true }),
+    });
+    assert.equal(coFreeBuy.status, 200, 'Co-Admin free_shop must unlock paid champion');
+    const coBuyJson = await coFreeBuy.json();
+    assert.equal(coBuyJson.user.coins, coinsBeforeBuy, 'Co-Admin free_shop must deduct 0 Xu');
+    assert.ok(coBuyJson.user.unlockedChampions.includes('banhkha'));
+
+    // 7. Admin grants grant_verified permission -> Co-Admin can verify player
+    const grantPermRes = await fetch(`${BASE_HTTP}/api/admin/users/${coId}/role`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ role: 'coadmin', perms: { grant_verified: true } }),
+    });
+    assert.equal(grantPermRes.status, 200);
+    const coVerifyOk = await fetch(`${BASE_HTTP}/api/admin/users/${coId}/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coToken}` },
+      body: JSON.stringify({ verified: true }),
+    });
+    assert.equal(coVerifyOk.status, 200);
+    assert.equal((await coVerifyOk.json()).user.isVerified, true);
+
+    // 8. Live activity presence, lastAction, dedupe & disconnect persistence in /api/admin/overview
+    const actTicketRes = await fetch(`${BASE_HTTP}/api/auth/ws-ticket`, {
+      headers: { Authorization: `Bearer ${coToken}` },
+    });
+    const actTicketJson = await actTicketRes.json();
+    const actWs = await openWs(`${BASE_WS}/ws/lobby?cid=cidCoAct&wsTicket=${encodeURIComponent(actTicketJson.wsTicket)}`);
+    await waitForWsMessage(actWs.ws, (m) => m.__sys === 'lobby_snapshot', 3000);
+    actWs.ws.send(JSON.stringify({
+      __sys: 'presence_state',
+      inMatch: true,
+      activity: { kind: 'ai', gameMode: 'pool8', detail: '8 bi · intersection', lastAction: 'Đấu với AI · 8 bi', since: Date.now() },
+    }));
+    await new Promise((r) => setTimeout(r, 80));
+    actWs.ws.send(JSON.stringify({
+      __sys: 'presence_state',
+      inMatch: true,
+      activity: { kind: 'hall_play', hallId: 'hongvan', tableIndex: 1, detail: 'Hồng Vân · Bàn 02', lastAction: 'Đánh Sảnh Hồng Vân · Bàn 02', since: Date.now() },
+    }));
+    await new Promise((r) => setTimeout(r, 80));
+    actWs.ws.send(JSON.stringify({
+      __sys: 'presence_state',
+      inMatch: false,
+      activity: { kind: 'ranked', detail: 'Tìm trận 1v1', lastAction: 'Tìm trận Rank 1v1', since: Date.now() },
+    }));
+    await new Promise((r) => setTimeout(r, 80));
+    // Duplicate ranked frame with ONLY a different `since` timestamp must be deduped
+    actWs.ws.send(JSON.stringify({
+      __sys: 'presence_state',
+      inMatch: false,
+      activity: { kind: 'ranked', detail: 'Tìm trận 1v1', lastAction: 'Tìm trận Rank 1v1', since: Date.now() + 9999 },
+    }));
+    await new Promise((r) => setTimeout(r, 120));
+    const actOvRes = await fetch(`${BASE_HTTP}/api/admin/overview`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    const actOvJson = await actOvRes.json();
+    const liveCoRow = actOvJson.users.find((u) => u.id === coId);
+    assert.equal(liveCoRow?.online, true);
+    assert.equal(liveCoRow?.activity?.kind, 'ranked');
+    assert.equal(liveCoRow?.activity?.lastAction, 'Tìm trận Rank 1v1');
+    const coLogs = (actOvJson.activityLogs || []).filter((l) => l.uid === coId);
+    assert.equal(coLogs.filter((l) => l.kind === 'ranked' && l.lastAction === 'Tìm trận Rank 1v1').length, 1, 'Duplicate ranked frame with only different since must not duplicate log');
+    assert.ok(coLogs.some((l) => l.kind === 'ai'), 'Activity log must capture AI transition');
+    assert.ok(coLogs.some((l) => l.kind === 'hall_play'), 'Activity log must capture Hall play transition');
+    actWs.ws.close();
+    await new Promise((r) => setTimeout(r, 250));
+    const actAfterCloseRes = await fetch(`${BASE_HTTP}/api/admin/overview`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    const actAfterCloseJson = await actAfterCloseRes.json();
+    const offlineCoRow = actAfterCloseJson.users.find((u) => u.id === coId);
+    assert.equal(offlineCoRow?.online, false, 'Closed lobby socket must mark user offline');
+    assert.equal(offlineCoRow?.lastActivity?.kind, 'ranked', 'lastActivity.kind must persist after disconnect');
+    assert.equal(offlineCoRow?.lastActivity?.lastAction, 'Tìm trận Rank 1v1', 'lastActivity.lastAction must persist after disconnect');
+
+    // 9. Admin revokes & kicks Co-Admin -> immediate 401/403 loss of access
+    const revokeRes = await fetch(`${BASE_HTTP}/api/admin/users/${coId}/role`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ role: 'player', kick: true }),
+    });
+    assert.equal(revokeRes.status, 200);
+    assert.equal((await revokeRes.json()).user.isCoAdmin, false);
+    const afterKickOverview = await fetch(`${BASE_HTTP}/api/admin/overview`, {
+      headers: { Authorization: `Bearer ${coToken}` },
+    });
+    assert.ok(afterKickOverview.status === 401 || afterKickOverview.status === 403, 'Kicked Co-Admin must lose access immediately');
+    console.log('[PASS] Co-Admin, Duplicate DisplayName Guard, 0-Xu Free Shop, Verified Badge, Live Activity & Kick suites verified');
+
     hostConn.ws.close();
     guestReloaded.ws.close();
     lobby.ws.close();

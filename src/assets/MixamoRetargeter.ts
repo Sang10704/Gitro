@@ -41,6 +41,7 @@ export interface MixamoAssetData {
     wave?: LoadedSourceClip;
     flex?: LoadedSourceClip;
     shrug?: LoadedSourceClip;
+    cue_flex?: LoadedSourceClip;
   };
   /** Cached per championId so p1/p2/preview reuse already-baked clips at zero extra CPU cost */
   bakedClipCache: Map<string, Partial<Record<SharedAnimKey, THREE.AnimationClip>>>;
@@ -97,7 +98,6 @@ export interface AimCuePlacement {
   buttDirRig: THREE.Vector3;
   gripAt?: number;
 }
-
 export interface NativeMixamoAnimator {
   championId: string;
   emoteSkeleton: THREE.Group;
@@ -116,6 +116,7 @@ export interface NativeMixamoAnimator {
     wave?: THREE.AnimationAction;
     flex?: THREE.AnimationAction;
     shrug?: THREE.AnimationAction;
+    cue_flex?: THREE.AnimationAction;
   };
   currentAction: SharedAnimKey;
   walkRate?: number;
@@ -687,18 +688,26 @@ export function buildBilliardsClipsOnXbot(xbotScene: THREE.Group): {
   };
 }
 
-export async function loadMixamoManifest(): Promise<MixamoManifest> {
-  try {
-    const res = await fetch('./assets/mixamo-champions/manifest.json', { cache: 'no-store' });
-    if (!res.ok) return { champions: {}, anims: {} };
-    const data = await res.json();
-    return {
-      champions: data?.champions && typeof data.champions === 'object' ? data.champions : {},
-      anims: data?.anims && typeof data.anims === 'object' ? data.anims : {},
-    };
-  } catch {
-    return { champions: {}, anims: {} };
-  }
+let mixamoManifestPromise: Promise<MixamoManifest> | null = null;
+
+export function loadMixamoManifest(): Promise<MixamoManifest> {
+  if (mixamoManifestPromise) return mixamoManifestPromise;
+  mixamoManifestPromise = (async () => {
+    try {
+      const res = await fetch('./assets/mixamo-champions/manifest.json');
+      if (!res.ok) throw new Error(`manifest ${res.status}`);
+      const data = await res.json();
+      return {
+        champions: data?.champions && typeof data.champions === 'object' ? data.champions : {},
+        anims: data?.anims && typeof data.anims === 'object' ? data.anims : {},
+      };
+    } catch {
+      // Allow a retry on a later call if the first fetch failed transiently.
+      mixamoManifestPromise = null;
+      return { champions: {}, anims: {} };
+    }
+  })();
+  return mixamoManifestPromise;
 }
 
 async function loadExternalSourceClip(url: string): Promise<LoadedSourceClip | null> {
@@ -1008,7 +1017,7 @@ const carryPoses = new WeakMap<THREE.Object3D, Map<THREE.Object3D, THREE.Quatern
 const aimPoses = new WeakMap<THREE.Object3D, AimPose>();
 
 function curlFingers(
-  hand: THREE.Object3D, bridge: boolean, remember: (bone: THREE.Object3D) => void
+  hand: THREE.Object3D, bridge: boolean, remember: (bone: THREE.Object3D) => void, weight=1
 ) {
   for (const finger of hand.children) {
     if (!/(Index|Middle|Ring|Pinky)1$/i.test(finger.name)) continue;
@@ -1016,7 +1025,8 @@ function curlFingers(
     for (const angle of !bridge ? [0.95, 1.18, 0.62] : [0.22, 0.23, 0.1]) {
       if (!joint) break;
       remember(joint);
-      joint.rotation.set(angle, 0, 0);
+      if(weight===1)joint.rotation.set(angle, 0, 0);
+      else joint.quaternion.slerp(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1,0,0),angle),weight);
       joint = joint.children[0];
     }
   }
@@ -1024,6 +1034,74 @@ function curlFingers(
 
 // Local tip direction shared by the preview wrist and the cue anchor.
 export const wardrobeTip = new THREE.Vector3(.19, 1, -.14).normalize();
+
+export interface MatchCarry {
+  sword:boolean;
+  tip: THREE.Vector3;
+  grounded: number;
+  across: number;
+  weight: number;
+}
+
+function holdMatchCue(root: THREE.Group, bones: HumanoidBones, metrics: ArmMetrics,
+  pose: MatchCarry, remember: (bone: THREE.Object3D) => void) {
+  const {rShoulder, rElbow, rHand, lShoulder, lElbow, lHand}=bones;
+  if(!rShoulder || !rElbow || !rHand)return;
+  root.updateMatrixWorld(true);
+  const V=THREE.Vector3,Q=THREE.Quaternion;
+  const rotation=root.getWorldQuaternion(new Q());
+  const {tip,grounded,across,weight}=pose;
+  const right=root.worldToLocal(rShoulder.getWorldPosition(new V()));
+  const length=metrics.rUpperLen+metrics.rForeLen;
+  // Keep the shaft forward of the chest even as the shoulders breathe.
+  const wrist=right.clone();
+  wrist.x+=.095+.065*grounded-.105*across;
+  wrist.y-=length*(.52+.235*grounded+.06*across);
+  wrist.z=Math.min(right.z-length*(.59-.14*grounded+.085*across),-.26+.045*grounded);
+  const normal=new V().crossVectors(tip,new V(0,0,-1)).normalize();
+  const forward=new V().crossVectors(normal,tip);
+
+  function place(upper:THREE.Object3D,elbow:THREE.Object3D,hand:THREE.Object3D,
+    target:THREE.Vector3,q:THREE.Quaternion,left:boolean,amount:number){
+    for(const bone of [upper,elbow,hand])remember(bone);
+    const a=upper.quaternion.clone(),b=elbow.quaternion.clone(),c=hand.quaternion.clone();
+    solveTwoBoneXbotArmIK(upper,elbow,hand,root.localToWorld(target),
+      new V(left?-.68:.62,-.75,.9).applyQuaternion(rotation));
+    hand.quaternion.copy(elbow.getWorldQuaternion(new Q()).invert()).multiply(rotation).multiply(q);
+    upper.quaternion.slerp(a,1-amount);
+    elbow.quaternion.slerp(b,1-amount);
+    hand.quaternion.slerp(c,1-amount);
+    upper.updateWorldMatrix(true,true);
+  }
+  const grip=new Q().setFromRotationMatrix(new THREE.Matrix4().makeBasis(tip,forward,normal));
+  if(pose.sword){
+    const restingPalm=new V(right.x+.09,1.202*.972+.016,-.32);
+    wrist.lerp(restingPalm.sub(palmOffset(rHand,false).applyQuaternion(grip)),grounded);
+    wrist.x-=.095*across;
+  }
+  const support=THREE.MathUtils.smoothstep(across,.34,.96)*weight;
+  if(!support||!lShoulder||!lElbow||!lHand){
+    place(rShoulder,rElbow,rHand,wrist,grip,false,weight);
+    return;
+  }
+  const leftQ=new Q().setFromRotationMatrix(new THREE.Matrix4().makeBasis(tip.clone().negate(),forward,normal.clone().negate()));
+  const left=root.worldToLocal(lShoulder.getWorldPosition(new V()));
+  const rightOffset=palmOffset(rHand,false).applyQuaternion(grip);
+  const leftOffset=palmOffset(lHand,false).applyQuaternion(leftQ);
+  const guide=left.clone().sub(wrist).sub(rightOffset).add(leftOffset);
+  const span=pose.sword?.202:THREE.MathUtils.clamp(guide.dot(tip),.27,.48);
+  // Bring the whole grip back inside the shorter arm's reach before
+  // solving either elbow. Keep the second palm on the shaft.
+  const fromLeft=guide.negate().addScaledVector(tip,span);
+  const limit=(metrics.lUpperLen+metrics.lForeLen)*.971;
+  if(fromLeft.length()>limit)wrist.addScaledVector(fromLeft,support*(limit/fromLeft.length()-1));
+  place(rShoulder,rElbow,rHand,wrist,grip,false,weight);
+  const palm=root.worldToLocal(rHand.getWorldPosition(new V())).add(
+    palmOffset(rHand,false).applyQuaternion(rotation.clone().invert().multiply(rHand.getWorldQuaternion(new Q()))));
+  const contact=palm.addScaledVector(tip,span).sub(leftOffset);
+  place(lShoulder,lElbow,lHand,contact,leftQ,true,support);
+  curlFingers(lHand,false,remember,support);
+}
 
 function holdWardrobeCue(root: THREE.Group, bones: HumanoidBones, metrics: ArmMetrics,
   remember: (bone: THREE.Object3D) => void) {
@@ -1177,7 +1255,8 @@ const _sitPelvisPos = new THREE.Vector3();
 function applySittingPose(
   root: THREE.Group,
   modelHolder: THREE.Group,
-  bones: HumanoidBones
+  bones: HumanoidBones,
+  isGentleman: boolean
 ) {
   const saved = new Map<THREE.Object3D, THREE.Quaternion>();
   const remember = (b: THREE.Object3D) => {
@@ -1195,7 +1274,7 @@ function applySittingPose(
     const standingPelvisY = _sitPelvisPos.y - root.position.y;
     if (standingPelvisY > 0.45 && standingPelvisY < 1.25) {
       // Cushion top (~0.42m) + pelvis-center-to-seat offset (~0.155m) = 0.575m
-      targetDropY = Math.min(-0.08, Math.max(-0.32, 0.575 - standingPelvisY));
+      targetDropY = Math.min(-0.08, Math.max(isGentleman ? -0.5 : -0.32, (isGentleman ? 0.54 : 0.575) - standingPelvisY));
     }
   }
 
@@ -1228,6 +1307,7 @@ export function updateNativeMixamoRig(opts: {
   armMetrics: ArmMetrics;
   restFrames: Map<THREE.Object3D, BoneRestFrame>;
   wardrobe?: boolean;
+  matchCarry?: MatchCarry;
   mode: 'idle' | 'walk' | 'aim' | 'sit';
   walkSpeed: number;
   pullback: number;
@@ -1329,7 +1409,7 @@ export function updateNativeMixamoRig(opts: {
       aimPoses.delete(root);
     }
     if (mode === 'sit') {
-      applySittingPose(root, modelHolder, bones);
+      applySittingPose(root, modelHolder, bones,anim.championId==='gentleman'||anim.championId==='banhkha');
       return null;
     }
     if (mode !== 'aim') {
@@ -1340,7 +1420,8 @@ export function updateNativeMixamoRig(opts: {
           const original = base.get(bone) ?? new THREE.Quaternion();
           base.set(bone, original.copy(bone.quaternion));
         };
-        if (opts.wardrobe) holdWardrobeCue(root, bones, opts.armMetrics, remember);
+        if(opts.matchCarry) holdMatchCue(root,bones,opts.armMetrics,opts.matchCarry,remember);
+        else if (opts.wardrobe) holdWardrobeCue(root, bones, opts.armMetrics, remember);
         curlFingers(bones.rHand, false, remember);
       }
       return null;

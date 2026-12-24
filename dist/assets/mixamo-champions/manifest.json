@@ -5,6 +5,8 @@
     "masteryi": "./assets/mixamo-champions/masteryi.fbx",
     "nasus": "./assets/mixamo-champions/nasus.fbx",
     "spiderman": "./assets/mixamo-champions/spiderman.glb",
+    "banhkha": "./assets/mixamo-champions/banhkha.glb?v=3",
+    "gentleman": "./assets/mixamo-champions/gentleman.glb?v=3",
     "naruto": "./assets/mixamo-champions/naruto.glb"
   },
   "anims": {

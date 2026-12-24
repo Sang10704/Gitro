@@ -1,4 +1,23 @@
+import { encodeReward, permanent, inventory, grantItems } from '../server/rewards.mjs';
 import { getDiscordWebhookStatus } from '../server/discordInvite.mjs';
+import {
+  createDefaultHallPolicy,
+  normalizeHallPolicy,
+} from '../server/hallProtocol.mjs';
+
+export interface WorkerHallPerPolicyConfig {
+  mode: 'auto' | 'open' | 'closed';
+  maxPlayers: number;
+  notice: string;
+}
+
+export interface WorkerHallAdminPolicy {
+  autoScaleEnabled: boolean;
+  unlockThresholdPct: number;
+  maxPlayersPerHall: number;
+  halls: Record<string, WorkerHallPerPolicyConfig>;
+  updatedAt: number;
+}
 import {
   AI_DAILY_REWARD_CAP,
   AI_DAILY_STATS_CAP,
@@ -15,18 +34,24 @@ import {
   RANK_FEEDER_DAILY_CAP,
   RANK_FEEDER_MAX_AGE_MS,
   RANK_FEEDER_MAX_MATCHES,
+  CASUAL_PAIR_MAX_REWARDS,
   RANK_PAIR_MAX_FULL_REWARDS,
   RANK_PAIR_WINDOW_MS,
   RANK_SAME_IP_MAX_REWARDS,
   MAX_FRIENDS_PER_USER,
   MAX_PENDING_FRIEND_REQUESTS,
+  COADMIN_PERM_KEYS,
+  COADMIN_SEED_USERNAMES,
+  DEFAULT_COADMIN_PERMS,
   SOLE_ADMIN_USERNAME as SHARED_SOLE_ADMIN_USERNAME,
   appendModeStatOutcome,
   buildDefaultShopCatalog,
   calcRankDelta,
   canonicalFriendPair,
   getCueRankRequirement,
+  hasCoAdminPerm,
   isAllowedHttpOrigin,
+  isCoAdminAccount,
   isLoopbackIp,
   isReservedAdminDisplayName as sharedIsReservedAdminDisplayName,
   isStrictAdminAccount,
@@ -34,7 +59,10 @@ import {
   maskClientIpHint,
   normalizeClientIpKey,
   normalizeClientSubnetKey,
+  normalizeCoAdminPerms,
+  normalizeDisplayNameKey,
   normalizeModeStats,
+  normalizeRole,
   normalizePairKey,
   normalizeRecentMatches,
   normalizeShopCatalog,
@@ -45,12 +73,10 @@ import {
   sanitizeCue,
   sanitizeDisplayName as sharedSanitizeDisplayName,
   sanitizeRankPoints,
-  sanitizeUnlockedChampions,
-  sanitizeUnlockedCloths,
-  sanitizeUnlockedCues,
 } from '../server/rankRules.mjs';
+import { buildSecurityHeaders } from '../server/securityHeaders.mjs';
 
-export type ValidChampionId = 'braum' | 'ekko' | 'masteryi' | 'nasus' | 'spiderman' | 'naruto';
+export type ValidChampionId = 'braum' | 'ekko' | 'masteryi' | 'nasus' | 'spiderman' | 'naruto' | 'gentleman' | 'banhkha';
 export type ValidClothId =
   | 'navy'
   | 'emerald'
@@ -71,6 +97,10 @@ export type ValidCueId =
   | 'tube'
   | 'ruler'
   | 'katana'
+  | 'phonglon'
+  | 'pointer'
+  | 'angler'
+  | 'dongson'
   | 'recon'
   | 'flux'
   | 'silverbolt'
@@ -140,22 +170,56 @@ export interface UserProfileDTO {
   rankLosses: number;
   modeStats: ModeStatsDTO;
   recentMatches: RecentMatchDTO[];
+  itemExpiries: Record<string,number>;
   unlockedChampions: ValidChampionId[];
   unlockedCues: ValidCueId[];
   unlockedCloths: ValidClothId[];
   discordRewardClaimed?: boolean;
+  referralRewardClaimed?: boolean;
+  referralCount?: number;
+  role: 'admin' | 'coadmin' | 'player';
   isAdmin: boolean;
+  isCoAdmin: boolean;
+  coAdminPerms: Record<string, boolean>;
+  isVerified: boolean;
   isBanned: boolean;
   banReason: string;
   lastSeenAt: number;
+  lastActivity?: UserPresenceActivity | null;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface UserPresenceActivity {
+  kind: 'menu' | 'practice' | 'ai' | 'room_wait' | 'room_play' | 'ranked' | 'spectate' | 'hall_walk' | 'hall_play';
+  detail?: string;
+  lastAction?: string;
+  roomCode?: string;
+  hallId?: string;
+  tableIndex?: number;
+  gameMode?: string;
+  since?: number;
+}
+
+export interface ActivityLogEntry {
+  uid: string;
+  displayName: string;
+  username: string;
+  kind: string;
+  detail: string;
+  lastAction: string;
+  roomCode: string;
+  hallId: string;
+  tableIndex?: number;
+  gameMode: string;
+  at: number;
 }
 
 export interface OnlineUserPresence {
   inMatch: boolean;
   tabs: number;
   connectedAt: number | null;
+  activity?: UserPresenceActivity | null;
 }
 
 export interface OnlinePresenceSnapshot {
@@ -182,6 +246,7 @@ interface UserRow extends Record<string, SqlStorageValue> {
   rank_points: number | null;
   rank_wins: number | null;
   rank_losses: number | null;
+  item_expiries: string;
   unlocked_champions: string | null;
   selected_cue: string | null;
   unlocked_cues: string | null;
@@ -200,10 +265,18 @@ interface UserRow extends Record<string, SqlStorageValue> {
   last_ip_hint: string | null;
   last_ranked_at: number | null;
   discord_reward_claimed_at: number | null;
+  referral_reward_claimed_at: number | null;
+  referred_by: string | null;
+  referral_count: number | null;
   bio: string | null;
   peak_rank_points: number | null;
   mode_stats: string | null;
   recent_matches: string | null;
+  role: string | null;
+  coadmin_perms: string | null;
+  is_verified: number | null;
+  display_name_norm: string | null;
+  last_activity: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -229,35 +302,15 @@ const SESSION_COOKIE_NAME = 'bida3d_session';
 const SESSION_TTL_SEC = 30 * 24 * 3600; // 30 days
 const WS_TICKET_TTL_SEC = 120;
 const PBKDF2_ITERATIONS = 100_000;
-const VALID_CHAMPIONS: ReadonlySet<string> = new Set(['braum', 'ekko', 'masteryi', 'nasus', 'spiderman', 'naruto']);
+const VALID_CHAMPIONS: ReadonlySet<string> = new Set(['braum', 'ekko', 'masteryi', 'nasus', 'spiderman', 'naruto', 'gentleman', 'banhkha']);
 const VALID_CUES: ReadonlySet<string> = new Set([
-  'classic', 'carbon', 'pvc', 'bamboo', 'mop', 'tube', 'ruler', 'katana', 'recon', 'flux',
+  'classic', 'carbon', 'pvc', 'bamboo', 'mop', 'tube', 'ruler', 'katana', 'phonglon', 'pointer', 'angler', 'dongson', 'recon', 'flux',
   'silverbolt', 'goldpearl', 'platcrystal', 'diamondice', 'mastercrimson',
 ]);
 const VALID_CLOTHS: ReadonlySet<string> = new Set([
   'navy', 'emerald', 'slate', 'burgundy', 'camel', 'charcoal',
   'royalpurple', 'gitro_navy', 'gitro_wine', 'gitro_obsidian',
 ]);
-function parseOwnedList<T extends string>(raw: unknown, valid: ReadonlySet<string>, fallback: T): T[] {
-  const out = new Set<T>([fallback]);
-  if (typeof raw === 'string' && raw) {
-    try {
-      const arr = JSON.parse(raw);
-      if (Array.isArray(arr)) {
-        for (const item of arr) {
-          const s = String(item || '').trim().toLowerCase();
-          if (valid.has(s)) out.add(s as T);
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-  return Array.from(out);
-}
-const parseOwnedChampions = (raw?: unknown) => parseOwnedList<ValidChampionId>(raw, VALID_CHAMPIONS, 'braum');
-const parseOwnedCues = (raw?: unknown) => parseOwnedList<ValidCueId>(raw, VALID_CUES, 'classic');
-const parseOwnedCloths = (raw?: unknown) => parseOwnedList<ValidClothId>(raw, VALID_CLOTHS, 'navy');
 const USERNAME_REGEX = /^[a-z0-9._-]{3,24}$/;
 export const SOLE_ADMIN_USERNAME = SHARED_SOLE_ADMIN_USERNAME;
 
@@ -265,8 +318,25 @@ export function isReservedAdminDisplayName(raw: unknown): boolean {
   return sharedIsReservedAdminDisplayName(raw);
 }
 
-function isStrictAdminRow(row: Pick<UserRow, 'username' | 'auth_provider'> | null | undefined): boolean {
+function isStrictAdminRow(row: Pick<UserRow, 'username' | 'auth_provider' | 'role'> | null | undefined): boolean {
   return isStrictAdminAccount(row);
+}
+
+function isCoAdminRow(row: Pick<UserRow, 'username' | 'auth_provider' | 'role'> | null | undefined): boolean {
+  return isCoAdminAccount(row);
+}
+
+function hasPermRow(
+  row: Pick<UserRow, 'username' | 'auth_provider' | 'role' | 'coadmin_perms'> | null | undefined,
+  perm: string
+): boolean {
+  return hasCoAdminPerm(row, perm);
+}
+
+function rowRole(row: Pick<UserRow, 'username' | 'auth_provider' | 'role'> | null | undefined): 'admin' | 'coadmin' | 'player' {
+  if (isStrictAdminRow(row)) return 'admin';
+  if (isCoAdminRow(row)) return 'coadmin';
+  return 'player';
 }
 const GOOGLE_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
 const AUTH_MAX_ATTEMPTS = 8;
@@ -280,6 +350,35 @@ const REGISTER_ATTEMPTS_PER_IP = 20;
 const REGISTER_WINDOW_MS = 15 * 60_000;
 
 let cachedGoogleJwks: { keys: GoogleJwk[]; expiresAt: number } | null = null;
+
+const VALID_LAST_ACTIVITY_KINDS = new Set([
+  'menu', 'practice', 'ai', 'room_wait', 'room_play', 'ranked', 'spectate', 'hall_walk', 'hall_play',
+]);
+
+function parseLastActivityJson(raw: string | null | undefined): UserPresenceActivity | null {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const obj = JSON.parse(raw) as Record<string, unknown>;
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    const kind = String(obj.kind || '').trim();
+    if (!VALID_LAST_ACTIVITY_KINDS.has(kind)) return null;
+    const out: UserPresenceActivity = {
+      kind: kind as UserPresenceActivity['kind'],
+      since: Number.isFinite(Number(obj.since)) ? Math.floor(Number(obj.since)) : 0,
+    };
+    if (typeof obj.detail === 'string' && obj.detail) out.detail = obj.detail.slice(0, 64);
+    if (typeof obj.lastAction === 'string' && obj.lastAction) out.lastAction = obj.lastAction.slice(0, 64);
+    if (typeof obj.roomCode === 'string' && obj.roomCode) out.roomCode = obj.roomCode.slice(0, 10).toUpperCase();
+    if (typeof obj.hallId === 'string' && obj.hallId) out.hallId = obj.hallId.slice(0, 20).toLowerCase();
+    if (typeof obj.gameMode === 'string' && obj.gameMode) out.gameMode = obj.gameMode.slice(0, 16).toLowerCase();
+    if (obj.tableIndex !== undefined && obj.tableIndex !== null && Number.isInteger(Number(obj.tableIndex))) {
+      out.tableIndex = Math.max(0, Math.min(9, Math.trunc(Number(obj.tableIndex))));
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
 
 function sanitizeDisplayName(raw: unknown, fallback = 'Cơ thủ'): string {
   return sharedSanitizeDisplayName(raw, fallback);
@@ -617,16 +716,7 @@ function rowToDTO(row: UserRow): UserProfileDTO {
       : row.auth_provider === 'local'
       ? 'local'
       : 'guest';
-  const selectedChampion = sanitizeChampion(row.selected_champion, 'braum');
-  const unlocked = sanitizeUnlockedChampions(row.unlocked_champions, selectedChampion) as ValidChampionId[];
-  const selectedCue = sanitizeCue(row.selected_cue, 'classic') as ValidCueId;
-  const unlockedCues = sanitizeUnlockedCues(
-    row.unlocked_cues,
-    selectedCue,
-    sanitizeRankPoints(row.rank_points)
-  ) as ValidCueId[];
-  const selectedCloth = sanitizeCloth(row.selected_cloth, 'navy') as ValidClothId;
-  const unlockedCloths = sanitizeUnlockedCloths(row.unlocked_cloths, selectedCloth) as ValidClothId[];
+  const {selectedChampion,selectedCue,selectedCloth,unlockedChampions:unlocked,unlockedCues,unlockedCloths,itemExpiries}=inventory(row);
   const rp = sanitizeRankPoints(row.rank_points);
   const peakRp = Math.max(rp, sanitizeRankPoints(row.peak_rank_points));
   const modeStats = normalizeModeStats(row.mode_stats) as ModeStatsDTO;
@@ -652,14 +742,26 @@ function rowToDTO(row: UserRow): UserProfileDTO {
     rankLosses: Math.max(0, Number(row.rank_losses) || 0),
     modeStats,
     recentMatches,
+    itemExpiries,
     unlockedChampions: unlocked,
     unlockedCues,
     unlockedCloths,
     discordRewardClaimed: Number(row.discord_reward_claimed_at) > 0,
+    referralRewardClaimed: Number(row.referral_reward_claimed_at) > 0,
+    referralCount: Math.max(0, Math.floor(Number(row.referral_count) || 0)),
+    role: rowRole(row),
     isAdmin: isStrictAdminRow(row),
+    isCoAdmin: isCoAdminRow(row),
+    coAdminPerms: isStrictAdminRow(row)
+      ? COADMIN_PERM_KEYS.reduce<Record<string, boolean>>((acc, k) => { acc[k] = true; return acc; }, {})
+      : isCoAdminRow(row)
+      ? (normalizeCoAdminPerms(row.coadmin_perms) as Record<string, boolean>)
+      : {},
+    isVerified: Number(row.is_verified) === 1,
     isBanned: Number(row.is_banned) === 1,
     banReason: String(row.ban_reason || ''),
     lastSeenAt: Number(row.last_seen_at) || Number(row.updated_at) || Number(row.created_at) || 0,
+    lastActivity: parseLastActivityJson(row.last_activity),
     createdAt: Number(row.created_at) || Date.now(),
     updatedAt: Number(row.updated_at) || Date.now(),
   };
@@ -687,10 +789,12 @@ export class ProfileAuthStore {
   private activeAllowedOrigins = '';
   private cachedShopCatalog: WorkerShopCatalog | null = null;
   private cachedDiscordEnabled: boolean | null = null;
+  private cachedHallPolicy: WorkerHallAdminPolicy | null = null;
   private loginFailures = new Map<string, { count: number; resetAt: number }>();
   private leaderboardCache: {
     rankEntries: Array<Record<string, unknown>>;
     winsEntries: Array<Record<string, unknown>>;
+    highRunEntries: Array<Record<string, unknown>>;
     expiresAt: number;
   } | null = null;
 
@@ -753,6 +857,35 @@ export class ProfileAuthStore {
       next ? '1' : '0'
     );
     return next;
+  }
+
+  getHallAdminPolicy(): WorkerHallAdminPolicy {
+    if (this.cachedHallPolicy) return this.cachedHallPolicy;
+    try {
+      const rows = this.sql
+        .exec<{ v: string }>('SELECT v FROM auth_meta WHERE k = ? LIMIT 1', 'hall_admin_policy')
+        .toArray();
+      if (rows.length > 0 && rows[0].v) {
+        this.cachedHallPolicy = normalizeHallPolicy(JSON.parse(rows[0].v)) as unknown as WorkerHallAdminPolicy;
+        return this.cachedHallPolicy;
+      }
+    } catch {
+      // default policy
+    }
+    this.cachedHallPolicy = createDefaultHallPolicy() as unknown as WorkerHallAdminPolicy;
+    return this.cachedHallPolicy;
+  }
+
+  saveHallAdminPolicy(raw: unknown): WorkerHallAdminPolicy {
+    const normalized = normalizeHallPolicy(raw) as unknown as WorkerHallAdminPolicy;
+    normalized.updatedAt = Date.now();
+    this.cachedHallPolicy = normalized;
+    this.sql.exec(
+      'INSERT OR REPLACE INTO auth_meta (k, v) VALUES (?, ?)',
+      'hall_admin_policy',
+      JSON.stringify(normalized)
+    );
+    return normalized;
   }
 
   private initSchema() {
@@ -821,6 +954,7 @@ export class ProfileAuthStore {
     if (!cols.has('rank_losses')) {
       this.sql.exec('ALTER TABLE users ADD COLUMN rank_losses INTEGER NOT NULL DEFAULT 0');
     }
+    if (!cols.has('item_expiries')) this.sql.exec("ALTER TABLE users ADD COLUMN item_expiries TEXT NOT NULL DEFAULT '{}'");
     if (!cols.has('unlocked_champions')) {
       this.sql.exec(
         `ALTER TABLE users ADD COLUMN unlocked_champions TEXT NOT NULL DEFAULT '["braum","ekko"]'`
@@ -866,6 +1000,15 @@ export class ProfileAuthStore {
     if (!cols.has('discord_reward_claimed_at')) {
       this.sql.exec('ALTER TABLE users ADD COLUMN discord_reward_claimed_at INTEGER NOT NULL DEFAULT 0');
     }
+    if (!cols.has('referral_reward_claimed_at')) {
+      this.sql.exec('ALTER TABLE users ADD COLUMN referral_reward_claimed_at INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cols.has('referred_by')) {
+      this.sql.exec("ALTER TABLE users ADD COLUMN referred_by TEXT NOT NULL DEFAULT ''");
+    }
+    if (!cols.has('referral_count')) {
+      this.sql.exec('ALTER TABLE users ADD COLUMN referral_count INTEGER NOT NULL DEFAULT 0');
+    }
     if (!cols.has('bio')) {
       this.sql.exec("ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT ''");
     }
@@ -877,6 +1020,53 @@ export class ProfileAuthStore {
     }
     if (!cols.has('recent_matches')) {
       this.sql.exec("ALTER TABLE users ADD COLUMN recent_matches TEXT NOT NULL DEFAULT ''");
+    }
+    if (!cols.has('role')) {
+      this.sql.exec("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'player'");
+    }
+    if (!cols.has('coadmin_perms')) {
+      this.sql.exec("ALTER TABLE users ADD COLUMN coadmin_perms TEXT NOT NULL DEFAULT ''");
+    }
+    if (!cols.has('is_verified')) {
+      this.sql.exec('ALTER TABLE users ADD COLUMN is_verified INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cols.has('display_name_norm')) {
+      this.sql.exec("ALTER TABLE users ADD COLUMN display_name_norm TEXT NOT NULL DEFAULT ''");
+    }
+    if (!cols.has('last_activity')) {
+      this.sql.exec("ALTER TABLE users ADD COLUMN last_activity TEXT NOT NULL DEFAULT ''");
+    }
+    // Backfill normalized display names for existing non-guest rows
+    const missingNormRows = this.sql
+      .exec<{ id: string; display_name: string }>(
+        "SELECT id, display_name FROM users WHERE display_name_norm = '' OR display_name_norm IS NULL"
+      )
+      .toArray();
+    for (const r of missingNormRows) {
+      this.sql.exec(
+        'UPDATE users SET display_name_norm = ? WHERE id = ?',
+        normalizeDisplayNameKey(r.display_name || 'Cơ thủ'),
+        r.id
+      );
+    }
+    // One-time idempotent role seed pinned to existing user IDs (never auto-promotes future signups)
+    const seeded = this.sql
+      .exec<{ v: string }>("SELECT v FROM auth_meta WHERE k = 'coadmin_seed_v1' LIMIT 1")
+      .toArray()[0];
+    if (!seeded) {
+      this.sql.exec(
+        "UPDATE users SET role = 'admin' WHERE auth_provider != 'guest' AND LOWER(username) = ?",
+        SOLE_ADMIN_USERNAME
+      );
+      const defPermsJson = JSON.stringify(DEFAULT_COADMIN_PERMS);
+      for (const uname of COADMIN_SEED_USERNAMES) {
+        this.sql.exec(
+          "UPDATE users SET role = 'coadmin', coadmin_perms = ? WHERE auth_provider != 'guest' AND LOWER(username) = ? AND role != 'admin'",
+          defPermsJson,
+          uname
+        );
+      }
+      this.sql.exec("INSERT OR REPLACE INTO auth_meta (k, v) VALUES ('coadmin_seed_v1', '1')");
     }
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS friendships (
@@ -1035,6 +1225,41 @@ export class ProfileAuthStore {
     this.leaderboardCache = null;
   }
 
+  getUserBrief(userId: string): { displayName: string; username: string } | null {
+    if (!userId) return null;
+    try {
+      const row = this.sql
+        .exec<{ display_name: string; username: string | null }>(
+          'SELECT display_name, username FROM users WHERE id = ? LIMIT 1',
+          userId
+        )
+        .toArray()[0];
+      if (!row) return null;
+      return {
+        displayName: String(row.display_name || 'Cơ thủ'),
+        username: String(row.username || ''),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  persistLastActivity(userId: string, activity: UserPresenceActivity | null): void {
+    if (!userId) return;
+    try {
+      const now = Date.now();
+      const raw = activity ? JSON.stringify(activity).slice(0, 320) : '';
+      this.sql.exec(
+        'UPDATE users SET last_activity = ?, last_seen_at = ? WHERE id = ?',
+        raw,
+        now,
+        userId
+      );
+    } catch {
+      // ignore storage errors on disconnect cleanup
+    }
+  }
+
   getUserSummaryForQueue(userId: string): {
     id: string;
     displayName: string;
@@ -1042,7 +1267,10 @@ export class ProfileAuthStore {
     selectedCue: ValidCueId;
     rankPoints: number;
     coins: number;
+    role: 'admin' | 'coadmin' | 'player';
     isAdmin: boolean;
+    isCoAdmin: boolean;
+    isVerified: boolean;
   } | null {
     const row = this.getUserById(userId);
     if (!row || row.auth_provider === 'guest' || Number(row.is_banned) === 1) return null;
@@ -1054,7 +1282,10 @@ export class ProfileAuthStore {
       selectedCue: dto.selectedCue,
       rankPoints: dto.rankPoints,
       coins: dto.coins,
+      role: dto.role,
       isAdmin: dto.isAdmin,
+      isCoAdmin: dto.isCoAdmin,
+      isVerified: dto.isVerified,
     };
   }
 
@@ -1322,7 +1553,7 @@ export class ProfileAuthStore {
             )
           : String(row.recent_matches || '');
         const nextUnlockedCuesJson = JSON.stringify(
-          sanitizeUnlockedCues(row.unlocked_cues, sanitizeCue(row.selected_cue, 'classic'), newRp)
+          permanent(row,'cue',newRp)
         );
         this.sql.exec(
           `UPDATE users
@@ -1370,10 +1601,12 @@ export class ProfileAuthStore {
     matchKey: string;
     gameMode?: string;
     durationMs?: number;
+    shotCount?: number;
     outcomes: Array<{
       userId: string;
       seat: number;
       won: boolean;
+      forfeit?: boolean;
       highRun?: number;
     }>;
   }): {
@@ -1393,7 +1626,8 @@ export class ProfileAuthStore {
       .replace(/[^A-Za-z0-9_:-]/g, '')
       .slice(0, 56);
     if (!rawKey) return { ok: false, results: [] };
-    if (typeof params.durationMs === 'number' && params.durationMs < 10_000) {
+    const validShots = Math.max(0, Math.floor(Number(params.shotCount) || 0));
+    if (typeof params.durationMs === 'number' && params.durationMs < 8_000 && validShots < 3) {
       return { ok: false, results: [] };
     }
     const cleanKey = `casual:${rawKey}`.slice(0, 64);
@@ -1406,7 +1640,7 @@ export class ProfileAuthStore {
     }
 
     const seenIds = new Set<string>();
-    const validOutcomes: Array<{ row: UserRow; seat: number; won: boolean; highRun: number }> = [];
+    const validOutcomes: Array<{ row: UserRow; seat: number; won: boolean; forfeit: boolean; highRun: number }> = [];
     for (const o of params.outcomes || []) {
       const uid = String(o.userId || '').trim();
       if (!uid || seenIds.has(uid)) continue;
@@ -1417,6 +1651,7 @@ export class ProfileAuthStore {
         row,
         seat: Number(o.seat) || 0,
         won: Boolean(o.won),
+        forfeit: Boolean(o.forfeit),
         highRun: Math.max(0, Math.min(150, Math.floor(Number(o.highRun) || 0))),
       });
     }
@@ -1425,7 +1660,7 @@ export class ProfileAuthStore {
     const now = Date.now();
     this.sql.exec('INSERT INTO rank_settlements (match_key, settled_at) VALUES (?, ?)', cleanKey, now);
 
-    // Anti-win-trade damping for casual matches: max 3 counted wins/coins per pair in 4h
+    // Anti-win-trade damping for casual matches: max CASUAL_PAIR_MAX_REWARDS (10) counted matches per pair in 4h
     const winners = validOutcomes.filter((o) => o.won);
     const losers = validOutcomes.filter((o) => !o.won);
     let pairCapped = false;
@@ -1440,7 +1675,7 @@ export class ProfileAuthStore {
               now - RANK_PAIR_WINDOW_MS
             )
             .toArray()[0];
-          if ((Number(cntRow?.cnt) || 0) >= 3) {
+          if ((Number(cntRow?.cnt) || 0) >= CASUAL_PAIR_MAX_REWARDS) {
             pairCapped = true;
             break;
           }
@@ -1472,7 +1707,13 @@ export class ProfileAuthStore {
     for (const o of validOutcomes) {
       const row = o.row;
       const oldCoins = row.coins === null || row.coins === undefined ? INITIAL_COINS : sanitizeCoins(row.coins);
-      const coinsDelta = pairCapped ? 0 : o.won ? COIN_REWARDS.online.win : COIN_REWARDS.online.loss;
+      const coinsDelta = pairCapped
+        ? 0
+        : o.forfeit
+        ? COIN_REWARDS.online.forfeit
+        : o.won
+        ? COIN_REWARDS.online.win
+        : COIN_REWARDS.online.loss;
       const newCoins = sanitizeCoins(oldCoins + coinsDelta);
 
       if (!pairCapped) {
@@ -1868,6 +2109,19 @@ export class ProfileAuthStore {
     );
   }
 
+  private grantReward(user:UserRow, amount:number, type:string, id:string) {
+    const now=Date.now();
+    const current=this.getUserById(user.id) ?? user;
+    const coinsAdded=Math.min(5000000,Math.max(0,Math.floor(amount || 0)));
+    const coins=sanitizeCoins((current.coins ?? INITIAL_COINS)+coinsAdded);
+    const {patch,granted}=grantItems(current,type,id,now);
+    this.sql.exec(`UPDATE users SET coins=?, unlocked_champions=?, unlocked_cues=?, unlocked_cloths=?,
+        item_expiries=?, last_seen_at=?, updated_at=? WHERE id=?`,
+        coins,JSON.stringify(patch.unlockedChampions),JSON.stringify(patch.unlockedCues),
+        JSON.stringify(patch.unlockedCloths),JSON.stringify(patch.itemExpiries),now,now,current.id);
+    return {nextUser:this.getUserById(current.id)!,coinsAdded,granted};
+  }
+
   private authJsonResponse(
     request: Request,
     payload: Record<string, unknown>,
@@ -1879,13 +2133,15 @@ export class ProfileAuthStore {
     const origin = request.headers.get('Origin') || '';
     const effectiveExtra = extraAllowedOrigins || this.activeAllowedOrigins;
     const allowedOrigin = origin && isAllowedHttpOrigin(origin, reqUrl.origin, effectiveExtra);
+    const forwardedProto = (request.headers.get('x-forwarded-proto') || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const isHttps = reqUrl.protocol === 'https:' || forwardedProto === 'https';
     const headers = new Headers({
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-      'X-Frame-Options': 'DENY',
-      'Referrer-Policy': 'strict-origin-when-cross-origin',
-      'Permissions-Policy': 'camera=(), geolocation=(), payment=(), usb=()',
+      ...buildSecurityHeaders({ host: reqUrl.host, isHttps }),
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, Authorization',
       Vary: 'Origin',
@@ -1895,8 +2151,7 @@ export class ProfileAuthStore {
       headers.set('Access-Control-Allow-Credentials', 'true');
     }
     if (setSessionToken !== undefined) {
-      const isSecure = reqUrl.protocol === 'https:';
-      headers.set('Set-Cookie', buildSessionSetCookie(setSessionToken, isSecure));
+      headers.set('Set-Cookie', buildSessionSetCookie(setSessionToken, isHttps));
     }
     return new Response(status === 204 ? null : JSON.stringify(payload), { status, headers });
   }
@@ -1967,6 +2222,8 @@ export class ProfileAuthStore {
       pathname === '/api/admin/overview' ||
       pathname === '/api/admin/shop' ||
       pathname === '/api/admin/discord' ||
+      pathname === '/api/admin/halls' ||
+      pathname === '/api/admin/halls/action' ||
       pathname.startsWith('/api/admin/mail/') ||
       pathname === '/api/admin/giftcodes' ||
       pathname.startsWith('/api/admin/giftcodes/') ||
@@ -1989,6 +2246,7 @@ export class ProfileAuthStore {
       allowedOrigins?: string;
       registerRateLimit?: number;
       getOnlineSnapshot?: () => OnlinePresenceSnapshot;
+      getActivityLogs?: () => ActivityLogEntry[];
       getActiveRooms?: () => unknown[];
       resolveUserLiveStatus?: (uid: string) => PublicLiveStatusDTO;
       onFriendEvent?: (ev: {
@@ -2003,6 +2261,9 @@ export class ProfileAuthStore {
       forceCloseRoom?: (code: string, reason?: string) => Promise<{ ok: boolean; code: string }>;
       sweepStaleRooms?: () => Promise<{ checked: number; removed: number; remaining: number }>;
       onShopCatalogUpdated?: (catalog: unknown) => void;
+      getHallAdminDetails?: () => Promise<unknown[]>;
+      onHallPolicyUpdated?: (policy: WorkerHallAdminPolicy) => Promise<void> | void;
+      onHallAdminAction?: (body: Record<string, unknown>) => Promise<Record<string, unknown>>;
       discordWebhookUrl?: string;
     }
   ): Promise<Response> {
@@ -2062,6 +2323,8 @@ export class ProfileAuthStore {
       pathname === '/api/admin/overview' ||
       pathname === '/api/admin/shop' ||
       pathname === '/api/admin/discord' ||
+      pathname === '/api/admin/halls' ||
+      pathname === '/api/admin/halls/action' ||
       pathname === '/api/admin/purge-suspects' ||
       pathname === '/api/admin/ips/ban' ||
       pathname.startsWith('/api/admin/ips/') ||
@@ -2073,12 +2336,42 @@ export class ProfileAuthStore {
       if (!caller || caller.auth_provider === 'guest') {
         return this.authJsonResponse(request, { ok: false, error: 'Chưa đăng nhập.' }, 401);
       }
-      if (!isStrictAdminRow(caller)) {
+      const callerIsAdmin = isStrictAdminRow(caller);
+      const callerIsCoAdmin = isCoAdminRow(caller);
+      const callerPerms: Record<string, boolean> = callerIsAdmin
+        ? COADMIN_PERM_KEYS.reduce<Record<string, boolean>>((acc, k) => { acc[k] = true; return acc; }, {})
+        : callerIsCoAdmin
+        ? (normalizeCoAdminPerms(caller.coadmin_perms) as Record<string, boolean>)
+        : {};
+      if (!callerIsAdmin && !callerIsCoAdmin) {
         return this.authJsonResponse(
           request,
-          { ok: false, error: 'Chỉ quản trị viên Cần Thơ (@sang_107) mới có quyền truy cập.' },
+          { ok: false, error: 'Chỉ quản trị viên hoặc đồng quản trị mới có quyền truy cập.' },
           403
         );
+      }
+
+      const isVerifyRoute = /^\/api\/admin\/users\/[A-Za-z0-9_-]+\/verify$/.test(pathname);
+      const isRoleRoute = /^\/api\/admin\/users\/[A-Za-z0-9_-]+\/role$/.test(pathname);
+      const isReadOverview = pathname === '/api/admin/overview' && request.method === 'GET';
+      const isReadHalls = pathname === '/api/admin/halls' && request.method === 'GET';
+      const isCloseRoom =
+        (pathname === '/api/admin/rooms/sweep' && request.method === 'POST') ||
+        (/^\/api\/admin\/rooms\/[A-Za-z0-9]+$/.test(pathname) && request.method === 'DELETE');
+
+      if (!callerIsAdmin) {
+        const allowCoAdmin =
+          (isReadOverview && (callerPerms.view_overview || callerPerms.view_users || callerPerms.view_rooms_halls || callerPerms.view_audit_logs)) ||
+          (isReadHalls && callerPerms.view_rooms_halls) ||
+          (isVerifyRoute && request.method === 'POST' && callerPerms.grant_verified) ||
+          (isCloseRoom && callerPerms.close_zombie_rooms);
+        if (!allowCoAdmin || isRoleRoute) {
+          return this.authJsonResponse(
+            request,
+            { ok: false, error: 'Bạn không có quyền thực hiện thao tác quản trị này.' },
+            403
+          );
+        }
       }
 
       if (pathname === '/api/admin/overview' && request.method === 'GET') {
@@ -2113,16 +2406,20 @@ export class ProfileAuthStore {
           if (online) onlineRegisteredUsers += 1;
           if (inMatch) inMatchRegisteredUsers += 1;
           const netTag = String(row.last_net_tag || '');
+          const showPii = callerIsAdmin;
           return {
             ...dto,
+            email: showPii ? dto.email : '',
             online,
             inMatch,
             tabs: live?.tabs ?? 0,
             connectedAt: live?.connectedAt ?? null,
-            networkTag: netTag,
-            subnetTag: String(row.last_subnet_tag || ''),
-            ipHint: String(row.last_ip_hint || ''),
-            sameNetUsers: netTag && netTag !== 'loopback' ? netCounts.get(netTag) || 1 : 0,
+            activity: live?.activity ?? null,
+            lastActivity: dto.lastActivity ?? null,
+            networkTag: showPii ? netTag : '',
+            subnetTag: showPii ? String(row.last_subnet_tag || '') : '',
+            ipHint: showPii ? String(row.last_ip_hint || '') : '',
+            sameNetUsers: showPii && netTag && netTag !== 'loopback' ? netCounts.get(netTag) || 1 : 0,
           };
         });
 
@@ -2171,12 +2468,18 @@ export class ProfileAuthStore {
             bannedNetworksCount: bannedNetworks.length,
             activeRooms: rooms.length,
           },
-          users,
-          rooms,
-          bannedNetworks,
-          auditLogs,
-          shopCatalog: this.getShopCatalog(),
-          discordWebhook: getDiscordWebhookStatus(opts.discordWebhookUrl, this.isDiscordWebhookEnabled()),
+          callerRole: rowRole(caller),
+          callerPerms,
+          users: callerIsAdmin || callerPerms.view_users || callerPerms.grant_verified ? users : [],
+          rooms: callerIsAdmin || callerPerms.view_rooms_halls ? rooms : [],
+          bannedNetworks: callerIsAdmin ? bannedNetworks : [],
+          auditLogs: callerIsAdmin || callerPerms.view_audit_logs ? auditLogs : [],
+          activityLogs: callerIsAdmin || callerPerms.view_overview || callerPerms.view_users ? (opts.getActivityLogs?.() ?? []) : [],
+          shopCatalog: callerIsAdmin ? this.getShopCatalog() : undefined,
+          hallPolicy: callerIsAdmin || callerPerms.view_rooms_halls ? this.getHallAdminPolicy() : undefined,
+          discordWebhook: callerIsAdmin
+            ? getDiscordWebhookStatus(opts.discordWebhookUrl, this.isDiscordWebhookEnabled())
+            : undefined,
           serverTime: Date.now(),
         });
       }
@@ -2210,6 +2513,61 @@ export class ProfileAuthStore {
           ok: true,
           shopCatalog: nextCatalog,
         });
+      }
+
+      if (pathname === '/api/admin/halls' && request.method === 'GET') {
+        const halls = (await opts.getHallAdminDetails?.()) ?? [];
+        return this.authJsonResponse(request, {
+          ok: true,
+          policy: this.getHallAdminPolicy(),
+          halls,
+          serverTime: Date.now(),
+        });
+      }
+
+      if (pathname === '/api/admin/halls' && request.method === 'PUT') {
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const nextPolicy = this.saveHallAdminPolicy(body.policy ?? body);
+        this.recordAuditLog(
+          caller.username || caller.id,
+          'update_halls_policy',
+          'halls',
+          `auto=${nextPolicy.autoScaleEnabled ? 'on' : 'off'}, threshold=${nextPolicy.unlockThresholdPct}%, max=${nextPolicy.maxPlayersPerHall}`
+        );
+        await opts.onHallPolicyUpdated?.(nextPolicy);
+        const halls = (await opts.getHallAdminDetails?.()) ?? [];
+        return this.authJsonResponse(request, {
+          ok: true,
+          policy: nextPolicy,
+          halls,
+          serverTime: Date.now(),
+        });
+      }
+
+      if (pathname === '/api/admin/halls/action' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const action = String(body.action || '').trim();
+        const hallId = String(body.hallId || '').trim();
+        const result = (await opts.onHallAdminAction?.(body)) ?? { ok: false, error: 'Hành động không hợp lệ.' };
+        if (result.ok) {
+          this.recordAuditLog(
+            caller.username || caller.id,
+            `hall_${action || 'action'}`,
+            hallId || 'all',
+            String(result.detail || action).slice(0, 180)
+          );
+        }
+        const halls = (await opts.getHallAdminDetails?.()) ?? [];
+        return this.authJsonResponse(
+          request,
+          {
+            ok: Boolean(result.ok),
+            ...result,
+            policy: this.getHallAdminPolicy(),
+            halls,
+          },
+          result.ok ? 200 : 400
+        );
       }
 
       if (pathname === '/api/admin/ips/ban' && request.method === 'POST') {
@@ -2377,7 +2735,7 @@ export class ProfileAuthStore {
         return this.authJsonResponse(request, { ok: result.ok, code: result.code });
       }
 
-      const userMatch = pathname.match(/^\/api\/admin\/users\/([A-Za-z0-9_-]+)(?:\/(kick))?$/);
+      const userMatch = pathname.match(/^\/api\/admin\/users\/([A-Za-z0-9_-]+)(?:\/(kick|verify|role))?$/);
       if (!userMatch) {
         return this.authJsonResponse(request, { ok: false, error: 'Đường dẫn quản trị không hợp lệ.' }, 404);
       }
@@ -2388,6 +2746,74 @@ export class ProfileAuthStore {
         return this.authJsonResponse(request, { ok: false, error: 'Không tìm thấy tài khoản.' }, 404);
       }
       const targetIsAdmin = isStrictAdminRow(target);
+
+      if (subAction === 'verify' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const nextVerified = body.verified ? 1 : 0;
+        const now = Date.now();
+        this.sql.exec(
+          'UPDATE users SET is_verified = ?, updated_at = ? WHERE id = ?',
+          nextVerified,
+          now,
+          target.id
+        );
+        this.invalidateLeaderboardCache();
+        this.recordAuditLog(
+          caller.username || caller.id,
+          nextVerified ? 'grant_verified' : 'revoke_verified',
+          target.id,
+          target.username || target.display_name
+        );
+        const updated: UserRow = { ...target, is_verified: nextVerified, updated_at: now };
+        return this.authJsonResponse(request, { ok: true, user: rowToDTO(updated) });
+      }
+
+      if (subAction === 'role' && request.method === 'POST') {
+        if (!callerIsAdmin) {
+          return this.authJsonResponse(request, { ok: false, error: 'Chỉ quản trị viên mới có quyền quản lý đồng quản trị.' }, 403);
+        }
+        if (targetIsAdmin) {
+          return this.authJsonResponse(request, { ok: false, error: 'Không thể thay đổi vai trò của quản trị viên.' }, 400);
+        }
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const nextRole = body.role === 'coadmin' ? 'coadmin' : 'player';
+        const nextPermsObj = nextRole === 'coadmin' ? normalizeCoAdminPerms(body.perms ?? target.coadmin_perms) : {};
+        const nextPermsJson = nextRole === 'coadmin' ? JSON.stringify(nextPermsObj) : '';
+        const shouldKick = Boolean(body.kick);
+        const nextTv = Math.max(1, Number(target.token_version) || 1) + (shouldKick ? 1 : 0);
+        const now = Date.now();
+        this.sql.exec(
+          'UPDATE users SET role = ?, coadmin_perms = ?, token_version = ?, updated_at = ? WHERE id = ?',
+          nextRole,
+          nextPermsJson,
+          nextTv,
+          now,
+          target.id
+        );
+        this.invalidateLeaderboardCache();
+        if (shouldKick) {
+          opts.disconnectUserSockets?.(
+            target.id,
+            nextRole === 'player'
+              ? 'Quyền đồng quản trị của bạn đã bị thu hồi.'
+              : 'Quyền truy cập của bạn đã được cập nhật. Vui lòng đăng nhập lại.'
+          );
+        }
+        this.recordAuditLog(
+          caller.username || caller.id,
+          nextRole === 'coadmin' ? 'set_coadmin' : shouldKick ? 'kick_coadmin' : 'revoke_coadmin',
+          target.id,
+          `${target.username || target.display_name} -> ${nextRole}`
+        );
+        const updated: UserRow = {
+          ...target,
+          role: nextRole,
+          coadmin_perms: nextPermsJson,
+          token_version: nextTv,
+          updated_at: now,
+        };
+        return this.authJsonResponse(request, { ok: true, user: rowToDTO(updated) });
+      }
 
       if (subAction === 'kick' && request.method === 'POST') {
         if (targetIsAdmin) {
@@ -2420,6 +2846,22 @@ export class ProfileAuthStore {
           return this.authJsonResponse(
             request,
             { ok: false, error: 'Tên hiển thị Cần Thơ chỉ dành riêng cho quản trị viên duy nhất.' },
+            409
+          );
+        }
+        const nextNameNorm = normalizeDisplayNameKey(nextName);
+        if (
+          this.sql
+            .exec<{ id: string }>(
+              "SELECT id FROM users WHERE auth_provider != 'guest' AND display_name_norm = ? AND id != ? LIMIT 1",
+              nextNameNorm,
+              target.id
+            )
+            .toArray()[0]
+        ) {
+          return this.authJsonResponse(
+            request,
+            { ok: false, error: 'Tên hiển thị đã có người sử dụng. Vui lòng chọn tên khác.' },
             409
           );
         }
@@ -2499,17 +2941,18 @@ export class ProfileAuthStore {
         const shouldBumpToken = (!wasBanned && nextBanned === 1) || (passwordChanged && !targetIsAdmin);
         const nextTv = Math.max(1, Number(target.token_version) || 1) + (shouldBumpToken ? 1 : 0);
         const nextUnlockedCuesJson = JSON.stringify(
-          sanitizeUnlockedCues(target.unlocked_cues, sanitizeCue(target.selected_cue, 'classic'), nextRankPoints)
+          permanent(target,'cue',nextRankPoints)
         );
         const now = Date.now();
 
         this.sql.exec(
           `UPDATE users
-              SET display_name = ?, selected_champion = ?, matches_played = ?, wins = ?, high_run = ?,
+              SET display_name = ?, display_name_norm = ?, selected_champion = ?, matches_played = ?, wins = ?, high_run = ?,
                   coins = ?, rank_points = ?, rank_wins = ?, rank_losses = ?, unlocked_cues = ?,
                   is_banned = ?, ban_reason = ?, password_hash = ?, token_version = ?, updated_at = ?
             WHERE id = ?`,
           nextName,
+          nextNameNorm,
           nextChamp,
           nextMatches,
           nextWins,
@@ -2804,6 +3247,21 @@ export class ProfileAuthStore {
           409
         );
       }
+      const displayNameNorm = normalizeDisplayNameKey(displayName);
+      if (
+        this.sql
+          .exec<{ id: string }>(
+            "SELECT id FROM users WHERE auth_provider != 'guest' AND display_name_norm = ? LIMIT 1",
+            displayNameNorm
+          )
+          .toArray()[0]
+      ) {
+        return this.authJsonResponse(
+          request,
+          { ok: false, error: 'Tên hiển thị đã có người sử dụng. Vui lòng chọn tên khác.' },
+          409
+        );
+      }
 
       const passwordHash = await hashPasswordPBKDF2(password);
       const selectedChampion = sanitizeChampion(body.selectedChampion, 'braum');
@@ -2820,7 +3278,7 @@ export class ProfileAuthStore {
       if (currentSessionUser && currentSessionUser.auth_provider === 'guest') {
         this.sql.exec(
           `UPDATE users
-             SET username = ?, password_hash = ?, email = ?, display_name = ?,
+             SET username = ?, password_hash = ?, email = ?, display_name = ?, display_name_norm = ?,
                  selected_champion = ?, auth_provider = 'local',
                  last_net_tag = ?, last_subnet_tag = ?, last_ip_hint = ?, last_seen_at = ?, updated_at = ?
            WHERE id = ?`,
@@ -2828,6 +3286,7 @@ export class ProfileAuthStore {
           passwordHash,
           email,
           displayName,
+          displayNameNorm,
           selectedChampion,
           net.netTag,
           net.subnetTag,
@@ -2862,17 +3321,18 @@ export class ProfileAuthStore {
         const id = `u_${randomHex(12)}`;
         this.sql.exec(
           `INSERT INTO users (
-            id, username, password_hash, google_sub, email, display_name, avatar_url,
+            id, username, password_hash, google_sub, email, display_name, display_name_norm, avatar_url,
             selected_champion, auth_provider, matches_played, wins, high_run,
             coins, rank_points, rank_wins, rank_losses, unlocked_champions, ai_reward_day, ai_reward_count,
             last_net_tag, last_subnet_tag, last_ip_hint,
             is_banned, ban_reason, token_version, last_seen_at, created_at, updated_at
-          ) VALUES (?, ?, ?, NULL, ?, ?, '', ?, 'local', 0, 0, 0, ?, 0, 0, 0, ?, '', 0, ?, ?, ?, 0, '', 1, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, NULL, ?, ?, ?, '', ?, 'local', 0, 0, 0, ?, 0, 0, 0, ?, '', 0, ?, ?, ?, 0, '', 1, ?, ?, ?)`,
           id,
           username,
           passwordHash,
           email,
           displayName,
+          displayNameNorm,
           selectedChampion,
           INITIAL_COINS,
           unlockedJson,
@@ -2883,6 +3343,36 @@ export class ProfileAuthStore {
           now,
           now
         );
+        let referredById = '';
+        const refUsername = normalizeUsername(body.referredBy);
+        if (refUsername && refUsername !== username) {
+          const refRow = this.sql
+            .exec('SELECT * FROM users WHERE LOWER(username) = ? LIMIT 1', refUsername)
+            .toArray()[0] as UserRow | undefined;
+          const sameNet =
+            !net.isLoopback &&
+            refRow &&
+            ((refRow.last_net_tag && refRow.last_net_tag === net.netTag) ||
+              (refRow.last_subnet_tag && refRow.last_subnet_tag === net.subnetTag));
+          if (
+            refRow &&
+            refRow.id !== id &&
+            Number(refRow.is_banned) !== 1 &&
+            Number(refRow.referral_reward_claimed_at) === 0 &&
+            !sameNet
+          ) {
+            referredById = refRow.id;
+            const nextRefCoins = sanitizeCoins((Number(refRow.coins) || 0) + 500);
+            this.sql.exec(
+              'UPDATE users SET coins = ?, referral_reward_claimed_at = ?, referral_count = COALESCE(referral_count, 0) + 1, updated_at = ? WHERE id = ? AND COALESCE(referral_reward_claimed_at, 0) = 0',
+              nextRefCoins,
+              now,
+              now,
+              refRow.id
+            );
+            this.sql.exec('UPDATE users SET referred_by = ? WHERE id = ?', refRow.id, id);
+          }
+        }
         finalUser = {
           id,
           username,
@@ -2890,6 +3380,10 @@ export class ProfileAuthStore {
           google_sub: null,
           email,
           display_name: displayName,
+          display_name_norm: displayNameNorm,
+          role: 'player',
+          coadmin_perms: '',
+          is_verified: 0,
           avatar_url: '',
           selected_champion: selectedChampion,
           auth_provider: 'local',
@@ -2900,6 +3394,7 @@ export class ProfileAuthStore {
           rank_points: 0,
           rank_wins: 0,
           rank_losses: 0,
+          item_expiries: '{}',
           unlocked_champions: unlockedJson,
           selected_cue: 'classic',
           unlocked_cues: JSON.stringify(FREE_CUES),
@@ -2917,11 +3412,15 @@ export class ProfileAuthStore {
           ban_reason: '',
           token_version: 1,
           discord_reward_claimed_at: 0,
+          referral_reward_claimed_at: 0,
+          referred_by: referredById,
+          referral_count: 0,
           bio: '',
           peak_rank_points: 0,
           mode_stats: null,
           recent_matches: null,
           last_seen_at: now,
+          last_activity: '',
           created_at: now,
           updated_at: now,
         };
@@ -3086,21 +3585,37 @@ export class ProfileAuthStore {
         body.displayName !== undefined
           ? sanitizeDisplayName(body.displayName, user.display_name)
           : user.display_name;
-      if (isReservedAdminDisplayName(nextName) && !this.isUsernameAllowedReservedAdminName(user.username)) {
+      if (isReservedAdminDisplayName(nextName) && !isStrictAdminRow(user)) {
         return this.authJsonResponse(
           request,
           { ok: false, error: 'Tên hiển thị Cần Thơ chỉ dành riêng cho quản trị viên duy nhất.' },
           409
         );
       }
-      const unlocked = sanitizeUnlockedChampions(
-        user.unlocked_champions,
-        sanitizeChampion(user.selected_champion)
-      );
+      const nextNameNorm = normalizeDisplayNameKey(nextName);
+      if (
+        body.displayName !== undefined &&
+        nextNameNorm !== normalizeDisplayNameKey(user.display_name || '') &&
+        this.sql
+          .exec<{ id: string }>(
+            "SELECT id FROM users WHERE auth_provider != 'guest' AND display_name_norm = ? AND id != ? LIMIT 1",
+            nextNameNorm,
+            user.id
+          )
+          .toArray()[0]
+      ) {
+        return this.authJsonResponse(
+          request,
+          { ok: false, error: 'Tên hiển thị đã có người sử dụng. Vui lòng chọn tên khác.' },
+          409
+        );
+      }
+      const gear=inventory(user);
+      const unlocked=gear.unlockedChampions;
       const requestedChamp =
         body.selectedChampion !== undefined
-          ? sanitizeChampion(body.selectedChampion, sanitizeChampion(user.selected_champion))
-          : sanitizeChampion(user.selected_champion);
+          ? sanitizeChampion(body.selectedChampion, gear.selectedChampion)
+          : gear.selectedChampion;
       if (!unlocked.includes(requestedChamp)) {
         return this.authJsonResponse(
           request,
@@ -3109,12 +3624,8 @@ export class ProfileAuthStore {
         );
       }
       const nextChamp = requestedChamp;
-      const curCue = sanitizeCue(user.selected_cue, 'classic');
-      const unlockedCues = sanitizeUnlockedCues(
-        user.unlocked_cues,
-        curCue,
-        sanitizeRankPoints(user.rank_points)
-      );
+      const curCue=gear.selectedCue;
+      const unlockedCues=gear.unlockedCues;
       const requestedCue =
         body.selectedCue !== undefined ? sanitizeCue(body.selectedCue, curCue) : curCue;
       if (!unlockedCues.includes(requestedCue)) {
@@ -3131,8 +3642,8 @@ export class ProfileAuthStore {
         );
       }
       const nextCue = requestedCue;
-      const curCloth = sanitizeCloth(user.selected_cloth, 'navy');
-      const unlockedCloths = sanitizeUnlockedCloths(user.unlocked_cloths, curCloth);
+      const curCloth=gear.selectedCloth;
+      const unlockedCloths=gear.unlockedCloths;
       const requestedCloth =
         body.selectedCloth !== undefined ? sanitizeCloth(body.selectedCloth, curCloth) : curCloth;
       if (!unlockedCloths.includes(requestedCloth)) {
@@ -3147,8 +3658,9 @@ export class ProfileAuthStore {
       const now = Date.now();
 
       this.sql.exec(
-        'UPDATE users SET display_name = ?, bio = ?, selected_champion = ?, selected_cue = ?, selected_cloth = ?, last_seen_at = ?, updated_at = ? WHERE id = ?',
+        'UPDATE users SET display_name = ?, display_name_norm = ?, bio = ?, selected_champion = ?, selected_cue = ?, selected_cloth = ?, last_seen_at = ?, updated_at = ? WHERE id = ?',
         nextName,
+        nextNameNorm,
         nextBio,
         nextChamp,
         nextCue,
@@ -3214,6 +3726,8 @@ export class ProfileAuthStore {
           selectedCue: dto.selectedCue,
           selectedCloth: dto.selectedCloth,
           isAdmin: dto.isAdmin,
+          isCoAdmin: dto.isCoAdmin,
+          isVerified: dto.isVerified,
           rankPoints: dto.rankPoints,
           peakRankPoints: dto.peakRankPoints,
           rankWins: dto.rankWins,
@@ -3268,6 +3782,8 @@ export class ProfileAuthStore {
           selectedCue: dto.selectedCue,
           rankPoints: dto.rankPoints,
           isAdmin: dto.isAdmin,
+          isCoAdmin: dto.isCoAdmin,
+          isVerified: dto.isVerified,
           relation,
           live,
           lastSeenAt: dto.lastSeenAt,
@@ -3392,6 +3908,8 @@ export class ProfileAuthStore {
             selectedChampion: dto.selectedChampion,
             rankPoints: dto.rankPoints,
             isAdmin: dto.isAdmin,
+            isCoAdmin: dto.isCoAdmin,
+            isVerified: dto.isVerified,
             relation: rel,
             live: rel === 'friends' ? opts.resolveUserLiveStatus?.(dto.id) ?? { state: 'offline' } : { state: 'offline' },
           };
@@ -3565,7 +4083,8 @@ export class ProfileAuthStore {
     // 4b. GET /api/leaderboard — cached Top 50 for both Ranked RP & Overall Wins (zero username/email PII)
     if (pathname === '/api/leaderboard' && request.method === 'GET') {
       const now = Date.now();
-      const requestedTab = url.searchParams.get('mode') === 'wins' ? 'wins' : 'rank';
+      const modeParam = url.searchParams.get('mode');
+      const requestedTab = modeParam === 'wins' ? 'wins' : modeParam === 'highrun' ? 'highrun' : 'rank';
       const toPublicLbEntry = (dto: UserProfileDTO, rank: number) => ({
         rank,
         id: dto.id,
@@ -3578,6 +4097,8 @@ export class ProfileAuthStore {
         wins: dto.wins,
         highRun: dto.highRun,
         isAdmin: dto.isAdmin,
+        isCoAdmin: dto.isCoAdmin,
+        isVerified: dto.isVerified,
       });
 
       if (!this.leaderboardCache || this.leaderboardCache.expiresAt <= now) {
@@ -3609,9 +4130,21 @@ export class ProfileAuthStore {
               LIMIT 50`
           )
           .toArray();
+        const highRunRows = this.sql
+          .exec<UserRow>(
+            `SELECT * FROM users
+              WHERE auth_provider != 'guest' AND COALESCE(is_banned, 0) = 0
+              ORDER BY COALESCE(high_run, 0) DESC,
+                       wins DESC,
+                       matches_played DESC,
+                       updated_at DESC
+              LIMIT 50`
+          )
+          .toArray();
         this.leaderboardCache = {
           rankEntries: rankRows.map((r, idx) => toPublicLbEntry(rowToDTO(r), idx + 1)),
           winsEntries: winsRows.map((r, idx) => toPublicLbEntry(rowToDTO(r), idx + 1)),
+          highRunEntries: highRunRows.map((r, idx) => toPublicLbEntry(rowToDTO(r), idx + 1)),
           expiresAt: now + 35_000,
         };
       }
@@ -3619,6 +4152,7 @@ export class ProfileAuthStore {
       const meUser = await this.resolveAuthenticatedUser(request, secret);
       let rankMe: Record<string, unknown> | null = null;
       let winsMe: Record<string, unknown> | null = null;
+      let highRunMe: Record<string, unknown> | null = null;
       if (meUser && meUser.auth_provider !== 'guest') {
         const meDto = rowToDTO(meUser);
         const cachedRankMe = this.leaderboardCache.rankEntries.find((e) => e.id === meUser.id);
@@ -3664,13 +4198,38 @@ export class ProfileAuthStore {
             .toArray()[0];
           winsMe = toPublicLbEntry(meDto, (Number(higherWins?.cnt) || 0) + 1);
         }
+
+        const cachedHighRunMe = this.leaderboardCache.highRunEntries.find((e) => e.id === meUser.id);
+        if (cachedHighRunMe) {
+          highRunMe = cachedHighRunMe;
+        } else {
+          const higherRun = this.sql
+            .exec<{ cnt: number }>(
+              `SELECT COUNT(*) AS cnt FROM users
+                WHERE auth_provider != 'guest' AND COALESCE(is_banned, 0) = 0
+                  AND (COALESCE(high_run, 0) > ?
+                       OR (COALESCE(high_run, 0) = ? AND wins > ?)
+                       OR (COALESCE(high_run, 0) = ? AND wins = ? AND matches_played > ?))`,
+              meDto.highRun,
+              meDto.highRun,
+              meDto.wins,
+              meDto.highRun,
+              meDto.wins,
+              meDto.matchesPlayed
+            )
+            .toArray()[0];
+          highRunMe = toPublicLbEntry(meDto, (Number(higherRun?.cnt) || 0) + 1);
+        }
       }
 
       const activeEntries =
         requestedTab === 'wins'
           ? this.leaderboardCache.winsEntries
+          : requestedTab === 'highrun'
+          ? this.leaderboardCache.highRunEntries
           : this.leaderboardCache.rankEntries;
-      const activeMe = requestedTab === 'wins' ? winsMe : rankMe;
+      const activeMe =
+        requestedTab === 'wins' ? winsMe : requestedTab === 'highrun' ? highRunMe : rankMe;
 
       return this.authJsonResponse(request, {
         ok: true,
@@ -3681,6 +4240,8 @@ export class ProfileAuthStore {
         rankMe,
         winsEntries: this.leaderboardCache.winsEntries,
         winsMe,
+        highRunEntries: this.leaderboardCache.highRunEntries,
+        highRunMe,
         cachedAt: now,
       });
     }
@@ -3708,11 +4269,9 @@ export class ProfileAuthStore {
           return this.authJsonResponse(request, { ok: false, error: 'Mẫu nỉ bàn không hợp lệ.' }, 400);
         }
         const clothId = rawClothId as ValidClothId;
-        const price = catalog.cloths[clothId]?.finalPrice ?? CLOTH_PRICES[clothId as keyof typeof CLOTH_PRICES];
-        const unlockedCloths = sanitizeUnlockedCloths(
-          user.unlocked_cloths,
-          sanitizeCloth(user.selected_cloth, 'navy')
-        );
+        const rawPrice = catalog.cloths[clothId]?.finalPrice ?? CLOTH_PRICES[clothId as keyof typeof CLOTH_PRICES];
+        const price = hasPermRow(user, 'free_shop') ? 0 : rawPrice;
+        const unlockedCloths = permanent(user,'cloth');
         if (unlockedCloths.includes(clothId)) {
           return this.authJsonResponse(request, { ok: false, error: 'Bạn đã sở hữu mẫu nỉ bàn này rồi.' }, 400);
         }
@@ -3781,12 +4340,9 @@ export class ProfileAuthStore {
             400
           );
         }
-        const price = catalog.cues[cueId]?.finalPrice ?? CUE_PRICES[cueId as keyof typeof CUE_PRICES];
-        const unlockedCues = sanitizeUnlockedCues(
-          user.unlocked_cues,
-          sanitizeCue(user.selected_cue, 'classic'),
-          sanitizeRankPoints(user.rank_points)
-        );
+        const rawPrice = catalog.cues[cueId]?.finalPrice ?? CUE_PRICES[cueId as keyof typeof CUE_PRICES];
+        const price = hasPermRow(user, 'free_shop') ? 0 : rawPrice;
+        const unlockedCues = permanent(user,'cue');
         if (unlockedCues.includes(cueId)) {
           return this.authJsonResponse(request, { ok: false, error: 'Bạn đã sở hữu cây cơ này rồi.' }, 400);
         }
@@ -3843,11 +4399,9 @@ export class ProfileAuthStore {
         return this.authJsonResponse(request, { ok: false, error: 'Nhân vật không hợp lệ.' }, 400);
       }
       const champId = rawId as ValidChampionId;
-      const price = catalog.champions[champId]?.finalPrice ?? CHAMPION_PRICES[champId as keyof typeof CHAMPION_PRICES];
-      const unlocked = sanitizeUnlockedChampions(
-        user.unlocked_champions,
-        sanitizeChampion(user.selected_champion)
-      );
+      const rawPrice = catalog.champions[champId]?.finalPrice ?? CHAMPION_PRICES[champId as keyof typeof CHAMPION_PRICES];
+      const price = hasPermRow(user, 'free_shop') ? 0 : rawPrice;
+      const unlocked = permanent(user,'champion');
       if (unlocked.includes(champId)) {
         return this.authJsonResponse(request, { ok: false, error: 'Bạn đã sở hữu nhân vật này rồi.' }, 400);
       }
@@ -4044,61 +4598,6 @@ export class ProfileAuthStore {
       const mailId = String(body.mailId || '').trim().slice(0, 80);
       const now = Date.now();
 
-      const applyRewardGrant = (
-        curUser: UserRow,
-        coinsDelta: number,
-        rType: string,
-        rItem: string
-      ): { nextUser: UserRow; coinsAdded: number; itemUnlocked: string } => {
-        let nextCoins =
-          curUser.coins === null || curUser.coins === undefined ? INITIAL_COINS : sanitizeCoins(curUser.coins);
-        const addC = Math.max(0, Math.min(5_000_000, Math.floor(coinsDelta || 0)));
-        nextCoins = sanitizeCoins(nextCoins + addC);
-        const ownedChamps = new Set(parseOwnedChampions(curUser.owned_champions_json));
-        const ownedCues = new Set(parseOwnedCues(curUser.owned_cues_json));
-        const ownedCloths = new Set(parseOwnedCloths(curUser.owned_cloths_json));
-        let itemUnlocked = '';
-        if (rType === 'champion' && VALID_CHAMPIONS.has(rItem as ValidChampionId) && !ownedChamps.has(rItem as ValidChampionId)) {
-          ownedChamps.add(rItem as ValidChampionId);
-          itemUnlocked = `champion:${rItem}`;
-        } else if (rType === 'cue' && VALID_CUES.has(rItem as ValidCueId) && !ownedCues.has(rItem as ValidCueId)) {
-          ownedCues.add(rItem as ValidCueId);
-          itemUnlocked = `cue:${rItem}`;
-        } else if (rType === 'cloth' && VALID_CLOTHS.has(rItem as ValidClothId) && !ownedCloths.has(rItem as ValidClothId)) {
-          ownedCloths.add(rItem as ValidClothId);
-          itemUnlocked = `cloth:${rItem}`;
-        }
-        const nextChampJson = JSON.stringify(Array.from(ownedChamps));
-        const nextCueJson = JSON.stringify(Array.from(ownedCues));
-        const nextClothJson = JSON.stringify(Array.from(ownedCloths));
-        this.sql.exec(
-          `UPDATE users
-              SET coins = ?, owned_champions_json = ?, owned_cues_json = ?, owned_cloths_json = ?,
-                  last_seen_at = ?, updated_at = ?
-            WHERE id = ?`,
-          nextCoins,
-          nextChampJson,
-          nextCueJson,
-          nextClothJson,
-          now,
-          now,
-          curUser.id
-        );
-        return {
-          nextUser: {
-            ...curUser,
-            coins: nextCoins,
-            owned_champions_json: nextChampJson,
-            owned_cues_json: nextCueJson,
-            owned_cloths_json: nextClothJson,
-            last_seen_at: now,
-            updated_at: now,
-          },
-          coinsAdded: addC,
-          itemUnlocked,
-        };
-      };
-
       let updatedUser = user;
       let totalCoinsAdded = 0;
       const unlockedItems: string[] = [];
@@ -4147,7 +4646,7 @@ export class ProfileAuthStore {
             now
           );
           if (claimRes.rowsWritten > 0) {
-            const g = applyRewardGrant(
+            const g = this.grantReward(
               updatedUser,
               Number(mRow.reward_coins) || 0,
               String(mRow.reward_type || ''),
@@ -4155,7 +4654,7 @@ export class ProfileAuthStore {
             );
             updatedUser = g.nextUser;
             totalCoinsAdded += g.coinsAdded;
-            if (g.itemUnlocked) unlockedItems.push(g.itemUnlocked);
+            unlockedItems.push(...g.granted);
           }
         }
       } else if (action === 'claim_all') {
@@ -4190,7 +4689,7 @@ export class ProfileAuthStore {
             now
           );
           if (claimRes.rowsWritten > 0) {
-            const g = applyRewardGrant(
+            const g = this.grantReward(
               updatedUser,
               Number(mRow.reward_coins) || 0,
               String(mRow.reward_type || ''),
@@ -4198,7 +4697,7 @@ export class ProfileAuthStore {
             );
             updatedUser = g.nextUser;
             totalCoinsAdded += g.coinsAdded;
-            if (g.itemUnlocked) unlockedItems.push(g.itemUnlocked);
+            unlockedItems.push(...g.granted);
           }
         }
       } else if (action === 'delete' && mailId) {
@@ -4324,48 +4823,8 @@ export class ProfileAuthStore {
       const rewardCoins = Math.max(0, Math.min(5_000_000, Math.floor(Number(gc.reward_coins) || 0)));
       const rewardType = String(gc.reward_type || '');
       const rewardItemId = String(gc.reward_item_id || '');
-      const curCoins =
-        user.coins === null || user.coins === undefined ? INITIAL_COINS : sanitizeCoins(user.coins);
-      const nextCoins = sanitizeCoins(curCoins + rewardCoins);
-      const ownedChamps = new Set(parseOwnedChampions(user.owned_champions_json));
-      const ownedCues = new Set(parseOwnedCues(user.owned_cues_json));
-      const ownedCloths = new Set(parseOwnedCloths(user.owned_cloths_json));
-      let itemUnlocked = '';
-      if (rewardType === 'champion' && VALID_CHAMPIONS.has(rewardItemId as ValidChampionId) && !ownedChamps.has(rewardItemId as ValidChampionId)) {
-        ownedChamps.add(rewardItemId as ValidChampionId);
-        itemUnlocked = `champion:${rewardItemId}`;
-      } else if (rewardType === 'cue' && VALID_CUES.has(rewardItemId as ValidCueId) && !ownedCues.has(rewardItemId as ValidCueId)) {
-        ownedCues.add(rewardItemId as ValidCueId);
-        itemUnlocked = `cue:${rewardItemId}`;
-      } else if (rewardType === 'cloth' && VALID_CLOTHS.has(rewardItemId as ValidClothId) && !ownedCloths.has(rewardItemId as ValidClothId)) {
-        ownedCloths.add(rewardItemId as ValidClothId);
-        itemUnlocked = `cloth:${rewardItemId}`;
-      }
-      const nextChampJson = JSON.stringify(Array.from(ownedChamps));
-      const nextCueJson = JSON.stringify(Array.from(ownedCues));
-      const nextClothJson = JSON.stringify(Array.from(ownedCloths));
-      this.sql.exec(
-        `UPDATE users
-            SET coins = ?, owned_champions_json = ?, owned_cues_json = ?, owned_cloths_json = ?,
-                last_seen_at = ?, updated_at = ?
-          WHERE id = ?`,
-        nextCoins,
-        nextChampJson,
-        nextCueJson,
-        nextClothJson,
-        now,
-        now,
-        user.id
-      );
-      const updated: UserRow = {
-        ...user,
-        coins: nextCoins,
-        owned_champions_json: nextChampJson,
-        owned_cues_json: nextCueJson,
-        owned_cloths_json: nextClothJson,
-        last_seen_at: now,
-        updated_at: now,
-      };
+      const {nextUser:updated,granted}=this.grantReward(user,rewardCoins,rewardType,rewardItemId);
+      const itemUnlocked=granted.join(',');
       const token = await issueSessionToken(updated.id, secret, Number(updated.token_version) || 1);
       return this.authJsonResponse(
         request,
@@ -4393,10 +4852,9 @@ export class ProfileAuthStore {
       const title = String(body.title || '').trim().slice(0, 80);
       const msgBody = String(body.body || '').trim().slice(0, 600);
       const rewardCoins = Math.max(0, Math.min(5_000_000, Math.floor(Number(body.coins) || 0)));
-      const rewardType = ['champion', 'cue', 'cloth'].includes(String(body.rewardType || ''))
-        ? String(body.rewardType)
-        : '';
-      const rewardItemId = rewardType ? String(body.rewardItemId || '').trim().slice(0, 40) : '';
+      const attachment=encodeReward(body ?? {});
+      if(!attachment) return this.authJsonResponse(request,{ok:false,error:'Quà tặng không hợp lệ.'},400);
+      const {rewardType,rewardItemId}=attachment;
       if (!title || !msgBody) {
         return this.authJsonResponse(request, { ok: false, error: 'Vui lòng nhập tiêu đề và nội dung thư.' }, 400);
       }
@@ -4429,6 +4887,73 @@ export class ProfileAuthStore {
         expiresAt
       );
       return this.authJsonResponse(request, { ok: true, mailId, targetUserId }, 200);
+    }
+
+    if (pathname === '/api/admin/mail/list' && request.method === 'GET') {
+      const caller = await this.resolveAuthenticatedUser(request, secret);
+      if (!isStrictAdminRow(caller)) {
+        return this.authJsonResponse(request, { ok: false, error: 'Không có quyền quản trị.' }, 403);
+      }
+      const rows = this.sql
+        .exec(
+          `SELECT m.*, u.display_name AS target_display_name, u.username AS target_username,
+                  (SELECT COUNT(*) FROM mail_states s WHERE s.mail_id = m.id AND s.read_at > 0) AS read_count,
+                  (SELECT COUNT(*) FROM mail_states s WHERE s.mail_id = m.id AND s.claimed_at > 0) AS claimed_count
+           FROM mails m
+           LEFT JOIN users u ON u.id = m.target_user_id
+           ORDER BY m.created_at DESC
+           LIMIT 80`
+        )
+        .toArray() as Array<Record<string, unknown>>;
+      const items = rows.map((r) => ({
+        id: String(r.id),
+        targetUserId: String(r.target_user_id || '*'),
+        targetDisplayName: String(r.target_display_name || ''),
+        targetUsername: String(r.target_username || ''),
+        isBroadcast: String(r.target_user_id || '') === '*',
+        senderName: String(r.sender_name || 'Hệ thống Gitro'),
+        title: String(r.title || ''),
+        body: String(r.body || ''),
+        coins: Number(r.reward_coins) || 0,
+        rewardType: String(r.reward_type || ''),
+        rewardItemId: String(r.reward_item_id || ''),
+        createdAt: Number(r.created_at) || 0,
+        expiresAt: Number(r.expires_at) || 0,
+        readCount: Number(r.read_count) || 0,
+        claimedCount: Number(r.claimed_count) || 0,
+      }));
+      return this.authJsonResponse(request, { ok: true, items }, 200);
+    }
+
+    if (pathname === '/api/admin/mail/revoke' && request.method === 'POST') {
+      const caller = await this.resolveAuthenticatedUser(request, secret);
+      if (!caller || !isStrictAdminRow(caller)) {
+        return this.authJsonResponse(request, { ok: false, error: 'Không có quyền quản trị.' }, 403);
+      }
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const mailId = String(body.mailId || '').trim();
+      if (!mailId) {
+        return this.authJsonResponse(request, { ok: false, error: 'Thiếu mã thư cần thu hồi.' }, 400);
+      }
+      const found = this.sql
+        .exec('SELECT id, title, target_user_id FROM mails WHERE id = ? LIMIT 1', mailId)
+        .toArray()[0] as { id?: string; title?: string; target_user_id?: string } | undefined;
+      if (!found?.id) {
+        return this.authJsonResponse(request, { ok: false, error: 'Thư không tồn tại hoặc đã bị thu hồi.' }, 404);
+      }
+      const claimedRow = this.sql
+        .exec('SELECT COUNT(*) AS cnt FROM mail_states WHERE mail_id = ? AND claimed_at > 0', mailId)
+        .toArray()[0] as { cnt?: number } | undefined;
+      const claimedCount = Number(claimedRow?.cnt) || 0;
+      this.sql.exec('DELETE FROM mail_states WHERE mail_id = ?', mailId);
+      this.sql.exec('DELETE FROM mails WHERE id = ?', mailId);
+      this.recordAuditLog(
+        String(caller.username || caller.display_name || 'admin'),
+        'mail_revoke',
+        mailId,
+        `${String(found.title || '')} (target=${String(found.target_user_id || '*')}, claimed=${claimedCount})`
+      );
+      return this.authJsonResponse(request, { ok: true, mailId, claimedCount }, 200);
     }
 
     if (pathname === '/api/admin/giftcodes' && request.method === 'GET') {
@@ -4466,10 +4991,9 @@ export class ProfileAuthStore {
         .replace(/[^A-Z0-9_-]/g, '')
         .slice(0, 24);
       const coins = Math.max(0, Math.min(5_000_000, Math.floor(Number(body.coins) || 0)));
-      const rewardType = ['champion', 'cue', 'cloth'].includes(String(body.rewardType || ''))
-        ? String(body.rewardType)
-        : '';
-      const rewardItemId = rewardType ? String(body.rewardItemId || '').trim().slice(0, 40) : '';
+      const attachment=encodeReward(body ?? {});
+      if(!attachment) return this.authJsonResponse(request,{ok:false,error:'Quà tặng không hợp lệ.'},400);
+      const {rewardType,rewardItemId}=attachment;
       const maxUses = Math.max(0, Math.min(1_000_000, Math.floor(Number(body.maxUses) || 0)));
       const expiresInDays = Math.max(0, Math.min(365, Math.floor(Number(body.expiresInDays) || 0)));
       const note = String(body.note || '').trim().slice(0, 120);
@@ -4799,20 +5323,35 @@ export class ProfileAuthStore {
           body.displayName && body.displayName !== 'Cơ thủ'
             ? sanitizeDisplayName(body.displayName, verifiedGoogle.name)
             : verifiedGoogle.name;
-        const seedName = isReservedAdminDisplayName(rawSeedName) ? 'Cơ thủ' : rawSeedName;
+        let seedName = isReservedAdminDisplayName(rawSeedName) ? 'Cơ thủ' : rawSeedName;
+        let seedNameNorm = normalizeDisplayNameKey(seedName);
+        let suffix = 2;
+        while (
+          this.sql
+            .exec<{ id: string }>(
+              "SELECT id FROM users WHERE auth_provider != 'guest' AND display_name_norm = ? LIMIT 1",
+              seedNameNorm
+            )
+            .toArray()[0] && suffix < 100
+        ) {
+          seedName = sanitizeDisplayName(`${rawSeedName.slice(0, 17)} #${suffix}`, `Cơ thủ #${suffix}`);
+          seedNameNorm = normalizeDisplayNameKey(seedName);
+          suffix += 1;
+        }
 
         this.sql.exec(
           `INSERT INTO users (
-            id, username, password_hash, google_sub, email, display_name, avatar_url,
+            id, username, password_hash, google_sub, email, display_name, display_name_norm, avatar_url,
             selected_champion, auth_provider, matches_played, wins, high_run,
             coins, rank_points, rank_wins, rank_losses, unlocked_champions, ai_reward_day, ai_reward_count,
             last_net_tag, last_subnet_tag, last_ip_hint,
             is_banned, ban_reason, token_version, last_seen_at, created_at, updated_at
-          ) VALUES (?, NULL, '', ?, ?, ?, ?, ?, 'google', 0, 0, 0, ?, 0, 0, 0, ?, '', 0, ?, ?, ?, 0, '', 1, ?, ?, ?)`,
+          ) VALUES (?, NULL, '', ?, ?, ?, ?, ?, ?, 'google', 0, 0, 0, ?, 0, 0, 0, ?, '', 0, ?, ?, ?, 0, '', 1, ?, ?, ?)`,
           id,
           verifiedGoogle.sub,
           verifiedGoogle.email,
           seedName,
+          seedNameNorm,
           verifiedGoogle.picture,
           seedChamp,
           INITIAL_COINS,
@@ -4832,6 +5371,10 @@ export class ProfileAuthStore {
           google_sub: verifiedGoogle.sub,
           email: verifiedGoogle.email,
           display_name: seedName,
+          display_name_norm: seedNameNorm,
+          role: 'player',
+          coadmin_perms: '',
+          is_verified: 0,
           avatar_url: verifiedGoogle.picture,
           selected_champion: seedChamp,
           auth_provider: 'google',
@@ -4842,6 +5385,7 @@ export class ProfileAuthStore {
           rank_points: 0,
           rank_wins: 0,
           rank_losses: 0,
+          item_expiries: '{}',
           unlocked_champions: unlockedJson,
           selected_cue: 'classic',
           unlocked_cues: JSON.stringify(FREE_CUES),
@@ -4859,11 +5403,15 @@ export class ProfileAuthStore {
           ban_reason: '',
           token_version: 1,
           discord_reward_claimed_at: 0,
+          referral_reward_claimed_at: 0,
+          referred_by: '',
+          referral_count: 0,
           bio: '',
           peak_rank_points: 0,
           mode_stats: null,
           recent_matches: null,
           last_seen_at: now,
+          last_activity: '',
           created_at: now,
           updated_at: now,
         };

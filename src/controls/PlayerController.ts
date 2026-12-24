@@ -2,7 +2,7 @@ import type { SoundEngine } from '../audio/SoundEngine';
 import { clampAvatarPosition } from '../physics/TableCollision';
 import type { BilliardsScene } from '../scene/BilliardsScene';
 import { clampAndResolveCueBallSpot } from '../rules/GameRules';
-import { EMOTES, type BallState, type CameraMode, type EmoteId, type TableSpec } from '../types/game';
+import { loadEmoteLoadout, type BallState, type CameraMode, type EmoteId, type TableSpec } from '../types/game';
 
 export function detectDesktopPC(): boolean {
   if (typeof window === 'undefined') return true;
@@ -11,13 +11,24 @@ export function detectDesktopPC(): boolean {
   return window.matchMedia('(any-pointer: fine)').matches;
 }
 
-const FKEY_EMOTES: Record<string, EmoteId> = {
-  f1: EMOTES[0].id, // laugh
-  f2: EMOTES[1].id, // clap
-  f3: EMOTES[2].id, // jump
-  f4: EMOTES[3].id, // wave
-  f5: EMOTES[4].id, // flex
+const FKEY_SLOT_INDEX: Record<string, number> = {
+  f1: 0,
+  f2: 1,
+  f3: 2,
+  f4: 3,
+  f5: 4,
 };
+
+const MOVE_KEY_CODES = new Set([
+  'KeyW',
+  'KeyA',
+  'KeyS',
+  'KeyD',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+]);
 
 export interface PlayerControllerCallbacks {
   getBalls: () => BallState[];
@@ -122,6 +133,7 @@ export class PlayerController {
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.onWindowBlur);
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
     document.addEventListener('pointerlockchange', this.onPointerLockChange);
     window.addEventListener('mousemove', this.onRawMouseMove);
     this.canvas.addEventListener('pointerdown', this.onPointerDown);
@@ -136,6 +148,7 @@ export class PlayerController {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onWindowBlur);
+    document.removeEventListener('visibilitychange', this.onVisibilityChange);
     document.removeEventListener('pointerlockchange', this.onPointerLockChange);
     window.removeEventListener('mousemove', this.onRawMouseMove);
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);
@@ -249,6 +262,7 @@ export class PlayerController {
     }
     this.draggingCanvas = false;
     this.activePointerId = null;
+    this.clearMovementInputs();
 
     const wasIntentional = this.intentionalPointerUnlock;
     this.intentionalPointerUnlock = false;
@@ -274,9 +288,9 @@ export class PlayerController {
 
   clearMovementInputs() {
     this.velocityX = this.velocityZ = 0;
-    for (const k of ['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright']) {
-      this.keys.delete(k);
-    }
+    this.keys.clear();
+    this.peekUp = false;
+    this.fineAim = false;
     this.joyX = 0;
     this.joyY = 0;
     this.walkSpeed = 0;
@@ -284,6 +298,8 @@ export class PlayerController {
     this.isDraggingCueBall = false;
     this.hoverCueBall = false;
     this.activePointerId = null;
+    this.touchPointers.clear();
+    this.pinchPrevDist = null;
     this.lockedMouseCharging = false;
     this.cancelPowerCharge();
     this.syncCanvasCursorStyle();
@@ -330,6 +346,13 @@ export class PlayerController {
     this.clearMovementInputs();
   };
 
+  private onVisibilityChange = () => {
+    if (document.hidden) {
+      this.intentionalPointerUnlock = true;
+      this.clearMovementInputs();
+    }
+  };
+
   setCameraMode(mode: CameraMode) {
     this.velocityX = this.velocityZ = 0;
     this.cameraMode = mode;
@@ -363,6 +386,8 @@ export class PlayerController {
       this.walkYaw -= dx * 0.005 * sensitivityScale;
       this.walkPitch = Math.max(-0.75, Math.min(0.45, this.walkPitch - dy * 0.0035 * sensitivityScale));
     } else if (this.cb.canLocalAct()) {
+      // Lock aim angle & cue elevation while charging power so shot never drifts
+      if (this.isChargingPower) return;
       this.cb.onAimInput?.();
       const mult = (this.fineAim ? 0.0014 : 0.0052) * sensitivityScale;
       this.aimAngle += dx * mult;
@@ -396,6 +421,7 @@ export class PlayerController {
 
     // Esc toggles in-match Settings dialog (debounced against pointerlockchange auto-open)
     if (e.key === 'Escape' && inMatch) {
+      this.clearMovementInputs();
       if (performance.now() - this.lastPointerLockEscAt > 180) {
         e.preventDefault();
         e.stopPropagation();
@@ -413,6 +439,7 @@ export class PlayerController {
       (e.key === 'Enter' || k === 't')
     ) {
       if (!e.repeat && !this.cb.isOverlayBlockingCamera?.() && this.cb.onOpenChat) {
+        this.clearMovementInputs();
         e.preventDefault();
         e.stopPropagation();
         this.cb.onOpenChat();
@@ -420,18 +447,28 @@ export class PlayerController {
       }
     }
 
-    // F1 - F5 quick emotes on PC
-    if (inMatch && !e.ctrlKey && !e.altKey && !e.metaKey && k in FKEY_EMOTES) {
+    // F1 - F5 quick emotes on PC (mapped dynamically from Wardrobe emote loadout)
+    if (inMatch && !e.ctrlKey && !e.altKey && !e.metaKey && k in FKEY_SLOT_INDEX) {
       e.preventDefault();
       e.stopPropagation();
       if (!e.repeat && !this.cb.isOverlayBlockingCamera?.()) {
-        this.cb.onQuickEmote?.(FKEY_EMOTES[k]);
+        const loadout = loadEmoteLoadout();
+        const emoteId = loadout[FKEY_SLOT_INDEX[k]];
+        if (emoteId) this.cb.onQuickEmote?.(emoteId);
       }
       return;
     }
 
     if (!inMatch) return;
-    this.keys.add(k);
+    // Track physical e.code for movement keys so Shift/CapsLock/Vietnamese IME never leave keys stuck.
+    // Never latch movement keys while browser shortcuts (Ctrl/Alt/Meta) or blocking overlays are active.
+    if (MOVE_KEY_CODES.has(e.code)) {
+      if (e.ctrlKey || e.altKey || e.metaKey || this.cb.isOverlayBlockingCamera?.()) {
+        this.keys.delete(e.code);
+      } else {
+        this.keys.add(e.code);
+      }
+    }
 
     if (k === 'c' && !e.ctrlKey && !e.altKey && !e.metaKey) {
       if (!e.repeat && this.isDesktop && !this.cb.isOverlayBlockingCamera?.()) {
@@ -492,8 +529,12 @@ export class PlayerController {
 
   private onKeyUp = (e: KeyboardEvent) => {
     const k = e.key.toLowerCase();
+    this.keys.delete(e.code);
     this.keys.delete(k);
-    if (k === 'q') this.peekUp = false;
+    if (e.key === 'Meta') {
+      this.keys.clear();
+    }
+    if (k === 'q' || e.code === 'KeyQ') this.peekUp = false;
     if (k === 'shift') {
       this.fineAim = false;
       this.cb.onHudDirty();
@@ -511,6 +552,7 @@ export class PlayerController {
     if (this.cb.isOverlayBlockingCamera?.()) return;
     if (e.shiftKey && this.cameraMode !== 'walk' && this.cb.canLocalAct()) {
       e.preventDefault();
+      if (this.isChargingPower) return;
       this.cb.onAimInput?.();
       this.aimAngle += e.deltaY * 0.00045;
       return;
@@ -670,7 +712,14 @@ export class PlayerController {
       return;
     }
 
-    if (e.pointerId !== this.activePointerId) return;
+    if (e.pointerId !== this.activePointerId) {
+      if (e.type === 'pointercancel') {
+        this.draggingCanvas = false;
+        this.isDraggingCueBall = false;
+        this.activePointerId = null;
+      }
+      return;
+    }
     const wasTap = !this.dragMoved;
     const wasDraggingBall = this.isDraggingCueBall;
     this.draggingCanvas = false;
@@ -775,14 +824,31 @@ export class PlayerController {
 
   update(dt: number) {
     const spec = this.cb.getSpec();
+    const activeEl = document.activeElement;
+    const typingInInput =
+      activeEl instanceof HTMLTextAreaElement ||
+      activeEl instanceof HTMLSelectElement ||
+      (activeEl instanceof HTMLInputElement && activeEl.type !== 'range');
+    if (typingInInput || this.cb.isOverlayBlockingCamera?.()) {
+      if (
+        this.keys.size > 0 ||
+        this.joyX !== 0 ||
+        this.joyY !== 0 ||
+        this.walkSpeed !== 0 ||
+        this.isChargingPower
+      ) {
+        this.clearMovementInputs();
+      }
+      return;
+    }
 
     if (this.cameraMode === 'walk') {
       let moveForward = 0;
       let moveRight = 0;
-      if (this.keys.has('w') || this.keys.has('arrowup')) moveForward += 1;
-      if (this.keys.has('s') || this.keys.has('arrowdown')) moveForward -= 1;
-      if (this.keys.has('d') || this.keys.has('arrowright')) moveRight += 1;
-      if (this.keys.has('a') || this.keys.has('arrowleft')) moveRight -= 1;
+      if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) moveForward += 1;
+      if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) moveForward -= 1;
+      if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) moveRight += 1;
+      if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) moveRight -= 1;
 
       moveRight += this.joyX;
       moveForward -= this.joyY;
@@ -845,22 +911,24 @@ export class PlayerController {
         this.onChargeVisualUpdate?.(this.selectedPower, true);
       }
 
-      const rotSpeed = this.fineAim ? 0.35 : 1.25;
-      if (this.keys.has('a') || this.keys.has('arrowleft')) {
-        this.cb.onAimInput?.();
-        this.aimAngle -= rotSpeed * dt;
-      }
-      if (this.keys.has('d') || this.keys.has('arrowright')) {
-        this.cb.onAimInput?.();
-        this.aimAngle += rotSpeed * dt;
-      }
-      if (this.keys.has('s') || this.keys.has('arrowdown')) {
-        this.cb.onAimInput?.();
-        this.elevationDeg = Math.min(65, this.elevationDeg + 36 * dt);
-      }
-      if (this.keys.has('w') || this.keys.has('arrowup')) {
-        this.cb.onAimInput?.();
-        this.elevationDeg = Math.max(4, this.elevationDeg - 36 * dt);
+      if (!this.isChargingPower) {
+        const rotSpeed = this.fineAim ? 0.35 : 1.25;
+        if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) {
+          this.cb.onAimInput?.();
+          this.aimAngle -= rotSpeed * dt;
+        }
+        if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) {
+          this.cb.onAimInput?.();
+          this.aimAngle += rotSpeed * dt;
+        }
+        if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) {
+          this.cb.onAimInput?.();
+          this.elevationDeg = Math.min(65, this.elevationDeg + 36 * dt);
+        }
+        if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) {
+          this.cb.onAimInput?.();
+          this.elevationDeg = Math.max(4, this.elevationDeg - 36 * dt);
+        }
       }
     } else if (this.isChargingPower) {
       this.cancelPowerCharge();

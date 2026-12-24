@@ -13,7 +13,7 @@ export interface RankTierDef {
   glow: string;
 }
 
-export const FREE_CHAMPIONS: readonly ChampionId[] = ['braum', 'ekko'];
+export const FREE_CHAMPIONS: readonly ChampionId[] = ['braum', 'ekko', 'gentleman'];
 
 export const CHAMPION_SALE_DISCOUNT_PCT = 0;
 
@@ -24,6 +24,8 @@ export const CHAMPION_ORIGINAL_PRICES: Record<ChampionId, number> = {
   masteryi: 500,
   naruto: 800,
   spiderman: 1000,
+  gentleman: 0,
+  banhkha: 1599,
 };
 
 export const CHAMPION_PRICES: Record<ChampionId, number> = {
@@ -50,6 +52,40 @@ export function getCueRankRequirement(id: CueId): RankRewardRequirement | null {
   return RANK_REWARD_CUES[id] ?? null;
 }
 
+export type CueQualityId = 'common' | 'uncommon' | 'rare' | 'epic' | 'legendary';
+
+export interface CueQualityDef {
+  id: CueQualityId;
+  label: string;
+}
+
+export const CUE_QUALITIES: Record<CueQualityId, CueQualityDef> = {
+  common: { id: 'common', label: 'Phổ thông' },
+  uncommon: { id: 'uncommon', label: 'Tinh xảo' },
+  rare: { id: 'rare', label: 'Hiếm' },
+  epic: { id: 'epic', label: 'Sử thi' },
+  legendary: { id: 'legendary', label: 'Huyền thoại' },
+};
+
+/**
+ * Determine cue quality strictly from basePrice (original price, ignoring any discount).
+ * Rank-reward cues (basePrice = 0) inherit quality from their rank tier.
+ */
+export function getCueQuality(basePrice: number, rankReq?: RankRewardRequirement | null): CueQualityDef {
+  if (rankReq) {
+    if (rankReq.tierId === 'master') return CUE_QUALITIES.legendary;
+    if (rankReq.tierId === 'diamond' || rankReq.tierId === 'platinum') return CUE_QUALITIES.epic;
+    if (rankReq.tierId === 'gold') return CUE_QUALITIES.rare;
+    return CUE_QUALITIES.uncommon;
+  }
+  const base = Math.max(0, Math.round(Number(basePrice) || 0));
+  if (base >= 5000) return CUE_QUALITIES.legendary;
+  if (base >= 1500) return CUE_QUALITIES.epic;
+  if (base >= 700) return CUE_QUALITIES.rare;
+  if (base >= 300) return CUE_QUALITIES.uncommon;
+  return CUE_QUALITIES.common;
+}
+
 export const CUE_ORIGINAL_PRICES: Record<CueId, number> = {
   classic: 0,
   pvc: 250,
@@ -58,6 +94,10 @@ export const CUE_ORIGINAL_PRICES: Record<CueId, number> = {
   ruler: 420,
   mop: 450,
   katana: 750,
+  phonglon: 1999,
+  pointer: 1999,
+  angler: 1999,
+  dongson: 9999,
   recon: 1599,
   flux: 1999,
   carbon: 900,
@@ -224,6 +264,8 @@ export interface LeaderboardEntry {
   wins: number;
   highRun?: number;
   isAdmin?: boolean;
+  isCoAdmin?: boolean;
+  isVerified?: boolean;
 }
 
 export interface CasualSettleEntry {
@@ -258,6 +300,7 @@ export interface MatchRewardSummary {
   newTier: RankTierDef;
   promoted: boolean;
   demoted: boolean;
+  pairCapped?: boolean;
 }
 
 export function getRankTier(points: number): RankTierDef {

@@ -1,4 +1,40 @@
 import * as table from '../server/table.mjs';
+import {
+  HALL_CATALOG,
+  HALL_MAX_PLAYERS,
+  computeHallDirectory,
+  createDefaultHallTables,
+  getHallDef,
+  getHallEffectiveMaxPlayers,
+  parseHallTableCode,
+  validHallChamp,
+  validHallCue,
+} from '../server/hallProtocol.mjs';
+import { buildSecurityHeaders } from '../server/securityHeaders.mjs';
+
+interface HallTableRecord {
+  index: number;
+  roomCode: string;
+  gameMode: string;
+  assistLevel: string;
+  targetScore: number;
+  chalkEnabled: boolean;
+  status: 'empty' | 'solo' | 'waiting' | 'playing';
+  players: Array<{ cid?: string; uid?: string; name: string; champion: string; cue?: string; score: number; ready?: boolean; isAdmin?: boolean }>;
+  maxPlayers: number;
+  spectators: number;
+  activePlayerIndex: number;
+  balls?: Array<{ id: number; x: number; y: number; z: number; pocketed?: boolean }>;
+  matchState?: unknown;
+  calloutText?: string;
+  calloutUntil?: number;
+  matchNum?: number;
+  matchStartedAt?: number;
+  shotCount?: number;
+  lastSettledShotSeq?: number;
+  casualSettled?: boolean;
+}
+const HALL_RECONNECT_GRACE_MS = 12_000;
 import { DiscordInviteDispatcher } from '../server/discordInvite.mjs';
 import {
   MAX_CONCURRENT_ACCOUNTS_PER_IP,
@@ -11,10 +47,13 @@ import {
 import { DurableObject } from 'cloudflare:workers';
 import {
   ProfileAuthStore,
+  type ActivityLogEntry,
   type OnlinePresenceSnapshot,
   type OnlineUserPresence,
+  type UserPresenceActivity,
   type PublicLiveStatusDTO,
   type UserProfileDTO,
+  type WorkerHallAdminPolicy,
 } from './profileAuth';
 
 export interface Env {
@@ -89,7 +128,7 @@ interface RoomStateRecord {
     shotClockSec?: number;
   } | null;
   seats?: RoomSeatRecord[];
-  spectators?: Array<{id:string;publicId:string;name:string;champion:string;isAdmin?:boolean;userId?:string}>;
+  spectators?: Array<{id:string;publicId:string;name:string;champion:string;cue?:string;showCue?:boolean;isAdmin?:boolean;userId?:string}>;
   nextSpecSeq?: number;
   isRanked?: boolean;
   teamSize?: 1 | 2;
@@ -140,8 +179,60 @@ interface LobbyWsMeta {
   subnetTag?: string;
   authenticated: boolean;
   isAdmin: boolean;
+  isCoAdmin?: boolean;
+  isVerified?: boolean;
   inMatch: boolean;
   connectedAt?: number;
+  activity?: UserPresenceActivity | null;
+}
+
+const VALID_ACTIVITY_KINDS = new Set([
+  'menu', 'practice', 'ai', 'room_wait', 'room_play', 'ranked', 'spectate', 'hall_walk', 'hall_play',
+]);
+
+function sanitizePresenceActivity(raw: unknown): UserPresenceActivity | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const kind = String(obj.kind ?? '').trim();
+  if (!VALID_ACTIVITY_KINDS.has(kind)) return null;
+  const out: UserPresenceActivity = {
+    kind: kind as UserPresenceActivity['kind'],
+    since: Number.isFinite(Number(obj.since)) ? Math.floor(Number(obj.since)) : Date.now(),
+  };
+  const detail = sanitizeStr(obj.detail, 64, '');
+  if (detail) out.detail = detail;
+  const lastAction = sanitizeStr(obj.lastAction, 64, '');
+  if (lastAction) out.lastAction = lastAction;
+  const roomCode = sanitizeStr(obj.roomCode, 10, '').toUpperCase();
+  if (roomCode) out.roomCode = roomCode;
+  const hallId = sanitizeStr(obj.hallId, 20, '').toLowerCase();
+  if (hallId) out.hallId = hallId;
+  const gameMode = sanitizeStr(obj.gameMode, 16, '').toLowerCase();
+  if (gameMode) out.gameMode = gameMode;
+  if (obj.tableIndex !== undefined && obj.tableIndex !== null && obj.tableIndex !== '' && Number.isInteger(Number(obj.tableIndex))) {
+    out.tableIndex = Math.max(0, Math.min(9, Math.trunc(Number(obj.tableIndex))));
+  }
+  return out;
+}
+
+const MAJOR_PERSIST_ACTIVITY_KINDS = new Set([
+  'ai', 'practice', 'room_play', 'ranked', 'hall_play', 'spectate',
+]);
+const ACTIVITY_LOG_LIMIT = 100;
+const ACTIVITY_PERSIST_THROTTLE_MS = 30_000;
+const ACTIVITY_LOG_DEDUPE_MS = 5_000;
+
+function activitySignature(act: UserPresenceActivity | null | undefined): string {
+  if (!act) return '';
+  return [
+    act.kind || '',
+    act.detail || '',
+    act.lastAction || '',
+    act.roomCode || '',
+    act.hallId || '',
+    act.tableIndex === undefined ? '' : String(act.tableIndex),
+    act.gameMode || '',
+  ].join('|');
 }
 
 interface WorldChatEntry {
@@ -153,6 +244,8 @@ interface WorldChatEntry {
   text: string;
   ts: number;
   isAdmin?: boolean;
+  isCoAdmin?: boolean;
+  isVerified?: boolean;
   rankPoints?: number;
   invite?: {
     code: string;
@@ -370,6 +463,8 @@ function buildSanitizedForwardRequest(
     headers.set('X-Verified-Champ', verified.selectedChampion);
     headers.set('X-Verified-Rp', String(verified.rankPoints));
     headers.set('X-Verified-Admin', verified.isAdmin ? '1' : '0');
+    headers.set('X-Verified-Role', verified.role || 'player');
+    headers.set('X-Verified-Verified', verified.isVerified ? '1' : '0');
   }
   return new Request(request, { headers });
 }
@@ -435,8 +530,7 @@ function validAssist(raw: unknown, fallback = 'short'): string {
   return ['full', 'short', 'realistic'].includes(s) ? s : fallback;
 }
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+async function handleFetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const { pathname } = url;
 
@@ -480,10 +574,32 @@ export default {
         pathname.startsWith('/api/shop/') ||
         pathname.startsWith('/api/admin/') ||
         pathname === '/api/world-chat' ||
+        pathname === '/api/halls' ||
         (pathname === '/api/rooms' && request.method === 'GET')
       ) {
         const lobbyStub = env.LOBBY_HUB.get(env.LOBBY_HUB.idFromName('global-lobby'));
         return await lobbyStub.fetch(request);
+      }
+
+      // 1b. Persistent 3D Social Hall WebSocket (`/ws/hall?hall=hongvan|lamdien|moccang&cid=...`)
+      if (pathname === '/ws/hall') {
+        const originHdr = request.headers.get('Origin') || '';
+        if (originHdr && !isAllowedHttpOrigin(originHdr, url.origin, env.ALLOWED_ORIGINS || '')) {
+          return new Response('Forbidden', { status: 403 });
+        }
+        const hallDef = getHallDef(url.searchParams.get('hall'));
+        if (!hallDef) return new Response('Invalid hall', { status: 400 });
+        const wsTicket = sanitizeStr(url.searchParams.get('wsTicket'), 512, '');
+        const caller = await verifyCallerSessionAtEdge(env, request, wsTicket);
+        if (caller.net.banned && !caller.user?.isAdmin) {
+          return new Response('IP blocked', { status: 403 });
+        }
+        const hallStub = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(`HALL_${hallDef.id.toUpperCase()}`), {
+          locationHint: resolveDoLocationHint(request),
+        });
+        return await hallStub.fetch(
+          buildSanitizedForwardRequest(request, caller.user, caller.net.netTag)
+        );
       }
 
       // 2. Casual Room creation -> allocate code at edge and route straight to dedicated GameRoom DO (NEVER trust client isRanked/preSeats/hostRankPoints)
@@ -594,6 +710,40 @@ export default {
     }
 
     return env.ASSETS.fetch(request);
+}
+
+function withSecurityHeaders(request: Request, response: Response): Response {
+  // WebSocket upgrades carry a 101 response with an immutable webSocket handle.
+  if (response.status === 101 || (response as Response & { webSocket?: unknown }).webSocket) {
+    return response;
+  }
+  const requestUrl = new URL(request.url);
+  const forwardedProto = (request.headers.get('x-forwarded-proto') || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const isHttps = requestUrl.protocol === 'https:' || forwardedProto === 'https';
+  const securityHeaders = buildSecurityHeaders({ host: requestUrl.host, isHttps });
+
+  let headers: Headers | null = null;
+  for (const [name, value] of Object.entries(securityHeaders)) {
+    if (response.headers.has(name)) continue;
+    if (!headers) headers = new Headers(response.headers);
+    headers.set(name, value);
+  }
+  if (!headers) return response;
+
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const response = await handleFetch(request, env);
+    return withSecurityHeaders(request, response);
   },
 } satisfies ExportedHandler<Env>;
 
@@ -620,7 +770,137 @@ export class LobbyHub extends DurableObject<Env> {
   } = { '1v1': [], '2v2': [] };
   private rankParties = new Map<string, RankParty>();
   private lobbyRateWindows = new WeakMap<WebSocket, { count: number; windowStart: number }>();
+  private recentActivityLogs: ActivityLogEntry[] = [];
+  private lastActivityPersistAt = new Map<string, number>();
+  private lastLoggedActivitySig = new Map<string, { sig: string; at: number }>();
   private discordInvites = new DiscordInviteDispatcher();
+  private hallStats: Record<string, { players: number; activeTables: number }> = {
+    hongvan: { players: 0, activeTables: 0 },
+    lamdien: { players: 0, activeTables: 0 },
+    moccang: { players: 0, activeTables: 0 },
+  };
+  private hallUnlocked = { lamdien: false, moccang: false };
+
+  private getHallSummaries() {
+    const policy = this.profileStore.getHallAdminPolicy();
+    const res = computeHallDirectory(this.hallStats, this.hallUnlocked, policy);
+    this.hallUnlocked = res.unlocked;
+    return res.summaries;
+  }
+
+  private async getHallAdminDetails() {
+    const policy = this.profileStore.getHallAdminPolicy();
+    const summaries = this.getHallSummaries();
+    const details = await Promise.all(
+      summaries.map(async (sum) => {
+        const cfg = policy.halls?.[sum.id] ?? { mode: 'auto' as const, maxPlayers: null, notice: '' };
+        let tables: HallTableRecord[] = createDefaultHallTables(sum.id) as HallTableRecord[];
+        let visitors: Array<Record<string, unknown>> = [];
+        try {
+          const hallStub = this.env.GAME_ROOM.get(this.env.GAME_ROOM.idFromName(`HALL_${sum.id.toUpperCase()}`));
+          const res = await hallStub.fetch(`https://hall.internal/internal/hall-admin-detail?hall=${sum.id}`);
+          if (res.ok) {
+            const data = (await res.json()) as {
+              tables?: HallTableRecord[];
+              visitors?: Array<Record<string, unknown>>;
+            };
+            if (Array.isArray(data.tables)) tables = data.tables;
+            if (Array.isArray(data.visitors)) visitors = data.visitors;
+          }
+        } catch {
+          // fallback to empty live snapshot
+        }
+        return {
+          ...sum,
+          players: visitors.length,
+          activeTables: tables.filter((t) => t.status !== 'empty').length,
+          policy: {
+            mode: cfg.mode || 'auto',
+            maxPlayers: cfg.maxPlayers || 0,
+            notice: cfg.notice || '',
+          },
+          tables,
+          visitors,
+        };
+      })
+    );
+    return details;
+  }
+
+  private async syncHallPolicyToAllDOs(policy: WorkerHallAdminPolicy) {
+    const summaries = this.getHallSummaries();
+    await Promise.all(
+      HALL_CATALOG.map(async (def) => {
+        const sum = summaries.find((s) => s.id === def.id);
+        const cfg = policy.halls?.[def.id];
+        const hallStub = this.env.GAME_ROOM.get(this.env.GAME_ROOM.idFromName(`HALL_${def.id.toUpperCase()}`));
+        try {
+          await hallStub.fetch('https://hall.internal/internal/hall-policy', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              hallId: def.id,
+              mode: cfg?.mode ?? 'auto',
+              maxPlayers: getHallEffectiveMaxPlayers(policy, def.id),
+              notice: cfg?.notice ?? '',
+              unlocked: sum ? sum.unlocked : def.id === 'hongvan',
+            }),
+          });
+        } catch {
+          // ignore
+        }
+      })
+    );
+    this.broadcastHallsSnapshot();
+  }
+
+  private async dispatchHallAdminAction(body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const action = String(body.action || '').trim();
+    const hallId = String(body.hallId || '').trim();
+    if (action === 'broadcast_notice' && hallId === 'all') {
+      const results = await Promise.all(
+        HALL_CATALOG.map(async (def) => {
+          const hallStub = this.env.GAME_ROOM.get(this.env.GAME_ROOM.idFromName(`HALL_${def.id.toUpperCase()}`));
+          const res = await hallStub.fetch('https://hall.internal/internal/hall-admin-action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...body, hallId: def.id }),
+          });
+          return (await res.json().catch(() => ({ ok: false, delivered: 0 }))) as { ok?: boolean; delivered?: number };
+        })
+      );
+      const delivered = results.reduce((sum, r) => sum + (Number(r.delivered) || 0), 0);
+      return { ok: true, delivered, detail: `Broadcast to all halls (${delivered} online)` };
+    }
+    const def = getHallDef(hallId);
+    if (!def) return { ok: false, error: 'Không tìm thấy sảnh.' };
+    const hallStub = this.env.GAME_ROOM.get(this.env.GAME_ROOM.idFromName(`HALL_${def.id.toUpperCase()}`));
+    const res = await hallStub.fetch('https://hall.internal/internal/hall-admin-action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...body, hallId: def.id }),
+    });
+    const out = (await res.json().catch(() => ({ ok: false, error: 'Lỗi thực thi hành động sảnh.' }))) as Record<string, unknown>;
+    if (out.ok && (action === 'reset_table' || action === 'kick_visitor')) {
+      this.broadcastHallsSnapshot();
+    }
+    return out;
+  }
+
+  private broadcastHallsSnapshot() {
+    const payload = JSON.stringify({
+      __sys: 'halls_snapshot',
+      halls: this.getHallSummaries(),
+    });
+    for (const ws of this.ctx.getWebSockets('lobby')) {
+      if (ws.readyState !== 1) continue;
+      try {
+        ws.send(payload);
+      } catch {
+        // ignore
+      }
+    }
+  }
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -839,6 +1119,7 @@ export class LobbyHub extends DurableObject<Env> {
     const list: PublicRoomListing[] = [];
     for (const r of this.roomsCache.values()) {
       if (!r.isPublic) continue;
+      if (parseHallTableCode(r.code)) continue;
       if (modeFilter && modeFilter !== 'all' && r.gameMode !== modeFilter) continue;
       list.push(r);
     }
@@ -1096,17 +1377,22 @@ export class LobbyHub extends DurableObject<Env> {
       if (uid) {
         const cur = byUid.get(uid);
         const connAt = typeof meta?.connectedAt === 'number' ? meta.connectedAt : null;
+        const act = meta?.activity ?? null;
         if (cur) {
           cur.tabs += 1;
           if (meta?.inMatch) cur.inMatch = true;
           if (connAt !== null && (cur.connectedAt === null || connAt < cur.connectedAt)) {
             cur.connectedAt = connAt;
           }
+          if (act && (!cur.activity || (cur.activity.kind === 'menu' && act.kind !== 'menu'))) {
+            cur.activity = act;
+          }
         } else {
           byUid.set(uid, {
             inMatch: Boolean(meta?.inMatch),
             tabs: 1,
             connectedAt: connAt,
+            activity: act,
           });
         }
       } else {
@@ -1227,6 +1513,7 @@ export class LobbyHub extends DurableObject<Env> {
         turnstileSiteKey: this.env.TURNSTILE_SITE_KEY,
         turnstileSecretKey: this.env.TURNSTILE_SECRET_KEY,
         getOnlineSnapshot: () => this.buildOnlinePresenceSnapshot(),
+        getActivityLogs: () => this.recentActivityLogs,
         getActiveRooms: () => this.getSortedPublicRooms(),
         resolveUserLiveStatus: (uid) => this.resolveUserLiveStatus(uid),
         onFriendEvent: (ev) => {
@@ -1244,6 +1531,9 @@ export class LobbyHub extends DurableObject<Env> {
         sweepStaleRooms: () => this.sweepStaleRooms(),
         onShopCatalogUpdated: (shopCatalog) =>
           this.broadcastLobbyEvent({ __sys: 'shop_catalog', shopCatalog }),
+        getHallAdminDetails: () => this.getHallAdminDetails(),
+        onHallPolicyUpdated: (policy) => this.syncHallPolicyToAllDOs(policy),
+        onHallAdminAction: (body) => this.dispatchHallAdminAction(body),
         discordWebhookUrl: this.env.DISCORD_WEBHOOK_URL,
       });
     }
@@ -1291,6 +1581,65 @@ export class LobbyHub extends DurableObject<Env> {
       return jsonResponse({ ok: true });
     }
 
+    if (url.pathname === '/internal/hall-stats' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as {
+        hallId?: string;
+        players?: number;
+        activeTables?: number;
+        joinedVisitor?: { key?: string; name?: string };
+      };
+      const def = getHallDef(body.hallId);
+      if (def) {
+        const players = Math.max(0, Math.min(24, Math.floor(Number(body.players) || 0)));
+        const activeTables = Math.max(0, Math.min(4, Math.floor(Number(body.activeTables) || 0)));
+        this.hallStats[def.id] = { players, activeTables };
+        this.broadcastHallsSnapshot();
+        if (players <= 0) {
+          this.discordInvites.clearHall(def.id);
+        } else if (body.joinedVisitor?.key) {
+          const webhookUrl = this.env.DISCORD_WEBHOOK_URL || '';
+          if (webhookUrl && this.profileStore.isDiscordWebhookEnabled()) {
+            const maxPlayers = getHallEffectiveMaxPlayers(this.profileStore.getHallAdminPolicy(), def.id);
+            this.ctx.waitUntil(
+              this.discordInvites
+                .dispatchHallJoin({
+                  webhookUrl,
+                  enabled: true,
+                  hallId: def.id,
+                  hallName: def.name,
+                  visitorKey: String(body.joinedVisitor.key),
+                  visitorName: String(body.joinedVisitor.name || 'Cơ thủ'),
+                  players,
+                  maxPlayers,
+                  activeTables,
+                })
+                .then(() => {}, () => {})
+            );
+          }
+        }
+      }
+      return jsonResponse({ ok: true, halls: this.getHallSummaries() });
+    }
+
+    if (url.pathname === '/internal/hall-policy' && request.method === 'GET') {
+      const def = getHallDef(url.searchParams.get('hall'));
+      const policy = this.profileStore.getHallAdminPolicy();
+      const summaries = this.getHallSummaries();
+      if (def) {
+        const cfg = policy.halls?.[def.id];
+        const sum = summaries.find((s) => s.id === def.id);
+        return jsonResponse({
+          ok: true,
+          hallId: def.id,
+          mode: cfg?.mode ?? 'auto',
+          maxPlayers: getHallEffectiveMaxPlayers(policy, def.id),
+          notice: cfg?.notice ?? '',
+          unlocked: sum ? sum.unlocked : def.id === 'hongvan',
+        });
+      }
+      return jsonResponse({ ok: true, policy, halls: summaries });
+    }
+
     if (url.pathname === '/internal/remove' && request.method === 'POST') {
       const { code } = (await request.json().catch(() => ({ code: '' }))) as { code: string };
       if (code && this.roomsCache.delete(code)) {
@@ -1323,12 +1672,14 @@ export class LobbyHub extends DurableObject<Env> {
         matchKey?: string;
         gameMode?: string;
         durationMs?: number;
-        outcomes?: Array<{ userId: string; seat: number; won: boolean; highRun?: number }>;
+        shotCount?: number;
+        outcomes?: Array<{ userId: string; seat: number; won: boolean; forfeit?: boolean; highRun?: number }>;
       };
       const settled = this.profileStore.settleCasualMatch({
         matchKey: String(body.matchKey || ''),
         gameMode: typeof body.gameMode === 'string' ? body.gameMode : 'pool8',
         durationMs: typeof body.durationMs === 'number' ? body.durationMs : undefined,
+        shotCount: typeof body.shotCount === 'number' ? body.shotCount : undefined,
         outcomes: Array.isArray(body.outcomes) ? body.outcomes : [],
       });
       return jsonResponse(settled);
@@ -1442,8 +1793,11 @@ export class LobbyHub extends DurableObject<Env> {
         subnetTag: net.subnetTag,
         authenticated: Boolean(authUser),
         isAdmin: Boolean(authUser?.isAdmin),
+        isCoAdmin: Boolean(authUser?.isCoAdmin),
+        isVerified: Boolean(authUser?.isVerified),
         inMatch,
         connectedAt: Date.now(),
+        activity: { kind: inMatch ? 'room_play' : 'menu', since: Date.now() },
       } satisfies LobbyWsMeta);
       const stats = this.computePresenceStats();
       const pendingFriendCount = uid ? this.profileStore.getIncomingFriendCount(uid) : 0;
@@ -1452,6 +1806,7 @@ export class LobbyHub extends DurableObject<Env> {
           JSON.stringify({
             __sys: 'lobby_snapshot',
             rooms: this.getSortedPublicRooms(),
+            halls: this.getHallSummaries(),
             worldChat: inMatch ? [] : this.worldChatHistory,
             hasMoreWorldChat: inMatch ? false : this.hasOlderWorldChat(),
             pendingFriendCount,
@@ -1491,11 +1846,20 @@ export class LobbyHub extends DurableObject<Env> {
       });
     }
 
+    if (url.pathname === '/api/halls' && request.method === 'GET') {
+      return jsonResponse({
+        ok: true,
+        halls: this.getHallSummaries(),
+        serverTime: Date.now(),
+      });
+    }
+
     if (url.pathname === '/api/rooms' && request.method === 'GET') {
       const modeFilter = url.searchParams.get('mode') || '';
       const stats = this.computePresenceStats();
       return jsonResponse({
         rooms: this.getSortedPublicRooms(modeFilter),
+        halls: this.getHallSummaries(),
         online: stats.online,
         inMatch: stats.inMatch,
         serverTime: Date.now(),
@@ -1542,6 +1906,10 @@ export class LobbyHub extends DurableObject<Env> {
         const nextUid = prev.authenticated ? prev.uid : '';
         const nextInMatch =
           typeof parsed.inMatch === 'boolean' ? parsed.inMatch : prev.inMatch;
+        const nextActivity =
+          parsed.activity !== undefined
+            ? sanitizePresenceActivity(parsed.activity)
+            : prev.activity ?? null;
         const nextKey = nextUid || prev.cid || prev.key;
         const leavingMatch = prev.inMatch && !nextInMatch;
         if (
@@ -1564,7 +1932,10 @@ export class LobbyHub extends DurableObject<Env> {
           }
           return;
         }
-        if (nextKey !== prev.key || nextInMatch !== prev.inMatch) {
+        const prevSig = activitySignature(prev.activity);
+        const nextSig = activitySignature(nextActivity);
+        const activityChanged = nextSig !== prevSig;
+        if (nextKey !== prev.key || nextInMatch !== prev.inMatch || activityChanged) {
           ws.serializeAttachment({
             key: nextKey,
             cid: prev.cid,
@@ -1573,10 +1944,46 @@ export class LobbyHub extends DurableObject<Env> {
             subnetTag: prev.subnetTag,
             authenticated: prev.authenticated,
             isAdmin: prev.isAdmin,
+            isCoAdmin: prev.isCoAdmin,
+            isVerified: prev.isVerified,
             inMatch: nextInMatch,
             connectedAt: prev.connectedAt || Date.now(),
+            activity: nextActivity,
           } satisfies LobbyWsMeta);
-          this.schedulePresenceBroadcast();
+          if (activityChanged && nextUid && nextActivity) {
+            const now = Date.now();
+            const lastLog = this.lastLoggedActivitySig.get(nextUid);
+            if (!lastLog || lastLog.sig !== nextSig || now - lastLog.at >= ACTIVITY_LOG_DEDUPE_MS) {
+              this.lastLoggedActivitySig.set(nextUid, { sig: nextSig, at: now });
+              const brief = this.profileStore.getUserBrief(nextUid);
+              this.recentActivityLogs.unshift({
+                uid: nextUid,
+                displayName: brief?.displayName || 'Cơ thủ',
+                username: brief?.username || '',
+                kind: nextActivity.kind,
+                detail: nextActivity.detail || '',
+                lastAction: nextActivity.lastAction || '',
+                roomCode: nextActivity.roomCode || '',
+                hallId: nextActivity.hallId || '',
+                ...(nextActivity.tableIndex !== undefined ? { tableIndex: nextActivity.tableIndex } : {}),
+                gameMode: nextActivity.gameMode || '',
+                at: now,
+              });
+              if (this.recentActivityLogs.length > ACTIVITY_LOG_LIMIT) {
+                this.recentActivityLogs.length = ACTIVITY_LOG_LIMIT;
+              }
+            }
+            if (
+              MAJOR_PERSIST_ACTIVITY_KINDS.has(nextActivity.kind) &&
+              now - (this.lastActivityPersistAt.get(nextUid) || 0) >= ACTIVITY_PERSIST_THROTTLE_MS
+            ) {
+              this.lastActivityPersistAt.set(nextUid, now);
+              this.profileStore.persistLastActivity(nextUid, nextActivity);
+            }
+          }
+          if (nextKey !== prev.key || nextInMatch !== prev.inMatch) {
+            this.schedulePresenceBroadcast();
+          }
         }
         if (leavingMatch && this.worldChatHistory.length > 0) {
           try {
@@ -1613,7 +2020,9 @@ export class LobbyHub extends DurableObject<Env> {
         if (!textClean) return;
         const summary = meta?.authenticated && meta.uid ? this.profileStore.getUserSummaryForQueue(meta.uid) : null;
         const rawSender = summary?.displayName || sanitizeStr(parsed.sender, 22, 'Cơ thủ');
-        const isAdmin = Boolean(meta?.isAdmin && summary?.isAdmin);
+        const isAdmin = Boolean(summary?.isAdmin);
+        const isCoAdmin = Boolean(!isAdmin && summary?.isCoAdmin);
+        const isVerified = Boolean(summary?.isVerified);
         const sender = !isAdmin && isReservedAdminDisplayName(rawSender) ? 'Cơ thủ' : rawSender;
         this.chatRateByKey.set(rateKey, now);
         const entry: WorldChatEntry = {
@@ -1624,6 +2033,8 @@ export class LobbyHub extends DurableObject<Env> {
           text: textClean,
           ts: now,
           ...(isAdmin ? { isAdmin: true } : {}),
+          ...(isCoAdmin ? { isCoAdmin: true } : {}),
+          ...(isVerified ? { isVerified: true } : {}),
         };
         this.pushWorldEntryToMenuClients(entry, ws);
         return;
@@ -1653,7 +2064,9 @@ export class LobbyHub extends DurableObject<Env> {
         if (!textClean) return;
         const summary = meta?.authenticated && meta.uid ? this.profileStore.getUserSummaryForQueue(meta.uid) : null;
         const rawSender = summary?.displayName || sanitizeStr(parsed.sender, 22, 'Cơ thủ');
-        const isAdmin = Boolean(meta?.isAdmin && summary?.isAdmin);
+        const isAdmin = Boolean(summary?.isAdmin);
+        const isCoAdmin = Boolean(!isAdmin && summary?.isCoAdmin);
+        const isVerified = Boolean(summary?.isVerified);
         const sender = !isAdmin && isReservedAdminDisplayName(rawSender) ? 'Cơ thủ' : rawSender;
         const rankPoints = summary ? summary.rankPoints : 0;
         this.megaphoneRateByKey.set(rateKey, now);
@@ -1666,6 +2079,8 @@ export class LobbyHub extends DurableObject<Env> {
           ts: now,
           rankPoints,
           ...(isAdmin ? { isAdmin: true } : {}),
+          ...(isCoAdmin ? { isCoAdmin: true } : {}),
+          ...(isVerified ? { isVerified: true } : {}),
         };
         this.pushWorldEntryToMenuClients(entry, ws, { megaphone: true });
         return;
@@ -2579,6 +2994,14 @@ export class LobbyHub extends DurableObject<Env> {
 
   webSocketClose(ws: WebSocket, code?: number) {
     try {
+      const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
+      if (meta?.uid && meta.activity) {
+        this.profileStore.persistLastActivity(meta.uid, meta.activity);
+      }
+    } catch {
+      // ignore
+    }
+    try {
       ws.close(typeof code === 'number' && code >= 1000 ? code : 1000, 'closed');
     } catch {
       // ignore
@@ -2589,6 +3012,14 @@ export class LobbyHub extends DurableObject<Env> {
   }
 
   webSocketError(ws: WebSocket) {
+    try {
+      const meta = (ws.deserializeAttachment() as LobbyWsMeta | null) || null;
+      if (meta?.uid && meta.activity) {
+        this.profileStore.persistLastActivity(meta.uid, meta.activity);
+      }
+    } catch {
+      // ignore
+    }
     try {
       ws.close(1011, 'error');
     } catch {
@@ -2613,6 +3044,403 @@ export class GameRoom extends DurableObject<Env> {
   private lastLobbySyncedAt = 0;
   private wsRateWindows = new Map<WebSocket, { count: number; windowStart: number }>();
 
+  // --- Social Hall Host State (used when DO instance is HALL_HONGVAN / HALL_LAMDIEN / HALL_MOCCANG) ---
+  private hallId: string | null = null;
+  private hallTables: HallTableRecord[] = [];
+  private hallMaxPlayers = HALL_MAX_PLAYERS;
+  private hallAccessMode: 'auto' | 'open' | 'closed' = 'auto';
+  private hallUnlockedRuntime = true;
+  private hallNoticeRuntime = '';
+  private hallPolicySyncedAt = 0;
+  private hallDirtyPoseCids = new Set<string>();
+  private hallPoseFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private hallChatRate = new Map<string, number>();
+  private hallCalloutRate = new Map<number, number>();
+  private hallLastWatcherCount = new Map<number, number>();
+  private hallDisconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  // --- Linked Hall Table State (used when DO instance is a Hall table room like HV01..MC04) ---
+  private hallTableWatchers = 0;
+  private lastHallBallsPushAt = 0;
+
+  private setHallTableWatchers(count: number) {
+    const next = Math.max(0, Math.floor(count));
+    const wasWatching = this.hallTableWatchers > 0;
+    const nowWatching = next > 0;
+    this.hallTableWatchers = next;
+    if (wasWatching !== nowWatching) {
+      const msg = JSON.stringify({ __sys: 'hall_watchers', count: next });
+      for (const s of this.ctx.getWebSockets('host')) {
+        try {
+          s.send(msg);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private ensureHallInitialized(id: string) {
+    if (this.hallId === id && this.hallTables.length === 4) return;
+    this.hallId = id;
+    this.hallTables = createDefaultHallTables(id) as HallTableRecord[];
+  }
+
+  private async persistHallState() {
+    if (!this.hallId || this.hallTables.length !== 4) return;
+    try {
+      await this.ctx.storage.put('hall_state', {
+        hallId: this.hallId,
+        tables: this.hallTables,
+      });
+    } catch {
+      // ignore storage error
+    }
+  }
+
+  private getHallSockets(exclude?: WebSocket): WebSocket[] {
+    return this.ctx.getWebSockets('hall').filter((w) => w !== exclude && w.readyState === 1);
+  }
+
+  private clearHallDisconnectTimer(cid: string) {
+    if (!cid) return;
+    const t = this.hallDisconnectTimers.get(cid);
+    if (t !== undefined) {
+      clearTimeout(t);
+      this.hallDisconnectTimers.delete(cid);
+    }
+  }
+
+  private hasLiveHallSocketForCid(cid: string, exclude?: WebSocket): boolean {
+    if (!cid) return false;
+    for (const w of this.getHallSockets(exclude)) {
+      const m = w.deserializeAttachment() as Record<string, unknown> | null;
+      if (m?.kind === 'hall' && String(m.cid) === cid) return true;
+    }
+    return false;
+  }
+
+  private getHallVisitorsList(exclude?: WebSocket) {
+    const out: Array<Record<string, unknown>> = [];
+    for (const w of this.getHallSockets(exclude)) {
+      const m = w.deserializeAttachment() as Record<string, unknown> | null;
+      if (!m || m.kind !== 'hall') continue;
+      const aimTable = typeof m.aimTable === 'number' ? Math.trunc(m.aimTable) : -1;
+      const item: Record<string, unknown> = {
+        cid: m.cid,
+        uid: m.uid || undefined,
+        name: m.name,
+        champion: m.champion,
+        cue: m.cue,
+        isAdmin: Boolean(m.isAdmin),
+        isCoAdmin: Boolean(m.isCoAdmin),
+        isVerified: Boolean(m.isVerified),
+        x: Number(m.x) || 0,
+        z: Number(m.z) || 0,
+        yaw: Number(m.yaw) || 0,
+        speed: Number(m.speed) || 0,
+        seatChair: typeof m.seatChair === 'number' ? m.seatChair : -1,
+        nearTable: typeof m.nearTable === 'number' ? m.nearTable : -1,
+      };
+      if (aimTable >= 0 && aimTable <= 3) {
+        item.aimTable = aimTable;
+        item.aimAngle = Number(m.aimAngle) || 0;
+        item.elev = Number(m.elev) || 5;
+        item.pull = Number(m.pull) || 0;
+        item.tipX = Number(m.tipX) || 0;
+        item.tipY = Number(m.tipY) || 0;
+      }
+      out.push(item);
+    }
+    return out;
+  }
+
+  private broadcastHallTableNear(tableIndex: number, payload: Record<string, unknown>, exclude?: WebSocket) {
+    const text = JSON.stringify(payload);
+    const tbl = this.hallTables[tableIndex];
+    const seatedCids = new Set((tbl?.players || []).map((p) => p.cid).filter(Boolean));
+    for (const w of this.getHallSockets(exclude)) {
+      const m = w.deserializeAttachment() as Record<string, unknown> | null;
+      if (!m || m.kind !== 'hall') continue;
+      if (m.nearTable === tableIndex || seatedCids.has(String(m.cid))) {
+        try {
+          w.send(text);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private async settleWorkerHallTable(
+    tbl: HallTableRecord,
+    winnerSeat: number,
+    forfeitSeat = -1,
+    matchState: { shotCount?: number; players?: Array<{ highRun?: number }> } | null = null
+  ) {
+    if (!this.hallId || !tbl || tbl.status !== 'playing' || tbl.casualSettled || tbl.players.length < 2) {
+      return;
+    }
+    const shotCount = Math.max(Number(tbl.shotCount || 0), Number(matchState?.shotCount || 0));
+    if (shotCount < 1) return;
+    const startedAt = Number(tbl.matchStartedAt) || 0;
+    const durationMs = startedAt > 0 ? Math.max(0, Date.now() - startedAt) : 0;
+    if (durationMs < 8_000 && shotCount < 3) return;
+    tbl.casualSettled = true;
+    void this.persistHallState();
+
+    const outcomes = tbl.players
+      .map((p, idx) => {
+        if (!p.uid) return null;
+        return {
+          userId: p.uid,
+          seat: idx,
+          won: idx === winnerSeat,
+          forfeit: idx === forfeitSeat,
+          highRun: Math.max(0, Math.floor(Number(matchState?.players?.[idx]?.highRun) || 0)),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+    if (outcomes.length === 0) return;
+
+    try {
+      const lobbyStub = this.env.LOBBY_HUB.get(this.env.LOBBY_HUB.idFromName('global-lobby'));
+      const res = await lobbyStub.fetch('https://lobby.internal/internal/casual-settle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          matchKey: `h_${this.hallId}_t${tbl.index}_m${tbl.matchNum || 1}_${startedAt || Date.now()}`,
+          gameMode: tbl.gameMode || 'pool8',
+          durationMs,
+          shotCount,
+          outcomes,
+        }),
+      });
+      if (res.ok) {
+        const settled = (await res.json()) as { results?: unknown[] };
+        if (Array.isArray(settled.results) && settled.results.length > 0) {
+          this.broadcastHallTableNear(tbl.index, {
+            __sys: 'hall_casual_settled',
+            table: tbl.index,
+            forfeit: forfeitSeat >= 0,
+            results: settled.results,
+          });
+        }
+      }
+    } catch {
+      // ignore internal network error
+    }
+  }
+
+  private removeCidFromHallTables(cid: string, excludeWs?: WebSocket) {
+    if (!cid || this.hallTables.length === 0) return;
+    let statsChanged = false;
+    let tablesChanged = false;
+    for (const tbl of this.hallTables) {
+      const idx = tbl.players.findIndex((p) => p.cid === cid);
+      if (idx < 0) continue;
+      tablesChanged = true;
+      if (tbl.status === 'playing' && tbl.players.length === 2 && !tbl.casualSettled) {
+        void this.settleWorkerHallTable(
+          tbl,
+          idx === 0 ? 1 : 0,
+          idx,
+          (tbl.matchState as { shotCount?: number; players?: Array<{ highRun?: number }> } | null) || null
+        );
+      }
+      const prevStatus = tbl.status;
+      tbl.players.splice(idx, 1);
+      if (tbl.players.length === 0) {
+        tbl.status = 'empty';
+        tbl.activePlayerIndex = 0;
+        tbl.balls = undefined;
+        tbl.matchState = undefined;
+        tbl.casualSettled = false;
+        tbl.shotCount = 0;
+        tbl.lastSettledShotSeq = 0;
+      } else {
+        tbl.status = 'solo';
+        tbl.activePlayerIndex = 0;
+        tbl.players[0].score = 0;
+        tbl.balls = undefined;
+        tbl.matchState = undefined;
+        tbl.casualSettled = false;
+        tbl.shotCount = 0;
+        tbl.lastSettledShotSeq = 0;
+      }
+      if (prevStatus !== tbl.status) statsChanged = true;
+      this.broadcastHallJson({ __sys: 'hall_table_update', table: tbl }, excludeWs);
+    }
+    if (tablesChanged) void this.persistHallState();
+    if (statsChanged) this.pushHallStatsToLobby(excludeWs);
+  }
+
+  private broadcastHallJson(payload: Record<string, unknown>, exclude?: WebSocket) {
+    const text = JSON.stringify(payload);
+    for (const w of this.getHallSockets(exclude)) {
+      try {
+        w.send(text);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private countTableWatchers(tableIndex: number, exclude?: WebSocket): number {
+    let count = 0;
+    for (const w of this.getHallSockets(exclude)) {
+      const m = w.deserializeAttachment() as Record<string, unknown> | null;
+      if (m?.kind === 'hall' && m.nearTable === tableIndex) count += 1;
+    }
+    return count;
+  }
+
+  private notifyLinkedTableWatchers(tableIndex: number, exclude?: WebSocket) {
+    if (!this.hallId) return;
+    const tbl = this.hallTables[tableIndex];
+    if (!tbl || tbl.status === 'empty') return;
+    const count = this.countTableWatchers(tableIndex, exclude);
+    const prev = this.hallLastWatcherCount.get(tableIndex) ?? -1;
+    if ((prev > 0) === (count > 0) && prev >= 0) return;
+    this.hallLastWatcherCount.set(tableIndex, count);
+    const roomStub = this.env.GAME_ROOM.get(this.env.GAME_ROOM.idFromName(tbl.roomCode));
+    void roomStub
+      .fetch('https://room.internal/internal/hall-watchers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ watchers: count }),
+      })
+      .catch(() => {});
+  }
+
+  private pushHallStatsToLobby(exclude?: WebSocket, joinedVisitor?: { key: string; name: string }) {
+    if (!this.hallId) return;
+    const players = this.getHallSockets(exclude).length;
+    const activeTables = this.hallTables.filter((t) => t.status !== 'empty').length;
+    const stub = this.env.LOBBY_HUB.get(this.env.LOBBY_HUB.idFromName('global-lobby'));
+    void stub
+      .fetch('https://lobby.internal/internal/hall-stats', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          hallId: this.hallId,
+          players,
+          activeTables,
+          ...(joinedVisitor ? { joinedVisitor } : {}),
+        }),
+      })
+      .catch(() => {});
+  }
+
+  private scheduleHallPoseFlush() {
+    if (this.hallPoseFlushTimer !== null) return;
+    this.hallPoseFlushTimer = setTimeout(() => {
+      this.hallPoseFlushTimer = null;
+      if (this.hallDirtyPoseCids.size === 0) return;
+      const dirty = new Set(this.hallDirtyPoseCids);
+      this.hallDirtyPoseCids.clear();
+      const poses: Array<number[] | (string | number)[]> = [];
+      for (const w of this.getHallSockets()) {
+        const m = w.deserializeAttachment() as Record<string, unknown> | null;
+        if (!m || m.kind !== 'hall' || !dirty.has(String(m.cid))) continue;
+        const aimTable = typeof m.aimTable === 'number' ? Math.trunc(m.aimTable) : -1;
+        const base: (string | number)[] = [
+          String(m.cid),
+          Math.round((Number(m.x) || 0) * 100) / 100,
+          Math.round((Number(m.z) || 0) * 100) / 100,
+          Math.round((Number(m.yaw) || 0) * 100) / 100,
+          Math.round((Number(m.speed) || 0) * 100) / 100,
+          typeof m.seatChair === 'number' ? m.seatChair : -1,
+        ];
+        if (aimTable >= 0 && aimTable <= 3) {
+          base.push(
+            aimTable,
+            Math.round((Number(m.aimAngle) || 0) * 1000) / 1000,
+            Math.round((Number(m.elev) || 5) * 10) / 10,
+            Math.round((Number(m.pull) || 0) * 1000) / 1000,
+            Math.round((Number(m.tipX) || 0) * 1000) / 1000,
+            Math.round((Number(m.tipY) || 0) * 1000) / 1000
+          );
+        }
+        poses.push(base);
+      }
+      if (poses.length > 0) {
+        this.broadcastHallJson({ __sys: 'hall_poses', poses });
+      }
+    }, 110);
+  }
+
+  private pushStateToParentHall(emptyReset = false) {
+    if (!this.room) return;
+    const parsed = parseHallTableCode(this.room.code);
+    if (!parsed) return;
+    const lm = this.room.liveMatch as {
+      balls?: Array<{ id: number; pos?: { x: number; y: number; z: number }; pocketed?: boolean }>;
+      match?: {
+        activePlayerIndex?: number;
+        players?: Array<{ score?: number }>;
+      };
+    } | null;
+    const compactBalls =
+      !emptyReset && Array.isArray(lm?.balls)
+        ? lm!.balls.map((b) => ({
+            id: Number(b.id) || 0,
+            x: Math.round((Number(b.pos?.x) || 0) * 1000) / 1000,
+            y: Math.round((Number(b.pos?.y) || 0) * 1000) / 1000,
+            z: Math.round((Number(b.pos?.z) || 0) * 1000) / 1000,
+            pocketed: Boolean(b.pocketed),
+          }))
+        : undefined;
+    const seats = !emptyReset && Array.isArray(this.room.seats)
+      ? this.room.seats
+          .filter((s) => !s.left)
+          .map((s, idx) => ({
+            name: s.name,
+            champion: s.champion,
+            score: Math.max(0, Math.floor(Number(lm?.match?.players?.[idx]?.score) || 0)),
+            ready: Boolean(s.ready),
+            isAdmin: Boolean(s.isAdmin),
+          }))
+      : [];
+    const status: 'empty' | 'waiting' | 'playing' =
+      emptyReset || seats.length === 0
+        ? 'empty'
+        : this.room.status === 'playing'
+        ? 'playing'
+        : 'waiting';
+    const hallStub = this.env.GAME_ROOM.get(
+      this.env.GAME_ROOM.idFromName(`HALL_${parsed.hallId.toUpperCase()}`)
+    );
+    void hallStub
+      .fetch('https://hall.internal/internal/hall-table-update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          hallId: parsed.hallId,
+          tableIndex: parsed.tableIndex,
+          roomCode: this.room.code,
+          gameMode: this.room.gameMode,
+          assistLevel: this.room.assistLevel,
+          targetScore: this.room.targetScore,
+          chalkEnabled: this.room.chalkEnabled !== false,
+          status,
+          players: seats,
+          maxPlayers: this.room.maxPlayers || 2,
+          spectators: this.room.spectators?.length || 0,
+          activePlayerIndex: Math.max(0, Math.floor(Number(lm?.match?.activePlayerIndex) || 0)),
+          balls: compactBalls,
+        }),
+      })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        const d = data as { watchers?: number } | null;
+        if (d && typeof d.watchers === 'number') {
+          this.setHallTableWatchers(d.watchers);
+        }
+      })
+      .catch(() => {});
+  }
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('{"__sys":"ping"}', '{"__sys":"pong"}'));
@@ -2626,6 +3454,40 @@ export class GameRoom extends DurableObject<Env> {
       if (this.room && this.lobbyListed) {
         this.lastLobbySyncedAt = this.room.updatedAt || Date.now();
         this.lastLobbySig = this.lobbyListingSignature(this.toPublic(this.room));
+      }
+      const savedHall = await this.ctx.storage.get<{ hallId: string; tables: HallTableRecord[] }>('hall_state');
+      if (savedHall && savedHall.hallId && Array.isArray(savedHall.tables) && savedHall.tables.length === 4) {
+        this.hallId = savedHall.hallId;
+        this.hallTables = savedHall.tables;
+        const liveCids = new Set<string>();
+        for (const s of this.ctx.getWebSockets('hall')) {
+          const m = s.deserializeAttachment() as Record<string, unknown> | null;
+          if (m?.kind === 'hall' && typeof m.cid === 'string' && m.cid) liveCids.add(m.cid);
+        }
+        let pruned = false;
+        for (const tbl of this.hallTables) {
+          if (tbl.players.length === 0) continue;
+          const beforeLen = tbl.players.length;
+          tbl.players = tbl.players.filter((p) => Boolean(p.cid && liveCids.has(p.cid)));
+          if (tbl.players.length !== beforeLen) {
+            pruned = true;
+            tbl.activePlayerIndex = 0;
+            tbl.balls = undefined;
+            tbl.matchState = undefined;
+            tbl.casualSettled = false;
+            tbl.shotCount = 0;
+            tbl.lastSettledShotSeq = 0;
+            if (tbl.players.length === 0) {
+              tbl.status = 'empty';
+            } else {
+              tbl.status = 'solo';
+              tbl.players[0].score = 0;
+            }
+          }
+        }
+        if (pruned) {
+          await this.persistHallState();
+        }
       }
     });
   }
@@ -2802,6 +3664,8 @@ export class GameRoom extends DurableObject<Env> {
 
   private async settleCasualOutcome(opts: {
     winnerSeat: number;
+    winnerTeam?: number;
+    forfeitSeat?: number;
     matchState?: { players?: Array<{ highRun?: number }>; shotCount?: number } | null;
   }) {
     if (!this.room || this.room.isRanked || this.room.casualSettled || !this.room.seats || this.room.seats.length < 2) {
@@ -2816,12 +3680,15 @@ export class GameRoom extends DurableObject<Env> {
     if (shotCount < 1) return;
     const startedAt = Number(this.room.liveMatch?.matchStartedAt) || 0;
     const durationMs = startedAt > 0 ? Math.max(0, Date.now() - startedAt) : 0;
-    if (durationMs < 10_000 && shotCount < 3) return;
+    if (durationMs < 8_000 && shotCount < 3) return;
     this.room.casualSettled = true;
     await this.persistRoom(true);
 
     const isTeam = this.room.teamSize === 2 && this.room.seats.length === 4;
-    const winTeam = this.room.seats[opts.winnerSeat]?.teamIndex ?? (opts.winnerSeat % 2);
+    const winTeam =
+      typeof opts.winnerTeam === 'number'
+        ? opts.winnerTeam
+        : this.room.seats[opts.winnerSeat]?.teamIndex ?? (opts.winnerSeat % 2);
     const outcomes = this.room.seats
       .map((seat, idx) => {
         if (!seat.userId) return null;
@@ -2831,6 +3698,7 @@ export class GameRoom extends DurableObject<Env> {
           userId: seat.userId,
           seat: idx,
           won,
+          forfeit: idx === opts.forfeitSeat,
           highRun,
         };
       })
@@ -2847,6 +3715,7 @@ export class GameRoom extends DurableObject<Env> {
           matchKey: `${this.room.code}_c${this.room.matchNum || 1}`,
           gameMode: this.room.gameMode || 'pool8',
           durationMs,
+          shotCount,
           outcomes,
         }),
       });
@@ -2900,6 +3769,11 @@ export class GameRoom extends DurableObject<Env> {
 
   private async syncLobbyDirectory(force = false, excludeWs?: WebSocket) {
     if (this.destroyed || !this.room) return;
+    if (parseHallTableCode(this.room.code)) {
+      const { totalLiveCount } = this.getPeerFlags(excludeWs);
+      this.pushStateToParentHall(totalLiveCount === 0);
+      return;
+    }
     const stub = this.env.LOBBY_HUB.get(this.env.LOBBY_HUB.idFromName('global-lobby'));
     const now = Date.now();
     const { hasHost, totalLiveCount } = this.getPeerFlags(excludeWs);
@@ -2959,6 +3833,27 @@ export class GameRoom extends DurableObject<Env> {
 
   private async removeFromLobbyDirectory(code: string) {
     if (!code) return;
+    if (parseHallTableCode(code)) {
+      const parsed = parseHallTableCode(code)!;
+      const hallStub = this.env.GAME_ROOM.get(
+        this.env.GAME_ROOM.idFromName(`HALL_${parsed.hallId.toUpperCase()}`)
+      );
+      void hallStub
+        .fetch('https://hall.internal/internal/hall-table-update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            hallId: parsed.hallId,
+            tableIndex: parsed.tableIndex,
+            roomCode: code,
+            status: 'empty',
+            players: [],
+            spectators: 0,
+          }),
+        })
+        .catch(() => {});
+      return;
+    }
     this.lobbyListed = false;
     this.lastLobbySig = '';
     this.lastLobbySyncedAt = 0;
@@ -3039,14 +3934,22 @@ export class GameRoom extends DurableObject<Env> {
 
   private async closeRoomAndDestroy(roleWhoClosed: 'host' | 'guest' = 'host', reason?: string) {
     this.destroyed = true;
-    if (this.room?.isRanked && this.room.status === 'playing' && !this.room.rankSettled) {
-      if (roleWhoClosed === 'host') {
-        const hostTeam = this.room.seats?.[0]?.teamIndex ?? 0;
-        const winTeam = hostTeam === 0 ? 1 : 0;
-        const oppSeat = Math.max(1, this.room.seats?.findIndex((s) => (s.teamIndex ?? 1) === winTeam && !s.left) ?? 1);
-        await this.settleRankedOutcome({ winnerSeat: oppSeat, winnerTeam: winTeam, forfeitSeat: 0 });
-      } else {
-        await this.settleRankedOutcome({ winnerSeat: 0, winnerTeam: this.room.seats?.[0]?.teamIndex ?? 0, forfeitSeat: 1 });
+    if (this.room?.status === 'playing') {
+      if (this.room.isRanked && !this.room.rankSettled) {
+        if (roleWhoClosed === 'host') {
+          const hostTeam = this.room.seats?.[0]?.teamIndex ?? 0;
+          const winTeam = hostTeam === 0 ? 1 : 0;
+          const oppSeat = Math.max(1, this.room.seats?.findIndex((s) => (s.teamIndex ?? 1) === winTeam && !s.left) ?? 1);
+          await this.settleRankedOutcome({ winnerSeat: oppSeat, winnerTeam: winTeam, forfeitSeat: 0 });
+        } else {
+          await this.settleRankedOutcome({ winnerSeat: 0, winnerTeam: this.room.seats?.[0]?.teamIndex ?? 0, forfeitSeat: 1 });
+        }
+      } else if (!this.room.isRanked && !this.room.casualSettled) {
+        const forfeitSeat = roleWhoClosed === 'host' ? 0 : 1;
+        const winSeat = roleWhoClosed === 'host'
+          ? Math.max(1, this.room.seats?.findIndex((s, i) => i !== 0 && !s.left) ?? 1)
+          : 0;
+        await this.settleCasualOutcome({ winnerSeat: winSeat, forfeitSeat, matchState: this.room.liveMatch?.match });
       }
     }
     const code = this.room?.code || '';
@@ -3087,6 +3990,13 @@ export class GameRoom extends DurableObject<Env> {
           winnerSeat: endCheck.winnerSeat,
           winnerTeam: endCheck.winnerTeam,
           forfeitSeat: seatIdx,
+        });
+      } else if (!this.room.isRanked && !this.room.casualSettled) {
+        await this.settleCasualOutcome({
+          winnerSeat: endCheck.winnerSeat ?? 0,
+          winnerTeam: endCheck.winnerTeam,
+          forfeitSeat: seatIdx,
+          matchState: this.room.liveMatch?.match,
         });
       }
       const winMsg = JSON.stringify({
@@ -3492,6 +4402,422 @@ export class GameRoom extends DurableObject<Env> {
     const url = new URL(request.url);
 
     // 0. Internal health-check & admin force-close endpoints (called by LobbyHub)
+    if (url.pathname === '/internal/hall-watchers' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as { watchers?: number };
+      this.setHallTableWatchers(Number(body.watchers) || 0);
+      return jsonResponse({ ok: true });
+    }
+
+    if (url.pathname === '/internal/hall-table-update' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as Partial<HallTableRecord> & {
+        hallId?: string;
+        tableIndex?: number;
+      };
+      const def = getHallDef(body.hallId);
+      const idx = Math.trunc(Number(body.tableIndex));
+      if (!def || !Number.isInteger(idx) || idx < 0 || idx > 3) {
+        return jsonResponse({ ok: false }, 400);
+      }
+      this.ensureHallInitialized(def.id);
+      const prev = this.hallTables[idx];
+      const next: HallTableRecord = {
+        ...prev,
+        ...(body.gameMode ? { gameMode: validMode(body.gameMode, prev.gameMode) } : {}),
+        ...(body.assistLevel ? { assistLevel: validAssist(body.assistLevel, prev.assistLevel) } : {}),
+        ...(typeof body.targetScore === 'number'
+          ? { targetScore: Math.max(5, Math.min(50, Math.round(body.targetScore))) }
+          : {}),
+        ...(typeof body.chalkEnabled === 'boolean' ? { chalkEnabled: body.chalkEnabled } : {}),
+        status:
+          body.status === 'playing' || body.status === 'waiting' || body.status === 'empty'
+            ? body.status
+            : prev.status,
+        players: Array.isArray(body.players) ? body.players.slice(0, 4) : prev.players,
+        maxPlayers:
+          typeof body.maxPlayers === 'number'
+            ? Math.max(2, Math.min(4, Math.trunc(body.maxPlayers)))
+            : prev.maxPlayers,
+        spectators: Math.max(0, Math.floor(Number(body.spectators) || 0)),
+        activePlayerIndex: Math.max(0, Math.floor(Number(body.activePlayerIndex) || 0)),
+        balls: body.status === 'empty' ? undefined : body.balls !== undefined ? body.balls : prev.balls,
+        calloutText: body.status === 'playing' ? '' : prev.calloutText,
+        calloutUntil: body.status === 'playing' ? 0 : prev.calloutUntil,
+      };
+      this.hallTables[idx] = next;
+      void this.persistHallState();
+      this.broadcastHallJson({ __sys: 'hall_table_update', table: next });
+      if (prev.status !== next.status) {
+        this.pushHallStatsToLobby();
+      }
+      return jsonResponse({ ok: true, watchers: this.countTableWatchers(idx) });
+    }
+
+    if (url.pathname === '/internal/hall-table-balls' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as {
+        hallId?: string;
+        tableIndex?: number;
+        balls?: Array<{ id: number; x: number; y: number; z: number; pocketed?: boolean }>;
+      };
+      const def = getHallDef(body.hallId);
+      const idx = Math.trunc(Number(body.tableIndex));
+      if (!def || !Number.isInteger(idx) || idx < 0 || idx > 3 || !Array.isArray(body.balls)) {
+        return jsonResponse({ ok: false, watchers: 0 }, 400);
+      }
+      this.ensureHallInitialized(def.id);
+      const payload = JSON.stringify({
+        __sys: 'hall_table_balls',
+        table: idx,
+        balls: body.balls,
+      });
+      let watchers = 0;
+      for (const w of this.getHallSockets()) {
+        const m = w.deserializeAttachment() as Record<string, unknown> | null;
+        if (m?.kind === 'hall' && m.nearTable === idx) {
+          watchers += 1;
+          try {
+            w.send(payload);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return jsonResponse({ ok: true, watchers });
+    }
+
+    if (url.pathname === '/internal/hall-policy' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as {
+        hallId?: string;
+        mode?: string;
+        maxPlayers?: number;
+        notice?: string;
+        unlocked?: boolean;
+      };
+      const def = getHallDef(body.hallId || this.hallId);
+      if (def) this.ensureHallInitialized(def.id);
+      if (body.mode === 'open' || body.mode === 'closed' || body.mode === 'auto') {
+        this.hallAccessMode = body.mode;
+      }
+      if (typeof body.maxPlayers === 'number' && Number.isFinite(body.maxPlayers)) {
+        this.hallMaxPlayers = Math.max(4, Math.min(24, Math.trunc(body.maxPlayers)));
+      }
+      if (typeof body.notice === 'string') {
+        this.hallNoticeRuntime = sanitizeStr(body.notice, 90, '');
+      }
+      if (typeof body.unlocked === 'boolean') {
+        this.hallUnlockedRuntime = body.unlocked;
+      }
+      this.hallPolicySyncedAt = Date.now();
+      return jsonResponse({ ok: true });
+    }
+
+    if (url.pathname === '/internal/hall-admin-detail' && request.method === 'GET') {
+      const def = getHallDef(url.searchParams.get('hall') || this.hallId);
+      if (!def) return jsonResponse({ ok: false, tables: [], visitors: [] }, 400);
+      this.ensureHallInitialized(def.id);
+      const tableByCid = new Map<string, number>();
+      for (const tbl of this.hallTables) {
+        for (const p of tbl.players || []) {
+          if (p.cid) tableByCid.set(p.cid, tbl.index);
+        }
+      }
+      const visitors = this.getHallVisitorsList().map((v) => ({
+        ...v,
+        playingTable: tableByCid.has(String(v.cid)) ? tableByCid.get(String(v.cid)) : -1,
+      }));
+      return jsonResponse({
+        ok: true,
+        hallId: def.id,
+        tables: this.hallTables,
+        visitors,
+      });
+    }
+
+    if (url.pathname === '/internal/hall-admin-action' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as {
+        action?: string;
+        hallId?: string;
+        tableIndex?: number;
+        cid?: string;
+        text?: string;
+        reason?: string;
+      };
+      const def = getHallDef(body.hallId || this.hallId);
+      if (!def) return jsonResponse({ ok: false, error: 'Không tìm thấy sảnh.' }, 400);
+      this.ensureHallInitialized(def.id);
+      const action = String(body.action || '').trim();
+
+      if (action === 'broadcast_notice') {
+        const cleanText = sanitizeStr(body.text, 110, '');
+        if (!cleanText) return jsonResponse({ ok: false, error: 'Vui lòng nhập nội dung thông báo.' }, 400);
+        const sockets = this.getHallSockets();
+        this.broadcastHallJson({
+          __sys: 'hall_callout',
+          table: -1,
+          text: `[Admin] ${cleanText}`,
+          until: Date.now() + 12_000,
+        });
+        return jsonResponse({ ok: true, delivered: sockets.length, detail: `Broadcast to ${def.id}: ${cleanText}` });
+      }
+
+      if (action === 'reset_table') {
+        const idx = Math.trunc(Number(body.tableIndex));
+        if (!Number.isInteger(idx) || idx < 0 || idx > 3) {
+          return jsonResponse({ ok: false, error: 'Số thứ tự bàn không hợp lệ.' }, 400);
+        }
+        const tbl = this.hallTables[idx];
+        for (const p of tbl.players) {
+          if (p.cid) this.clearHallDisconnectTimer(p.cid);
+        }
+        tbl.status = 'empty';
+        tbl.players = [];
+        tbl.spectators = 0;
+        tbl.activePlayerIndex = 0;
+        tbl.balls = undefined;
+        tbl.matchState = undefined;
+        tbl.calloutText = '';
+        tbl.calloutUntil = 0;
+        tbl.shotCount = 0;
+        tbl.lastSettledShotSeq = 0;
+        void this.persistHallState();
+        this.broadcastHallJson({ __sys: 'hall_table_reset', table: idx, reason: `Quản trị viên đã làm mới Bàn 0${idx + 1}.` });
+        this.broadcastHallJson({ __sys: 'hall_table_update', table: tbl });
+        this.pushHallStatsToLobby();
+        return jsonResponse({ ok: true, detail: `Reset table ${idx + 1} in ${def.id}` });
+      }
+
+      if (action === 'kick_visitor') {
+        const targetCid = sanitizeStr(body.cid, 48, '');
+        if (!targetCid) return jsonResponse({ ok: false, error: 'Thiếu mã khách cần mời ra.' }, 400);
+        const reason = sanitizeStr(body.reason, 110, 'Quản trị viên đã mời bạn rời khỏi sảnh.');
+        let kickedName = '';
+        for (const sock of this.getHallSockets()) {
+          const m = sock.deserializeAttachment() as Record<string, unknown> | null;
+          if (!m || m.kind !== 'hall' || String(m.cid) !== targetCid) continue;
+          if (m.isAdmin) {
+            return jsonResponse({ ok: false, error: 'Không thể mời quản trị viên khỏi sảnh.' }, 400);
+          }
+          kickedName = String(m.name || targetCid);
+          this.clearHallDisconnectTimer(targetCid);
+          this.removeCidFromHallTables(targetCid, sock);
+          try {
+            sock.send(JSON.stringify({ __sys: 'hall_kicked', reason }));
+            sock.close(4010, 'admin_kick');
+          } catch {
+            // ignore
+          }
+          this.broadcastHallJson({ __sys: 'hall_leave', cid: targetCid }, sock);
+          this.pushHallStatsToLobby(sock);
+          break;
+        }
+        if (!kickedName) return jsonResponse({ ok: false, error: 'Người chơi không còn trong sảnh này.' }, 400);
+        return jsonResponse({ ok: true, detail: `Kicked ${kickedName} from ${def.id}` });
+      }
+
+      return jsonResponse({ ok: false, error: 'Hành động quản trị sảnh không hợp lệ.' }, 400);
+    }
+
+    if (url.pathname === '/ws/hall') {
+      if (request.headers.get('Upgrade') !== 'websocket') {
+        return new Response('Expected WebSocket', { status: 426 });
+      }
+      const def = getHallDef(url.searchParams.get('hall'));
+      if (!def) return new Response('Invalid hall', { status: 400 });
+      this.ensureHallInitialized(def.id);
+
+      // Sync latest Admin hall policy from LobbyHub if stale (> 8s or cold DO start)
+      if (Date.now() - this.hallPolicySyncedAt > 8_000) {
+        try {
+          const lobbyStub = this.env.LOBBY_HUB.get(this.env.LOBBY_HUB.idFromName('global-lobby'));
+          const pRes = await lobbyStub.fetch(`https://lobby.internal/internal/hall-policy?hall=${def.id}`);
+          if (pRes.ok) {
+            const pData = (await pRes.json()) as {
+              mode?: string;
+              maxPlayers?: number;
+              notice?: string;
+              unlocked?: boolean;
+            };
+            if (pData.mode === 'open' || pData.mode === 'closed' || pData.mode === 'auto') {
+              this.hallAccessMode = pData.mode;
+            }
+            if (typeof pData.maxPlayers === 'number' && Number.isFinite(pData.maxPlayers)) {
+              this.hallMaxPlayers = Math.max(4, Math.min(24, Math.trunc(pData.maxPlayers)));
+            }
+            if (typeof pData.notice === 'string') {
+              this.hallNoticeRuntime = sanitizeStr(pData.notice, 90, '');
+            }
+            if (typeof pData.unlocked === 'boolean') {
+              this.hallUnlockedRuntime = pData.unlocked;
+            }
+            this.hallPolicySyncedAt = Date.now();
+          }
+        } catch {
+          // keep cached runtime policy
+        }
+      }
+
+      const cid = sanitizeStr(url.searchParams.get('cid'), 48, '') || `hv_${randomRoomCode()}`;
+      const verifiedUid = sanitizeStr(request.headers.get('X-Verified-Uid'), 48, '');
+      let verifiedName = '';
+      try {
+        verifiedName = sanitizeStr(decodeURIComponent(request.headers.get('X-Verified-Name') || ''), 22, '');
+      } catch {
+        verifiedName = '';
+      }
+      const verifiedAdmin = request.headers.get('X-Verified-Admin') === '1';
+      const verifiedCoAdmin = !verifiedAdmin && request.headers.get('X-Verified-Role') === 'coadmin';
+      const verifiedBadge = request.headers.get('X-Verified-Verified') === '1';
+      const rawName = verifiedName || sanitizeStr(url.searchParams.get('name'), 22, 'Cơ thủ');
+      const safeName = !verifiedAdmin && isReservedAdminDisplayName(rawName) ? 'Cơ thủ' : rawName;
+      const champion = validHallChamp(url.searchParams.get('champ'));
+      const cue = validHallCue(url.searchParams.get('cue'));
+
+      // Replace duplicate tab with same cid
+      let replacedExisting = false;
+      for (const existing of this.getHallSockets()) {
+        const m = existing.deserializeAttachment() as Record<string, unknown> | null;
+        if (m?.kind === 'hall' && m.cid === cid) {
+          replacedExisting = true;
+          try {
+            existing.close(1000, 'replaced');
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      const currentCount = this.getHallSockets().filter((w) => {
+        const m = w.deserializeAttachment() as Record<string, unknown> | null;
+        return m?.kind === 'hall' && m.cid !== cid;
+      }).length;
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+
+      if (this.hallAccessMode === 'closed' && !verifiedAdmin) {
+        this.ctx.acceptWebSocket(server);
+        try {
+          server.send(
+            JSON.stringify({
+              __sys: 'hall_rejected',
+              reason: this.hallNoticeRuntime
+                ? `Sảnh ${def.name} đang bảo trì: ${this.hallNoticeRuntime}`
+                : `Sảnh ${def.name} hiện đang tạm khóa để bảo trì.`,
+            })
+          );
+          server.close(4008, 'hall_closed');
+        } catch {
+          // ignore
+        }
+        return new Response(null, { status: 101, webSocket: client });
+      }
+
+      if (!this.hallUnlockedRuntime && !verifiedAdmin) {
+        this.ctx.acceptWebSocket(server);
+        try {
+          server.send(
+            JSON.stringify({
+              __sys: 'hall_rejected',
+              reason: `Sảnh ${def.name} chưa mở. Vui lòng chọn sảnh đang hoạt động.`,
+            })
+          );
+          server.close(4007, 'hall_locked');
+        } catch {
+          // ignore
+        }
+        return new Response(null, { status: 101, webSocket: client });
+      }
+
+      if (currentCount >= this.hallMaxPlayers && !verifiedAdmin) {
+        this.ctx.acceptWebSocket(server);
+        try {
+          server.send(
+            JSON.stringify({
+              __sys: 'hall_rejected',
+              reason: `Sảnh ${def.name} đã đủ ${this.hallMaxPlayers}/${this.hallMaxPlayers} người.`,
+            })
+          );
+          server.close(4009, 'hall_full');
+        } catch {
+          // ignore
+        }
+        return new Response(null, { status: 101, webSocket: client });
+      }
+
+      this.clearHallDisconnectTimer(cid);
+      const rejoinTbl = this.hallTables.find((t) => t.players.some((p) => p.cid === cid)) || null;
+      const spawnX = Number(url.searchParams.get('x')) || 0;
+      const spawnZ = Number(url.searchParams.get('z')) || 0;
+      const spawnYaw = Number(url.searchParams.get('yaw')) || 0;
+      const attachment = {
+        kind: 'hall',
+        hallId: def.id,
+        cid,
+        uid: verifiedUid,
+        name: safeName,
+        champion,
+        cue,
+        isAdmin: verifiedAdmin,
+        isCoAdmin: verifiedCoAdmin,
+        isVerified: verifiedBadge,
+        x: Math.max(-25, Math.min(25, spawnX)),
+        z: Math.max(-25, Math.min(25, spawnZ)),
+        yaw: Number.isFinite(spawnYaw) ? spawnYaw : 0,
+        speed: 0,
+        seatChair: -1,
+        nearTable: rejoinTbl ? rejoinTbl.index : -1,
+        aimTable: -1,
+      };
+      this.ctx.acceptWebSocket(server, ['hall']);
+      server.serializeAttachment(attachment);
+
+      try {
+        server.send(
+          JSON.stringify({
+            __sys: 'hall_snapshot',
+            hallId: def.id,
+            selfCid: cid,
+            tables: this.hallTables,
+            visitors: this.getHallVisitorsList(server),
+          })
+        );
+      } catch {
+        // ignore
+      }
+      if (rejoinTbl) {
+        this.broadcastHallTableNear(
+          rejoinTbl.index,
+          { __sys: 'hall_callout', table: rejoinTbl.index, text: `${safeName} đã kết nối lại bàn!` },
+          server
+        );
+      }
+      this.broadcastHallJson(
+        {
+          __sys: 'hall_join',
+          visitor: {
+            cid,
+            uid: verifiedUid || undefined,
+            name: safeName,
+            champion,
+            cue,
+            isAdmin: verifiedAdmin,
+            isCoAdmin: verifiedCoAdmin,
+            isVerified: verifiedBadge,
+            x: attachment.x,
+            z: attachment.z,
+            yaw: attachment.yaw,
+            speed: 0,
+            seatChair: -1,
+            nearTable: -1,
+          },
+        },
+        server
+      );
+      this.pushHallStatsToLobby(
+        undefined,
+        !rejoinTbl && !replacedExisting ? { key: verifiedUid || cid, name: safeName } : undefined
+      );
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
     if (url.pathname === '/internal/health-check' && request.method === 'POST') {
       const code = sanitizeCode(url.searchParams.get('code') || this.room?.code);
       const alive = await this.evaluateRoomHealth();
@@ -3728,6 +5054,13 @@ export class GameRoom extends DurableObject<Env> {
         this.room.hostDisconnectedAt = null;
         this.room.lastHostAliveAt = wsNow;
         if (clientId) this.room.hostClientId = clientId;
+        if (this.hallTableWatchers > 0) {
+          try {
+            server.send(JSON.stringify({ __sys: 'hall_watchers', count: this.hallTableWatchers }));
+          } catch {
+            // ignore
+          }
+        }
       } else if (role === 'guest') {
         this.room.guestDisconnectedAt = null;
         if (clientId) {
@@ -4053,8 +5386,393 @@ export class GameRoom extends DurableObject<Env> {
       }
     }
 
-    const meta = ws.deserializeAttachment() as WsMeta | null;
-    if (!meta) return;
+    const rawAttach = ws.deserializeAttachment() as Record<string, unknown> | null;
+    if (!rawAttach) return;
+
+    // --- Social Hall WebSocket Handler ---
+    if (rawAttach.kind === 'hall') {
+      if (typeof message !== 'string') return;
+      if (message === '{"__sys":"ping"}') {
+        try {
+          ws.send('{"__sys":"pong"}');
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (!message.startsWith('{"__sys":')) return;
+      try {
+        const sys = JSON.parse(message) as Record<string, unknown>;
+        const cid = String(rawAttach.cid || '');
+        if (this.hallId) this.ensureHallInitialized(this.hallId);
+        else if (typeof rawAttach.hallId === 'string') this.ensureHallInitialized(rawAttach.hallId);
+
+        if (sys.__sys === 'hall_pose') {
+          const x = Number(sys.x);
+          const z = Number(sys.z);
+          const yaw = Number(sys.yaw);
+          const speed = Number(sys.speed);
+          const seatChair = typeof sys.seatChair === 'number' ? Math.trunc(sys.seatChair) : -1;
+          if (!Number.isFinite(x) || !Number.isFinite(z)) return;
+          rawAttach.x = Math.max(-25, Math.min(25, x));
+          rawAttach.z = Math.max(-25, Math.min(25, z));
+          rawAttach.yaw = Number.isFinite(yaw) ? yaw : 0;
+          rawAttach.speed = Number.isFinite(speed) ? Math.max(0, Math.min(6, speed)) : 0;
+          rawAttach.seatChair = Math.max(-1, Math.min(32, seatChair));
+          const aimTable = typeof sys.aimTable === 'number' ? Math.trunc(sys.aimTable) : -1;
+          if (aimTable >= 0 && aimTable <= 3) {
+            const aimAngle = Number(sys.aimAngle);
+            const elev = Number(sys.elev);
+            const pull = Number(sys.pull);
+            const tipX = Number(sys.tipX);
+            const tipY = Number(sys.tipY);
+            rawAttach.aimTable = aimTable;
+            rawAttach.aimAngle = Number.isFinite(aimAngle) ? aimAngle : 0;
+            rawAttach.elev = Number.isFinite(elev) ? Math.max(4, Math.min(65, elev)) : 5;
+            rawAttach.pull = Number.isFinite(pull) ? Math.max(0, Math.min(1, pull)) : 0;
+            rawAttach.tipX = Number.isFinite(tipX) ? Math.max(-0.85, Math.min(0.85, tipX)) : 0;
+            rawAttach.tipY = Number.isFinite(tipY) ? Math.max(-0.85, Math.min(0.85, tipY)) : 0;
+          } else {
+            rawAttach.aimTable = -1;
+          }
+          ws.serializeAttachment(rawAttach);
+          this.hallDirtyPoseCids.add(cid);
+          this.scheduleHallPoseFlush();
+          return;
+        }
+        if (sys.__sys === 'hall_near') {
+          const prevNear = typeof rawAttach.nearTable === 'number' ? rawAttach.nearTable : -1;
+          const nextNear =
+            typeof sys.table === 'number' && sys.table >= 0 && sys.table <= 3
+              ? Math.trunc(sys.table)
+              : -1;
+          if (prevNear !== nextNear) {
+            rawAttach.nearTable = nextNear;
+            ws.serializeAttachment(rawAttach);
+            if (prevNear >= 0) this.notifyLinkedTableWatchers(prevNear);
+            if (nextNear >= 0) this.notifyLinkedTableWatchers(nextNear);
+          }
+          return;
+        }
+        if (sys.__sys === 'hall_emote') {
+          const eid = String(sys.emoteId || '');
+          if (!['laugh', 'clap', 'jump', 'wave', 'flex', 'shrug', 'cue_flex'].includes(eid)) return;
+          this.broadcastHallJson({ __sys: 'hall_emote', cid, emoteId: eid }, ws);
+          return;
+        }
+        if (sys.__sys === 'hall_cue') {
+          const nextCue = validHallCue(sys.cue);
+          rawAttach.cue = nextCue;
+          ws.serializeAttachment(rawAttach);
+          this.broadcastHallJson({ __sys: 'hall_cue', cid, cue: nextCue }, ws);
+          return;
+        }
+        if (sys.__sys === 'hall_chat') {
+          const lastAt = this.hallChatRate.get(cid) || 0;
+          if (now - lastAt < 1200) return;
+          const cleanText = sanitizeStr(sys.text, 60, '').replace(/[\r\n\t<>]/g, ' ').trim();
+          if (!cleanText) return;
+          this.hallChatRate.set(cid, now);
+          this.broadcastHallJson({
+            __sys: 'hall_chat',
+            cid,
+            name: String(rawAttach.name || 'Cơ thủ'),
+            isAdmin: Boolean(rawAttach.isAdmin),
+            isCoAdmin: Boolean(rawAttach.isCoAdmin),
+            isVerified: Boolean(rawAttach.isVerified),
+            text: cleanText,
+            ts: now,
+          });
+          return;
+        }
+        if (sys.__sys === 'hall_table_config') {
+          const idx = Math.trunc(Number(sys.table));
+          if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+          const tbl = this.hallTables[idx];
+          if (!tbl || tbl.status === 'playing') return;
+          if (tbl.players.length > 0 && tbl.players[0].cid && tbl.players[0].cid !== cid) return;
+          tbl.gameMode = validMode(sys.gameMode, tbl.gameMode);
+          tbl.assistLevel = validAssist(sys.assistLevel, tbl.assistLevel);
+          if (typeof sys.targetScore === 'number' && Number.isFinite(sys.targetScore)) {
+            tbl.targetScore = Math.max(5, Math.min(50, Math.round(sys.targetScore)));
+          }
+          if (typeof sys.chalkEnabled === 'boolean') {
+            tbl.chalkEnabled = sys.chalkEnabled;
+          }
+          tbl.balls = undefined;
+          tbl.matchState = undefined;
+          void this.persistHallState();
+          this.broadcastHallJson({ __sys: 'hall_table_update', table: tbl, configChanged: true });
+          return;
+        }
+        if (sys.__sys === 'hall_table_join') {
+          const idx = Math.trunc(Number(sys.table));
+          if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+          const tbl = this.hallTables[idx];
+          if (!tbl) return;
+          // Already seated at this table -> just acknowledge
+          const already = tbl.players.findIndex((p) => p.cid === cid);
+          if (already >= 0) {
+            ws.send(JSON.stringify({ __sys: 'hall_table_joined', table: tbl, seat: already }));
+            return;
+          }
+          if (tbl.players.length >= 2) {
+            ws.send(JSON.stringify({ __sys: 'hall_callout', table: idx, text: 'Bàn đã đủ 2 người — bạn có thể đứng ngay cạnh xem trực tiếp.' }));
+            return;
+          }
+          // Leave any other table first
+          this.clearHallDisconnectTimer(cid);
+          this.removeCidFromHallTables(cid);
+          const seatIdx = tbl.players.length;
+          const visitorUid = typeof rawAttach.uid === 'string' && rawAttach.uid ? rawAttach.uid : undefined;
+          tbl.players.push({
+            cid,
+            ...(visitorUid ? { uid: visitorUid } : {}),
+            name: String(rawAttach.name || 'Cơ thủ'),
+            champion: String(rawAttach.champion || 'braum'),
+            cue: String(rawAttach.cue || 'classic'),
+            score: 0,
+            ready: true,
+            isAdmin: Boolean(rawAttach.isAdmin),
+          });
+          if (tbl.players.length === 1) {
+            tbl.status = 'solo';
+            tbl.activePlayerIndex = 0;
+            tbl.balls = undefined;
+            tbl.matchState = undefined;
+            tbl.casualSettled = false;
+            tbl.shotCount = 0;
+            tbl.lastSettledShotSeq = 0;
+          } else {
+            tbl.status = 'playing';
+            tbl.activePlayerIndex = 0;
+            tbl.players.forEach((p) => { p.score = 0; });
+            tbl.balls = undefined;
+            tbl.matchState = undefined;
+            tbl.calloutText = '';
+            tbl.calloutUntil = 0;
+            tbl.matchNum = (Number(tbl.matchNum) || 0) + 1;
+            tbl.matchStartedAt = Date.now();
+            tbl.shotCount = 0;
+            tbl.lastSettledShotSeq = 0;
+            tbl.casualSettled = false;
+          }
+          rawAttach.nearTable = idx;
+          ws.serializeAttachment(rawAttach);
+          void this.persistHallState();
+          this.broadcastHallJson({ __sys: 'hall_table_update', table: tbl });
+          ws.send(JSON.stringify({ __sys: 'hall_table_joined', table: tbl, seat: seatIdx }));
+          if (tbl.status === 'playing') {
+            this.broadcastHallTableNear(idx, { __sys: 'hall_table_start', table: tbl }, ws);
+          }
+          this.pushHallStatsToLobby();
+          return;
+        }
+        if (sys.__sys === 'hall_table_leave') {
+          this.clearHallDisconnectTimer(cid);
+          this.removeCidFromHallTables(cid);
+          ws.send(JSON.stringify({ __sys: 'hall_table_left' }));
+          return;
+        }
+        if (sys.__sys === 'hall_table_shot') {
+          const idx = Math.trunc(Number(sys.table));
+          if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+          const tbl = this.hallTables[idx];
+          if (!tbl) return;
+          const seatIdx = tbl.players.findIndex((p) => p.cid === cid);
+          if (seatIdx < 0) return;
+          if (tbl.status === 'playing' && tbl.activePlayerIndex !== seatIdx) return;
+          tbl.shotCount = (Number(tbl.shotCount) || 0) + 1;
+          void this.persistHallState();
+          this.broadcastHallTableNear(
+            idx,
+            {
+              __sys: 'hall_table_shot',
+              table: idx,
+              shooterSeat: seatIdx,
+              shooterCid: cid,
+              shotSeq: tbl.shotCount,
+              params: sys.params,
+              ballsBefore: sys.ballsBefore,
+            },
+            ws
+          );
+          return;
+        }
+        if (sys.__sys === 'hall_table_settled') {
+          const idx = Math.trunc(Number(sys.table));
+          if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+          const tbl = this.hallTables[idx];
+          if (!tbl) return;
+          const seatIdx = tbl.players.findIndex((p) => p.cid === cid);
+          if (seatIdx < 0) return;
+          const isTimeout = sys.isTimeout === true;
+          const isFallback = sys.fallback === true;
+          const reqShotSeq = typeof sys.shotSeq === 'number' && sys.shotSeq > 0 ? Math.trunc(sys.shotSeq) : 0;
+          if (isTimeout) {
+            if (tbl.status === 'playing' && tbl.activePlayerIndex !== seatIdx) return;
+            tbl.shotCount = (Number(tbl.shotCount) || 0) + 1;
+          } else if (isFallback) {
+            if ((tbl.lastSettledShotSeq || 0) >= (tbl.shotCount || 0)) return;
+          } else if (reqShotSeq > 0 && reqShotSeq <= (tbl.lastSettledShotSeq || 0)) {
+            return;
+          }
+          tbl.lastSettledShotSeq = tbl.shotCount || 0;
+          if (Array.isArray(sys.balls)) {
+            tbl.balls = (sys.balls as Array<{ id: number; x: number; y: number; z: number; pocketed?: boolean }>).slice(0, 16);
+          }
+          if (Array.isArray(sys.scores)) {
+            (sys.scores as number[]).forEach((sc, i) => {
+              if (tbl.players[i]) tbl.players[i].score = Math.max(0, Math.floor(Number(sc) || 0));
+            });
+          }
+          if (typeof sys.activePlayerIndex === 'number') {
+            tbl.activePlayerIndex = Math.max(0, Math.min(Math.max(0, tbl.players.length - 1), Math.trunc(sys.activePlayerIndex)));
+          }
+          if (sys.matchState !== undefined) {
+            tbl.matchState = sys.matchState;
+          }
+          void this.persistHallState();
+          this.broadcastHallJson({
+            __sys: 'hall_table_update',
+            table: tbl,
+            settled: true,
+            settledByCid: cid,
+            shotSeq: tbl.shotCount || 0,
+          });
+          const ms = tbl.matchState as { gameOver?: boolean; winnerIndex?: number; shotCount?: number; players?: Array<{ highRun?: number }> } | null;
+          if (tbl.status === 'playing' && !tbl.casualSettled && ms?.gameOver === true && typeof ms.winnerIndex === 'number') {
+            void this.settleWorkerHallTable(tbl, ms.winnerIndex, -1, ms);
+          }
+          return;
+        }
+        if (sys.__sys === 'hall_table_chalk') {
+          const idx = Math.trunc(Number(sys.table));
+          if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+          const tbl = this.hallTables[idx];
+          if (!tbl) return;
+          const seatIdx = tbl.players.findIndex((p) => p.cid === cid);
+          if (seatIdx < 0) return;
+          const cubeIndex = sys.cubeIndex === 1 ? 1 : 0;
+          let validNextSpot: { x: number; z: number; yaw: number; uses: number } | undefined;
+          if (sys.nextSpot && typeof sys.nextSpot === 'object') {
+            const ns = sys.nextSpot as { x?: unknown; z?: unknown; yaw?: unknown; uses?: unknown };
+            const nx = Number(ns.x);
+            const nz = Number(ns.z);
+            const nyaw = Number(ns.yaw) || 0;
+            const nuses = Math.max(0, Math.min(2, Math.trunc(Number(ns.uses) || 0)));
+            if (Number.isFinite(nx) && Number.isFinite(nz) && Math.abs(nx) <= 1.7 && Math.abs(nz) <= 1.0) {
+              validNextSpot = {
+                x: Math.round(nx * 1000) / 1000,
+                z: Math.round(nz * 1000) / 1000,
+                yaw: Math.round(nyaw * 1000) / 1000,
+                uses: nuses,
+              };
+            }
+          }
+          const ms = tbl.matchState as {
+            players?: Array<{ chalkCharges?: number; noChalkStreak?: number }>;
+            chalkSpot?: { x: number; z: number; yaw: number; uses?: number } | null;
+            chalkSpots?: Array<{ x: number; z: number; yaw: number; uses?: number }>;
+          } | undefined;
+          if (ms?.players?.[seatIdx]) {
+            ms.players[seatIdx].chalkCharges = 3;
+            ms.players[seatIdx].noChalkStreak = 0;
+            if (validNextSpot) {
+              const spots = Array.isArray(ms.chalkSpots) && ms.chalkSpots.length >= 2
+                ? ms.chalkSpots.slice(0, 2).map((s) => ({ ...s }))
+                : [{ ...(ms.chalkSpot || validNextSpot) }, { ...validNextSpot }];
+              spots[cubeIndex] = { ...validNextSpot };
+              ms.chalkSpots = spots;
+              ms.chalkSpot = { ...spots[0] };
+            }
+            void this.persistHallState();
+          }
+          this.broadcastHallTableNear(
+            idx,
+            {
+              __sys: 'hall_table_chalk',
+              table: idx,
+              seat: seatIdx,
+              cid,
+              cubeIndex,
+              ...(validNextSpot ? { nextSpot: validNextSpot } : {}),
+            },
+            ws
+          );
+          return;
+        }
+        if (sys.__sys === 'hall_table_place_ball') {
+          const idx = Math.trunc(Number(sys.table));
+          if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+          const tbl = this.hallTables[idx];
+          if (!tbl || !tbl.players.some((p) => p.cid === cid)) return;
+          this.broadcastHallTableNear(
+            idx,
+            {
+              __sys: 'hall_table_place_ball',
+              table: idx,
+              x: Number(sys.x) || 0,
+              z: Number(sys.z) || 0,
+              cueBallId: Number(sys.cueBallId) || 0,
+            },
+            ws
+          );
+          return;
+        }
+        if (sys.__sys === 'hall_table_rematch') {
+          const idx = Math.trunc(Number(sys.table));
+          if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+          const tbl = this.hallTables[idx];
+          if (!tbl || !tbl.players.some((p) => p.cid === cid)) return;
+          tbl.players.forEach((p) => { p.score = 0; });
+          tbl.activePlayerIndex = 0;
+          tbl.balls = undefined;
+          tbl.matchState = undefined;
+          tbl.matchNum = (Number(tbl.matchNum) || 0) + 1;
+          tbl.matchStartedAt = Date.now();
+          tbl.shotCount = 0;
+          tbl.lastSettledShotSeq = 0;
+          tbl.casualSettled = false;
+          void this.persistHallState();
+          this.broadcastHallJson({ __sys: 'hall_table_update', table: tbl });
+          this.broadcastHallTableNear(idx, { __sys: 'hall_table_start', table: tbl });
+          return;
+        }
+        if (sys.__sys === 'hall_table_callout') {
+          const idx = Math.trunc(Number(sys.table));
+          if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+          const tbl = this.hallTables[idx];
+          if (!tbl || tbl.status === 'playing') return;
+          const lastCallout = this.hallCalloutRate.get(idx) || 0;
+          if (now - lastCallout < 20_000) return;
+          this.hallCalloutRate.set(idx, now);
+          const modeLabels: Record<string, string> = {
+            pool8: '8 bi',
+            pool9: '9 bi',
+            libre: 'Líp',
+            carom3c: '3 băng',
+          };
+          const modeLbl = modeLabels[tbl.gameMode] || tbl.gameMode;
+          const sender = String(rawAttach.name || 'Cơ thủ');
+          tbl.calloutText = `${sender} hô kèo · Bàn ${idx + 1} (${modeLbl})`;
+          tbl.calloutUntil = now + 18_000;
+          this.broadcastHallJson({ __sys: 'hall_table_update', table: tbl });
+          this.broadcastHallJson({
+            __sys: 'hall_callout',
+            table: idx,
+            text: tbl.calloutText,
+            until: tbl.calloutUntil,
+          });
+          return;
+        }
+      } catch {
+        // ignore malformed hall control frame
+      }
+      return;
+    }
+
+    const meta = rawAttach as unknown as WsMeta;
 
     if (typeof message !== 'string' || !this.room) return;
     if (!message.startsWith('{"__sys":')) {
@@ -4092,6 +5810,52 @@ export class GameRoom extends DurableObject<Env> {
         void this.syncLobbyDirectory();
       } else if (now - this.lastSqlFlushAt >= SQL_FLUSH_INTERVAL_MS) {
         void this.persistRoom(false);
+      }
+      // Ultra-light <5m Hall live-ball relay: ONLY fires when a visitor in the parent Hall is within 5m of this table!
+      if (
+        this.hallTableWatchers > 0 &&
+        now - this.lastHallBallsPushAt >= 180 &&
+        message.includes('"live_balls"')
+      ) {
+        const parsedHall = parseHallTableCode(this.room.code);
+        if (parsedHall) {
+          try {
+            const pkt = JSON.parse(message) as { type?: string; balls?: Array<number[]> };
+            if (pkt.type === 'live_balls' && Array.isArray(pkt.balls)) {
+              this.lastHallBallsPushAt = now;
+              const compact = pkt.balls.map((t) => ({
+                id: Number(t[0]) || 0,
+                x: Math.round((Number(t[1]) || 0) * 1000) / 1000,
+                y: Math.round((Number(t[2]) || 0) * 1000) / 1000,
+                z: Math.round((Number(t[3]) || 0) * 1000) / 1000,
+                pocketed: ((Number(t[14]) || 0) & 1) !== 0,
+              }));
+              const hallStub = this.env.GAME_ROOM.get(
+                this.env.GAME_ROOM.idFromName(`HALL_${parsedHall.hallId.toUpperCase()}`)
+              );
+              void hallStub
+                .fetch('https://hall.internal/internal/hall-table-balls', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    hallId: parsedHall.hallId,
+                    tableIndex: parsedHall.tableIndex,
+                    balls: compact,
+                  }),
+                })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((d) => {
+                  const res = d as { watchers?: number } | null;
+                  if (res && typeof res.watchers === 'number') {
+                    this.setHallTableWatchers(res.watchers);
+                  }
+                })
+                .catch(() => {});
+            }
+          } catch {
+            // ignore
+          }
+        }
       }
       return;
     }
@@ -4173,7 +5937,60 @@ export class GameRoom extends DurableObject<Env> {
 
   private async handleWsLeave(ws: WebSocket) {
     this.wsRateWindows.delete(ws);
-    const meta = ws.deserializeAttachment() as WsMeta | null;
+    const rawAttach = ws.deserializeAttachment() as Record<string, unknown> | null;
+    if (rawAttach?.kind === 'hall') {
+      const cid = String(rawAttach.cid || '');
+      const prevNear = typeof rawAttach.nearTable === 'number' ? rawAttach.nearTable : -1;
+      // Ignore superseded socket close when same cid already reconnected in another socket
+      if (cid && this.hasLiveHallSocketForCid(cid, ws)) {
+        if (prevNear >= 0) this.notifyLinkedTableWatchers(prevNear, ws);
+        return;
+      }
+      this.hallChatRate.delete(cid);
+      this.hallDirtyPoseCids.delete(cid);
+      const remainingSockets = this.getHallSockets(ws);
+      if (cid) {
+        this.broadcastHallJson({ __sys: 'hall_leave', cid }, ws);
+        const playingTbl = this.hallTables.find(
+          (t) => t.status === 'playing' && t.players.some((p) => p.cid === cid)
+        );
+        if (playingTbl && remainingSockets.length > 0) {
+          this.clearHallDisconnectTimer(cid);
+          const pName =
+            playingTbl.players.find((p) => p.cid === cid)?.name || String(rawAttach.name || 'Cơ thủ');
+          this.broadcastHallTableNear(
+            playingTbl.index,
+            {
+              __sys: 'hall_callout',
+              table: playingTbl.index,
+              text: `${pName} tạm mất kết nối — giữ bàn 12 giây...`,
+            },
+            ws
+          );
+          const timer = setTimeout(() => {
+            this.hallDisconnectTimers.delete(cid);
+            if (!this.hasLiveHallSocketForCid(cid)) {
+              this.removeCidFromHallTables(cid);
+            }
+          }, HALL_RECONNECT_GRACE_MS);
+          this.hallDisconnectTimers.set(cid, timer);
+        } else {
+          this.clearHallDisconnectTimer(cid);
+          this.removeCidFromHallTables(cid, ws);
+          if (remainingSockets.length === 0 && this.hallDisconnectTimers.size > 0) {
+            for (const [pendingCid, t] of [...this.hallDisconnectTimers.entries()]) {
+              clearTimeout(t);
+              this.hallDisconnectTimers.delete(pendingCid);
+              this.removeCidFromHallTables(pendingCid, ws);
+            }
+          }
+        }
+      }
+      if (prevNear >= 0) this.notifyLinkedTableWatchers(prevNear, ws);
+      this.pushHallStatsToLobby(ws);
+      return;
+    }
+    const meta = rawAttach as unknown as WsMeta | null;
     if (!meta || !this.room) return;
     if (this.voluntaryLeavers.has(meta.clientId)) return;
     if (this.room.seats?.some((s) => s.id === meta.clientId && s.left)) return;

@@ -1,3 +1,7 @@
+import { buildPointerCue } from './PointerCue';
+import { buildSteelCue } from './SteelCue';
+import { buildAnglerCue, prepareRodBend } from './AnglerCue';
+import { buildDongSon } from './DongSon';
 import {buildBlade,buildFlux,buildRecon} from './SignatureCues';
 import { drawStroke } from './StrokeInk';
 import * as THREE from 'three';
@@ -200,6 +204,186 @@ function makeCaromProTexture(baseHex: string, spotHex: string): THREE.Texture {
   tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.anisotropy = 8;
   return tex;
+}
+
+export function buildGitroChalkCube(envTexture?: THREE.Texture): THREE.Group {
+  const size = 0.025;
+  const g = new THREE.Group();
+  g.name = 'gitro-chalk-cube';
+
+  // Side paper wrap texture: deep Gitro navy with thin champagne-gold border & bold serif "G"
+  const sideSurface = tryCreateCanvas2D(512, 512);
+  let sideTex: THREE.Texture;
+  if (sideSurface) {
+    const { canvas, ctx } = sideSurface;
+    ctx.fillStyle = '#0b1c2c';
+    ctx.fillRect(0, 0, 512, 512);
+
+    // Subtle matte paper fiber grain
+    for (let i = 0; i < 650; i++) {
+      const gx = (i * 73) % 512;
+      const gy = (i * 197) % 512;
+      ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.028)' : 'rgba(0,0,0,0.06)';
+      ctx.fillRect(gx, gy, 3, 18);
+    }
+
+    // Crisp champagne-gold double-corner border
+    ctx.strokeStyle = '#f4d395';
+    ctx.lineWidth = 10;
+    ctx.strokeRect(28, 36, 456, 440);
+    ctx.strokeStyle = 'rgba(244, 211, 149, 0.38)';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(48, 56, 416, 400);
+
+    // Small top bar accent
+    ctx.fillStyle = '#1d5fb8';
+    ctx.fillRect(28, 0, 456, 22);
+
+    // Centered bold serif "G"
+    ctx.fillStyle = '#f4d395';
+    ctx.font = '700 286px Georgia, "Times New Roman", serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('G', 256, 240);
+
+    // Subtle GITRO micro-label
+    ctx.fillStyle = 'rgba(244, 211, 149, 0.85)';
+    ctx.font = '600 34px Inter, system-ui, sans-serif';
+    ctx.fillText('G I T R O', 256, 408);
+
+    sideTex = new THREE.CanvasTexture(canvas);
+    sideTex.colorSpace = THREE.SRGBColorSpace;
+    sideTex.anisotropy = 8;
+  } else {
+    sideTex = makeFallbackDataTexture(11, 28, 44);
+  }
+
+  const sideMat = new THREE.MeshStandardMaterial({
+    map: sideTex,
+    roughness: 0.72,
+    metalness: 0.08,
+    envMap: envTexture ?? null,
+    envMapIntensity: 0.45,
+    side: THREE.DoubleSide,
+  });
+  const bottomMat = new THREE.MeshStandardMaterial({
+    color: '#081521',
+    roughness: 0.85,
+    metalness: 0.04,
+  });
+  const lipMat = new THREE.MeshStandardMaterial({
+    color: '#0b1c2c',
+    roughness: 0.76,
+    metalness: 0.08,
+    envMap: envTexture ?? null,
+    envMapIntensity: 0.35,
+  });
+
+  const half = size * 0.5;
+  const wallGeo = new THREE.PlaneGeometry(size, size);
+
+  const makeWall = (x: number, y: number, z: number, ry: number) => {
+    const w = new THREE.Mesh(wallGeo, sideMat);
+    w.position.set(x, y, z);
+    w.rotation.y = ry;
+    w.castShadow = true;
+    w.receiveShadow = true;
+    return w;
+  };
+
+  // Open-top outer paper wrap (4 vertical G-monogram walls + bottom face)
+  g.add(makeWall(0, half, half, 0));
+  g.add(makeWall(0, half, -half, Math.PI));
+  g.add(makeWall(half, half, 0, Math.PI / 2));
+  g.add(makeWall(-half, half, 0, -Math.PI / 2));
+
+  const bottomFace = new THREE.Mesh(wallGeo, bottomMat);
+  bottomFace.rotation.x = Math.PI / 2;
+  bottomFace.position.y = 0;
+  bottomFace.receiveShadow = true;
+  g.add(bottomFace);
+
+  // Subtle top paper wrap fold rim around the 4 outer edges
+  const lipT = 0.0012;
+  const lipH = 0.0005;
+  const lipGeoX = new THREE.BoxGeometry(size, lipH, lipT);
+  const lipGeoZ = new THREE.BoxGeometry(lipT, lipH, size - lipT * 2);
+  const lipY = size + lipH * 0.5 - 0.0002;
+
+  const lipFront = new THREE.Mesh(lipGeoX, lipMat);
+  lipFront.position.set(0, lipY, half - lipT * 0.5);
+  const lipBack = new THREE.Mesh(lipGeoX, lipMat);
+  lipBack.position.set(0, lipY, -(half - lipT * 0.5));
+  const lipRight = new THREE.Mesh(lipGeoZ, lipMat);
+  lipRight.position.set(half - lipT * 0.5, lipY, 0);
+  const lipLeft = new THREE.Mesh(lipGeoZ, lipMat);
+  lipLeft.position.set(-(half - lipT * 0.5), lipY, 0);
+  for (const lip of [lipFront, lipBack, lipRight, lipLeft]) {
+    lip.castShadow = true;
+    lip.receiveShadow = true;
+    g.add(lip);
+  }
+
+  // Real 3D sculpted concave blue chalk crater
+  const innerSize = size - 0.0004;
+  const topGeo = new THREE.PlaneGeometry(innerSize, innerSize, 36, 36);
+  topGeo.rotateX(-Math.PI / 2);
+
+  const posAttr = topGeo.attributes.position as THREE.BufferAttribute;
+  const colors = new Float32Array(posAttr.count * 3);
+  const colCenter = new THREE.Color('#08224f');
+  const colRim = new THREE.Color('#387ae0');
+  const colTemp = new THREE.Color();
+
+  const craterRadius = size * 0.41;
+  const craterDepth = 0.0068;
+  const rimY = size - 0.00025;
+
+  for (let i = 0; i < posAttr.count; i++) {
+    const vx = posAttr.getX(i);
+    const vz = posAttr.getZ(i);
+    const r = Math.hypot(vx, vz);
+
+    const hash = Math.sin(vx * 12451.7 + vz * 8731.3) * 43758.5453;
+    const grain = (hash - Math.floor(hash)) - 0.5;
+
+    let vy = rimY;
+    let colorMix = 1.0;
+
+    if (r < craterRadius) {
+      const t = r / craterRadius;
+      const bowl = Math.pow(1 - t * t, 1.15);
+      vy = rimY - craterDepth * bowl + grain * 0.00012;
+      colorMix = Math.pow(t, 0.88);
+    } else {
+      vy = rimY + grain * 0.00014;
+      colorMix = 0.94 + grain * 0.1;
+    }
+
+    posAttr.setY(i, vy);
+    colTemp.copy(colCenter).lerp(colRim, Math.min(1, Math.max(0, colorMix)));
+    const shade = 1 + grain * 0.05;
+    colors[i * 3] = Math.min(1, Math.max(0, colTemp.r * shade));
+    colors[i * 3 + 1] = Math.min(1, Math.max(0, colTemp.g * shade));
+    colors[i * 3 + 2] = Math.min(1, Math.max(0, colTemp.b * shade));
+  }
+
+  topGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  topGeo.computeVertexNormals();
+
+  const topMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.92,
+    metalness: 0.02,
+    side: THREE.DoubleSide,
+  });
+
+  const chalkTop = new THREE.Mesh(topGeo, topMat);
+  chalkTop.castShadow = true;
+  chalkTop.receiveShadow = true;
+  g.add(chalkTop);
+
+  return g;
 }
 
 export function buildTournamentBalls(envTexture: THREE.Texture): {
@@ -2615,6 +2799,10 @@ export function buildProceduralCueTemplates(
     tube: buildFluorescentTubeCue(envTexture),
     ruler: buildTeacherRulerCue(envTexture),
     katana: buildKatanaCue(envTexture),
+    phonglon: buildSteelCue(envTexture),
+    pointer: buildPointerCue(envTexture),
+    angler: buildAnglerCue(envTexture).add(makeStandardTipAndFerrule(envTexture)),
+    dongson: buildDongSon(),
     recon: buildRecon(envTexture).add(makeStandardTipAndFerrule(envTexture,{ferruleLen:.027})),
     flux: buildFlux(envTexture).add(makeStandardTipAndFerrule(envTexture,{ferruleLen:.005,tipChalkColor:'#008ddd'})),
     silverbolt: buildSilverBoltCue(envTexture),
@@ -2623,6 +2811,7 @@ export function buildProceduralCueTemplates(
     diamondice: buildDiamondIceCue(envTexture),
     mastercrimson: buildMasterCrimsonCue(envTexture),
   };
+  prepareRodBend(cues.angler);
   return cues;
 }
 
@@ -2651,6 +2840,10 @@ export function getCueCardThumbnailDataUrl(id: CueId): string {
     mop: 'rgba(20, 184, 166, 0.26)',
     tube: 'rgba(191, 230, 255, 0.3)',
     ruler: 'rgba(234, 179, 8, 0.26)',
+    phonglon: 'rgba(163,191,217,.24)',
+    pointer: 'rgba(126,205,225,.26)',
+    angler: 'rgba(42,190,170,.28)',
+    dongson: 'rgba(225,157,62,.25)',
     recon: 'rgba(157,154,97,.26)',
     flux: 'rgba(30,217,255,.27)',
     katana: 'rgba(225, 29, 72, 0.26)',
@@ -2687,7 +2880,26 @@ export function getCueCardThumbnailDataUrl(id: CueId): string {
   drawTaper(-130, 130, 9, 4.5, 'rgba(0,0,0,0.45)');
   ctx.restore();
 
-  if (id === 'classic') {
+  if (id === 'pointer') {
+    const silver = ctx.createLinearGradient(0,-5,0,5);
+    ['#596471','#f8ffff','#8695a0','#dceaf0','#61727e'].forEach((c,i)=>silver.addColorStop(i/4,c));
+    for(let i=0;i<4;i++) drawTaper(-84+i*46,-38+i*46,5-i*.65,5-i*.65,silver);
+    const pastel = (x:number,y:number,w:number,h:number,r:number) => {
+      ctx.beginPath();
+      ctx.roundRect(x,y,w,h,r);
+      ctx.fillStyle='#98d5e2';
+      ctx.fill();
+      ctx.strokeStyle='#5795a8';
+      ctx.lineWidth=.85;
+      ctx.stroke();
+    };
+    pastel(-132,-9,52,18,8);
+    pastel(98,-10,21,25,8);
+    pastel(96,-10,5,20,2);
+    pastel(113,-4,21,8,4);
+    for(let i=0;i<3;i++)pastel(108-i,-1+i*5,11,6,3);
+    pastel(102,-8,8,13,4);
+  } else if (id === 'classic') {
     drawTaper(-130, -121, 9.2, 9.2, '#151518');
     drawTaper(-121, -8, 9.2, 6.6, '#4a1f14');
     drawTaper(-96, -34, 8.6, 7.2, '#191412');
@@ -2729,6 +2941,41 @@ export function getCueCardThumbnailDataUrl(id: CueId): string {
     // Black electrical tape reducer
     drawTaper(104, 125, 7.0, 4.5, '#17181c');
     drawTaper(125, 130, 4.4, 3.8, '#1e78b4');
+  } else if (id === 'phonglon') {
+    const metal=ctx.createLinearGradient(0,-5,0,5);
+    for(const [stop,color] of [[0,'#6e8498'],[.28,'#eff7ff'],[.57,'#95a9bc'],[.84,'#4d6276'],[1,'#c0d1e2']] as const)
+      metal.addColorStop(stop,color);
+    drawTaper(-131,96,3.6,2.6,metal);
+    drawTaper(88,97,3.4,3.4,'#666563');
+    ctx.fillStyle='#665e53';ctx.beginPath();ctx.moveTo(94,1);
+    ctx.bezierCurveTo(96,-14,115,-10,131,0);ctx.lineTo(131,1);ctx.closePath();ctx.fill();
+    ctx.strokeStyle='#c9c5bb';ctx.lineWidth=1.25;ctx.stroke();
+  } else if (id === 'angler') {
+    drawTaper(-132,125,5,2,'#12857e');
+    for(const [x,end] of [[-126,-111],[-68,-22],[1,14]]){
+      drawTaper(x,end,7,6,'#dda461');
+      for(let i=x+3;i<end;i+=5)drawTaper(i,i+1,6,6,'#925d36');
+      drawTaper(end,end+2,7,7,'#fed383');
+    }
+    drawTaper(-132,-126,7,7,'#202e39');
+    ctx.lineWidth=1.3;ctx.strokeStyle='#b7dfdc';ctx.beginPath();
+    ctx.moveTo(109,5);ctx.lineTo(36,9);ctx.lineTo(7,17);ctx.stroke();
+    for(const x of [109,94,76,55,36,21])ctx.strokeRect(x,3,2,x<30?10:x<50?7:4);
+    ctx.fillStyle='#253b46';ctx.fillRect(-19,1,5,16);ctx.fillRect(-22,11,30,13);
+    ctx.fillStyle='#7cdecf';ctx.fillRect(-2,11,8,13);
+    ctx.fillStyle='#efb459';ctx.fillRect(-5,10,3,15);ctx.fillRect(6,10,2,15);
+    ctx.beginPath();ctx.arc(-16,17,5,0,Math.PI*2);ctx.fill();
+    ctx.beginPath();ctx.moveTo(-16,17);ctx.lineTo(-25,24);ctx.stroke();
+    drawTaper(124,129,2,2,'#f9eed5');drawTaper(129,132,2,2,'#328aca');
+  } else if (id === 'dongson') {
+    drawTaper(-130,-124,9,9,'#271d1b');
+    drawTaper(-124,-44,9,7,'#c2892d');
+    drawTaper(-44,123,6,3.3,'#efc982');
+    for(const x of [-121,-116,-89,-67,-49])drawTaper(x,x+3,9,9,'#80551b');
+    drawTaper(-111,-104,9.3,9.3,'#a72d17');
+    drawTaper(-49,-43,8,8,'#ecb454');
+    drawTaper(123,128,3.5,3.5,'#f6e5c8');
+    drawTaper(128,130,3.5,3.5,'#3089ad');
   } else if (id === 'bamboo') {
     const segG = ctx.createLinearGradient(-130, 0, 130, 0);
     segG.addColorStop(0, '#8d6b32');

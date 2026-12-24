@@ -20,6 +20,11 @@ try {
     const spec = createTableSpec(mode),
       root = buildGitroTable(spec);
     const { halfLength: l, halfWidth: w, bedY: y, cushionHeight: h, isCarom } = spec;
+    if(!isCarom){
+      near(CORNER_GAP,.072);
+      near(SIDE_GAP,.066);
+      for(const pocket of spec.pockets)near(pocket.radius,pocket.isCorner ? .072 : .068);
+    }
     const bounds = new Box3().setFromObject(root, true);
     const { outerHalfX, outerHalfZ } = getTableOuterBounds(spec);
     near(bounds.min.y, 0);

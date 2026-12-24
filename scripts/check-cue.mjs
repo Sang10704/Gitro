@@ -74,7 +74,7 @@ for (const power of [0.05, 0.5, 1]) {
 
 const manifest = JSON.parse(fs.readFileSync('public/assets/mixamo-champions/manifest.json', 'utf8'));
 for (const [id, info] of Object.entries(CHAMPIONS)) {
-  const relUrl = (manifest.champions[id] || info.modelPath).replace(/^\.\/assets\//, '');
+  const relUrl = (manifest.champions[id] || info.modelPath).replace(/^\.\/assets\//, '').split('?')[0];
   let raw;
   if (relUrl.toLowerCase().endsWith('.glb')) {
     const gltf = await new GLTFLoader().parseAsync(buffer(relUrl), '');

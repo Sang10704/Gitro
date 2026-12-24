@@ -14,9 +14,9 @@ const clean = (value, fallback = 'Cơ thủ', allowAdmin = false) => {
   if (!allowAdmin && isReservedAdminDisplayName(sanitized)) return fallback;
   return sanitized;
 };
-const champion = id => ['braum','ekko','masteryi','nasus','spiderman','naruto'].includes(id) ? id : 'braum';
-const cue = id => ['classic','carbon','pvc','bamboo','mop','tube','ruler','katana','recon','flux','silverbolt','goldpearl','platcrystal','diamondice','mastercrimson'].includes(id) ? id : 'classic';
-export const VALID_MAPS = ['club', 'football', 'square', 'modern'];
+const champion = id => ['braum','ekko','masteryi','nasus','spiderman','naruto', 'gentleman', 'banhkha'].includes(id) ? id : 'braum';
+const cue = id => ['classic','carbon','pvc','bamboo','mop','tube','ruler','katana','phonglon','pointer', 'angler','dongson','recon','flux','silverbolt','goldpearl','platcrystal','diamondice','mastercrimson'].includes(id) ? id : 'classic';
+export const VALID_MAPS = ['club', 'football', 'square', 'modern', 'intersection'];
 export const validMap = id => VALID_MAPS.includes(id) ? id : 'club';
 export const randomMap = () => VALID_MAPS[Math.floor(Math.random() * VALID_MAPS.length)] || 'club';
 export const VALID_CLOTHS = ['navy','emerald','slate','burgundy','camel','charcoal','royalpurple','gitro_navy','gitro_wine','gitro_obsidian'];
@@ -90,7 +90,9 @@ const profiles = room =>
     ...(left ? { left: true } : {}),
   }));
 const spectatorProfiles = room =>
-  (room.spectators || []).map(({ publicId, userId, name, champion, isAdmin }) => ({
+  (room.spectators || []).map(({ publicId, userId, name, champion, cue: equipped, showCue, isAdmin }) => ({
+    cue: cue(equipped),
+    showCue: showCue !== false,
     id: publicId,
     ...(userId ? { userId } : {}),
     name,
@@ -381,6 +383,17 @@ export function publish(room, listing, peers) {
   }
 }
 
+const ROOM_LIVE_POSES = new WeakMap();
+
+function getRoomPoseCache(room) {
+  let cache = ROOM_LIVE_POSES.get(room);
+  if (!cache) {
+    cache = { seats: Object.create(null), specs: Object.create(null) };
+    ROOM_LIVE_POSES.set(room, cache);
+  }
+  return cache;
+}
+
 export function resyncSeat(room, id, send) {
   if (room.status !== 'playing' || !room.liveMatch?.config || !Array.isArray(room.liveMatch.balls)) return;
   const inRoom = room.seats?.some(s => s.id === id) || room.spectators?.some(s => s.id === id);
@@ -393,6 +406,23 @@ export function resyncSeat(room, id, send) {
     turn: room.turn ?? 0,
     shotClockSec: typeof room.liveMatch.shotClockSec === 'number' ? room.liveMatch.shotClockSec : undefined,
   });
+  // Replay latest in-RAM avatar poses (0 SQLite cost, 0 extra incoming DO requests)
+  // so spectators & reconnecting players immediately see exact player/viewer positions.
+  const cache = ROOM_LIVE_POSES.get(room);
+  if (cache) {
+    for (const [seatKey, state] of Object.entries(cache.seats)) {
+      const seatIdx = Number(seatKey);
+      if (!Number.isInteger(seatIdx) || seatIdx < 0) continue;
+      if (room.seats?.[seatIdx]?.id === id) continue;
+      send({ type: 'avatar_state', senderSeat: seatIdx, state });
+    }
+    const selfSpecId = room.spectators?.find(s => s.id === id)?.publicId || '';
+    for (const [specId, state] of Object.entries(cache.specs)) {
+      if (specId === selfSpecId) continue;
+      if (!room.spectators?.some(s => s.publicId === specId)) continue;
+      send({ type: 'avatar_state', spectatorId: specId, state });
+    }
+  }
 }
 
 // Returns true when the room must be persisted and republished.
@@ -412,22 +442,47 @@ export function route(room, id, text, peers) {
 
   if (spec) {
     switch (p.type) {
-      case 'lobby_cue': return false;
+      case 'lobby_cue':
+        if (!waiting || typeof p.visible !== 'boolean' || (spec.showCue !== false) === p.visible) return false;
+        spec.showCue = p.visible;
+        return true;
+      case 'seat_wardrobe': {
+        if (!waiting) return false;
+        let changed = false;
+        if (typeof p.champion === 'string') {
+          const nextChamp = champion(p.champion);
+          if (spec.champion !== nextChamp) {
+            spec.champion = nextChamp;
+            changed = true;
+          }
+        }
+        if (typeof p.cue === 'string') {
+          const nextCue = cue(p.cue);
+          if (spec.cue !== nextCue) {
+            spec.cue = nextCue;
+            changed = true;
+          }
+        }
+        return changed;
+      }
       case 'guest_join':
       case 'guest_pick':
         spec.name = clean(p.name, 'Khán giả', Boolean(spec.isAdmin));
         spec.champion = champion(p.champion);
+        spec.cue = cue(p.cue);
+        if (typeof p.showCue === 'boolean') spec.showCue = p.showCue;
         return true;
       case 'lobby_emote':
-        if (!waiting || !['laugh','clap','jump','wave','flex','shrug'].includes(p.emoteId)) return false;
+        if (!waiting || !['laugh','clap','jump','wave','flex','shrug','cue_flex'].includes(p.emoteId)) return false;
         p = {type:'lobby_emote', emoteId:p.emoteId, spectatorId:spec.publicId};
         break;
       case 'avatar_state':
         if (waiting || !p.state) return false;
+        getRoomPoseCache(room).specs[spec.publicId] = p.state;
         p = {type:'avatar_state', spectatorId:spec.publicId, state:p.state};
         break;
       case 'emote':
-        if (waiting || !['laugh','clap','jump','wave','flex','shrug'].includes(p.emoteId)) return false;
+        if (waiting || !['laugh','clap','jump','wave','flex','shrug','cue_flex'].includes(p.emoteId)) return false;
         p = {type:'emote', emoteId:p.emoteId, spectatorId:spec.publicId, senderName:spec.name};
         break;
       case 'chat_ping':
@@ -500,6 +555,35 @@ export function route(room, id, text, peers) {
       if (!waiting || typeof p.visible !== 'boolean' || (me.showCue !== false) === p.visible) return false;
       me.showCue = p.visible;
       return true;
+    case 'seat_wardrobe': {
+      if (!waiting) return false;
+      let changed = false;
+      if (typeof p.champion === 'string') {
+        const nextChamp = champion(p.champion);
+        if (me.champion !== nextChamp) {
+          me.champion = nextChamp;
+          me.idleSinceMs = Date.now();
+          if (host) room.hostChampion = nextChamp;
+          changed = true;
+        }
+      }
+      if (typeof p.cue === 'string') {
+        const nextCue = cue(p.cue);
+        if (me.cue !== nextCue) {
+          me.cue = nextCue;
+          if (host) room.hostCue = nextCue;
+          changed = true;
+        }
+      }
+      if (host && !room.isRanked && typeof p.clothId === 'string') {
+        const nextCloth = validCloth(p.clothId);
+        if (room.clothId !== nextCloth) {
+          room.clothId = nextCloth;
+          changed = true;
+        }
+      }
+      return changed;
+    }
     case 'guest_join':
     case 'guest_pick':
       if (host || !waiting) return false;
@@ -507,6 +591,7 @@ export function route(room, id, text, peers) {
       if (me.champion !== champion(p.champion)) me.idleSinceMs = Date.now();
       me.champion = champion(p.champion);
       me.cue = cue(p.cue);
+      if (typeof p.showCue === 'boolean') me.showCue = p.showCue;
       // Never accept client-claimed rankPoints on WS frames
       if (p.type === 'guest_pick') me.ready = room.isRanked ? true : p.ready === true;
       return true;
@@ -523,6 +608,7 @@ export function route(room, id, text, peers) {
       return true;
     case 'return_table':
       if (!host) return false;
+      ROOM_LIVE_POSES.delete(room);
       room.status = 'waiting';
       for (const player of room.seats) delete player.idleSinceMs;
       room.busy = false;
@@ -544,6 +630,8 @@ export function route(room, id, text, peers) {
         return true;
       }
       room.status = 'playing';
+      ROOM_LIVE_POSES.delete(room);
+      p.config.openingSeat = 0;
       room.turn = 0;
       room.busy = false;
       room.busySince = 0;
@@ -584,7 +672,11 @@ export function route(room, id, text, peers) {
       if (room.isRanked) return false;
       if (!host || waiting || !p.config || !Array.isArray(p.balls)) return false;
       const seats = profiles(room);
-      room.turn = 0;
+      const previous = room.liveMatch?.match;
+      const winner = previous?.gameOver ? previous.winnerIndex : null;
+      room.turn = Number.isInteger(winner) && room.seats[winner] && !room.seats[winner].left
+        ? winner : Math.max(0, room.seats.findIndex(s => !s.left));
+      p.config.openingSeat = room.turn;
       room.busy = false;
       room.busySince = 0;
       room.casualSettled = false;
@@ -606,7 +698,8 @@ export function route(room, id, text, peers) {
         breakPlacementOpen: isPool,
         extendUsedBySeat: {},
       };
-      break;
+      sendAll(p);
+      return true;
     }
     case 'rematch_request':
       if (waiting) return false;
@@ -628,12 +721,16 @@ export function route(room, id, text, peers) {
       const nx = Number(p.nextSpot.x);
       const nz = Number(p.nextSpot.z);
       const nyaw = Number(p.nextSpot.yaw) || 0;
+      const nuses = Math.max(0, Math.min(2, Math.trunc(Number(p.nextSpot.uses) || 0)));
       if (!Number.isFinite(nx) || !Number.isFinite(nz) || Math.abs(nx) > 1.7 || Math.abs(nz) > 1.0) return false;
+      const cubeIndex = p.cubeIndex === 1 ? 1 : 0;
       p.seat = i;
+      p.cubeIndex = cubeIndex;
       p.nextSpot = {
         x: Math.round(nx * 1000) / 1000,
         z: Math.round(nz * 1000) / 1000,
         yaw: Math.round(nyaw * 1000) / 1000,
+        uses: nuses,
       };
       if (room.liveMatch.match && typeof room.liveMatch.match === 'object') {
         const pl = room.liveMatch.match.players?.[i];
@@ -641,7 +738,13 @@ export function route(room, id, text, peers) {
           pl.chalkCharges = 3;
           pl.noChalkStreak = 0;
         }
-        room.liveMatch.match.chalkSpot = { ...p.nextSpot };
+        const m = room.liveMatch.match;
+        const spots = Array.isArray(m.chalkSpots) && m.chalkSpots.length >= 2
+          ? m.chalkSpots.slice(0, 2).map((s) => ({ ...s }))
+          : [{ ...(m.chalkSpot || p.nextSpot) }, { ...p.nextSpot }];
+        spots[cubeIndex] = { ...p.nextSpot };
+        m.chalkSpots = spots;
+        m.chalkSpot = { ...spots[0] };
       }
       break;
     }
@@ -844,6 +947,7 @@ export function route(room, id, text, peers) {
     case 'avatar_state':
       if (waiting || !p.state || typeof p.state !== 'object') return false;
       if (!Number.isFinite(Number(p.state.x)) || !Number.isFinite(Number(p.state.z))) return false;
+      getRoomPoseCache(room).seats[i] = p.state;
       p.senderSeat = i;
       break;
     case 'emote': {
@@ -913,7 +1017,6 @@ export function route(room, id, text, peers) {
   for (const peer of peers) if (peer.id !== id) peer.send(p);
   return (
     p.type === 'sync_after_shot' ||
-    p.type === 'rematch' ||
     (p.type === 'place_cue_ball' && p.keepBallInHand !== true)
   );
 }

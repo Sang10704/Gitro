@@ -1,5 +1,5 @@
-import { MathUtils, Vector3 } from 'three';
-import type { BallState, MatchState, ShotParams } from '../types/game';
+import { Euler, MathUtils, Quaternion, Vector3 } from 'three';
+import type { BallState, CueId, MatchState, ShotParams } from '../types/game';
 
 export function captureStroke(ball: Pick<BallState, 'pos' | 'radius'>, params: ShotParams) {
   return { anchor: { pos: { ...ball.pos }, radius: ball.radius }, params: { ...params } };
@@ -84,4 +84,13 @@ export function cueLine(
     buttDirWorld,
     tipWorld: contact.clone().addScaledVector(buttDirWorld, travel),
   };
+}
+
+// Yaw and pitch independently so the blade stays flat and the fishing
+// reel stays above the cloth, including when aiming back along -Z.
+const aimEuler = new Euler(0, 0, 0, 'YXZ');
+export function orientCue(target: Quaternion, axis: Vector3, cue: CueId) {
+  const pitch = -Math.atan2(axis.y, Math.hypot(axis.x, axis.z));
+  const roll = cue === 'angler' ? .43 : 0;
+  target.setFromEuler(aimEuler.set(pitch, Math.atan2(axis.x, axis.z), roll, 'YXZ'));
 }

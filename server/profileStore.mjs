@@ -1,8 +1,11 @@
+import { encodeReward, permanent, inventory, grantItems } from './rewards.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getDiscordWebhookStatus } from './discordInvite.mjs';
+import { createDefaultHallPolicy, normalizeHallPolicy } from './hallProtocol.mjs';
+import { buildSecurityHeaders } from './securityHeaders.mjs';
 import {
   AI_DAILY_REWARD_CAP,
   AI_DAILY_STATS_CAP,
@@ -21,16 +24,22 @@ import {
   RANK_FEEDER_DAILY_CAP,
   RANK_FEEDER_MAX_AGE_MS,
   RANK_FEEDER_MAX_MATCHES,
+  CASUAL_PAIR_MAX_REWARDS,
   RANK_PAIR_MAX_FULL_REWARDS,
   RANK_PAIR_WINDOW_MS,
   RANK_SAME_IP_MAX_REWARDS,
+  COADMIN_PERM_KEYS,
+  COADMIN_SEED_USERNAMES,
+  DEFAULT_COADMIN_PERMS,
   SOLE_ADMIN_USERNAME as SHARED_SOLE_ADMIN_USERNAME,
   appendModeStatOutcome,
   buildDefaultShopCatalog,
   calcRankDelta,
   canonicalFriendPair,
   getCueRankRequirement,
+  hasCoAdminPerm,
   isAllowedHttpOrigin,
+  isCoAdminAccount,
   isLoopbackIp,
   isReservedAdminDisplayName as sharedIsReservedAdminDisplayName,
   isStrictAdminAccount,
@@ -38,6 +47,8 @@ import {
   maskClientIpHint,
   normalizeClientIpKey,
   normalizeClientSubnetKey,
+  normalizeCoAdminPerms,
+  normalizeDisplayNameKey,
   normalizeModeStats,
   normalizePairKey,
   normalizeRecentMatches,
@@ -49,9 +60,6 @@ import {
   sanitizeCue,
   sanitizeDisplayName as sharedSanitizeDisplayName,
   sanitizeRankPoints,
-  sanitizeUnlockedChampions,
-  sanitizeUnlockedCloths,
-  sanitizeUnlockedCues,
 } from './rankRules.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -66,7 +74,7 @@ const SESSION_COOKIE_NAME = 'bida3d_session';
 const SESSION_TTL_SEC = 30 * 24 * 3600;
 const WS_TICKET_TTL_SEC = 120;
 const PBKDF2_ITERATIONS = 100_000;
-const VALID_CHAMPIONS = new Set(['braum', 'ekko', 'masteryi', 'nasus', 'spiderman', 'naruto']);
+const VALID_CHAMPIONS = new Set(['braum', 'ekko', 'masteryi', 'nasus', 'spiderman', 'naruto', 'gentleman', 'banhkha']);
 const USERNAME_REGEX = /^[a-z0-9._-]{3,24}$/;
 const SOLE_ADMIN_USERNAME = SHARED_SOLE_ADMIN_USERNAME;
 const GOOGLE_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
@@ -77,6 +85,31 @@ export function isReservedAdminDisplayName(raw) {
 
 function isStrictAdminUser(u) {
   return isStrictAdminAccount(u);
+}
+
+function isCoAdminUser(u) {
+  return isCoAdminAccount(u);
+}
+
+function hasPermUser(u, perm) {
+  return hasCoAdminPerm(u, perm);
+}
+
+function userRole(u) {
+  if (isStrictAdminUser(u)) return 'admin';
+  if (isCoAdminUser(u)) return 'coadmin';
+  return 'player';
+}
+
+function findDuplicateDisplayName(candidateName, excludeUserId = '') {
+  const norm = normalizeDisplayNameKey(candidateName);
+  if (!norm) return null;
+  for (const u of usersById.values()) {
+    if (!u || u.authProvider === 'guest') continue;
+    if (excludeUserId && u.id === excludeUserId) continue;
+    if (normalizeDisplayNameKey(u.displayName || '') === norm) return u;
+  }
+  return null;
 }
 const AUTH_MAX_ATTEMPTS = 8;
 const AUTH_WINDOW_MS = 60_000;
@@ -95,6 +128,7 @@ let signingSecretCache = '';
 
 /** @type {Map<string, any>} */
 const usersById = new Map();
+const mails=[], mailStates=new Map(), giftcodes=new Map(), giftRedeems=new Set();
 /** @type {Map<string, string>} */
 const userIdByUsername = new Map();
 /** @type {Map<string, string>} */
@@ -131,6 +165,12 @@ function recordAuditLog(actor, action, targetId, detail) {
 let storeMigrations = {};
 let shopCatalogState = buildDefaultShopCatalog();
 let discordWebhookEnabled = true;
+let hallAdminPolicy = createDefaultHallPolicy();
+
+export function getHallAdminPolicy() {
+  ensureDataLoaded();
+  return hallAdminPolicy;
+}
 
 export function getResolvedDiscordWebhookUrl() {
   const envUrl = String(process.env.DISCORD_WEBHOOK_URL || '').trim();
@@ -166,6 +206,13 @@ function ensureDataLoaded() {
       if (raw && typeof raw.discordWebhookEnabled === 'boolean') {
         discordWebhookEnabled = raw.discordWebhookEnabled;
       }
+      if (raw && raw.hallAdminPolicy && typeof raw.hallAdminPolicy === 'object') {
+        hallAdminPolicy = normalizeHallPolicy(raw.hallAdminPolicy);
+      }
+      for(const mail of raw.mails ?? []) mails.push(mail);
+      for(const [k,v] of raw.mailStates ?? []) mailStates.set(k,v);
+      for(const [k,v] of raw.giftcodes ?? []) giftcodes.set(k,v);
+      for(const key of raw.giftRedeems ?? []) giftRedeems.add(key);
       for (const u of list) {
         if (u && typeof u.id === 'string') {
           usersById.set(u.id, u);
@@ -223,7 +270,8 @@ function flushUsersToDisk() {
           _migrations: storeMigrations,
           shopCatalog: shopCatalogState,
           discordWebhookEnabled,
-          users: [...usersById.values()],
+          hallAdminPolicy,
+          users: [...usersById.values()], mails, mailStates:[...mailStates], giftcodes:[...giftcodes], giftRedeems:[...giftRedeems],
           bannedNetworks: [...bannedNetworks.values()],
           friendships: [...friendshipsByKey.values()],
         },
@@ -657,12 +705,7 @@ function toDTO(u) {
       : u.authProvider === 'local'
       ? 'local'
       : 'guest';
-  const selectedChampion = sanitizeChampion(u.selectedChampion, 'braum');
-  const unlockedChampions = sanitizeUnlockedChampions(u.unlockedChampions, selectedChampion);
-  const selectedCue = sanitizeCue(u.selectedCue, 'classic');
-  const unlockedCues = sanitizeUnlockedCues(u.unlockedCues, selectedCue, sanitizeRankPoints(u.rankPoints));
-  const selectedCloth = sanitizeCloth(u.selectedCloth, 'navy');
-  const unlockedCloths = sanitizeUnlockedCloths(u.unlockedCloths, selectedCloth);
+  const {selectedChampion,selectedCue,selectedCloth,unlockedChampions,unlockedCues,unlockedCloths,itemExpiries}=inventory(u);
   const rp = sanitizeRankPoints(u.rankPoints);
   const peakRankPoints = Math.max(rp, sanitizeRankPoints(u.peakRankPoints));
   return {
@@ -686,17 +729,51 @@ function toDTO(u) {
     rankLosses: Math.max(0, Number(u.rankLosses) || 0),
     modeStats: normalizeModeStats(u.modeStats),
     recentMatches: normalizeRecentMatches(u.recentMatches),
+    itemExpiries,
     unlockedChampions,
     unlockedCues,
     unlockedCloths,
     discordRewardClaimed: Number(u.discordRewardClaimedAt) > 0,
+    referralRewardClaimed: Number(u.referralRewardClaimedAt) > 0,
+    referralCount: Math.max(0, Math.floor(Number(u.referralCount) || 0)),
+    role: userRole(u),
     isAdmin: isStrictAdminUser(u),
+    isCoAdmin: isCoAdminUser(u),
+    coAdminPerms: isStrictAdminUser(u)
+      ? COADMIN_PERM_KEYS.reduce((acc, k) => { acc[k] = true; return acc; }, {})
+      : isCoAdminUser(u)
+      ? normalizeCoAdminPerms(u.coAdminPerms)
+      : {},
+    isVerified: Boolean(u.isVerified),
     isBanned: Boolean(u.isBanned),
     banReason: String(u.banReason || ''),
     lastSeenAt: Number(u.lastSeenAt) || Number(u.updatedAt) || Number(u.createdAt) || 0,
+    lastActivity: u.lastActivity && typeof u.lastActivity === 'object' ? u.lastActivity : null,
     createdAt: Number(u.createdAt) || Date.now(),
     updatedAt: Number(u.updatedAt) || Date.now(),
   };
+}
+
+export function getUserBrief(userId) {
+  ensureDataLoaded();
+  if (!userId) return null;
+  const u = usersById.get(userId);
+  if (!u) return null;
+  return {
+    displayName: String(u.displayName || 'Cơ thủ'),
+    username: String(u.username || ''),
+  };
+}
+
+export function persistLastActivity(userId, activity) {
+  ensureDataLoaded();
+  if (!userId) return;
+  const u = usersById.get(userId);
+  if (!u) return;
+  const now = Date.now();
+  u.lastActivity = activity && typeof activity === 'object' ? activity : null;
+  u.lastSeenAt = now;
+  flushUsersToDisk();
 }
 
 const settledRankKeys = new Set();
@@ -714,7 +791,10 @@ export function getUserSummaryForQueue(userId) {
     selectedCue: dto.selectedCue,
     rankPoints: dto.rankPoints,
     coins: dto.coins,
+    role: dto.role,
     isAdmin: dto.isAdmin,
+    isCoAdmin: dto.isCoAdmin,
+    isVerified: dto.isVerified,
   };
 }
 
@@ -945,7 +1025,7 @@ export function settleRankedMatch({ matchKey, gameMode = 'pool8', earlyAborted =
       u.coins = newCoins;
       u.rankPoints = newRp;
       u.peakRankPoints = Math.max(sanitizeRankPoints(u.peakRankPoints), oldRp, newRp);
-      u.unlockedCues = sanitizeUnlockedCues(u.unlockedCues, sanitizeCue(u.selectedCue, 'classic'), newRp);
+      u.unlockedCues = permanent(u,'cue',newRp);
       u.rankWins = (Number(u.rankWins) || 0) + (countRankWin ? 1 : 0);
       u.rankLosses = (Number(u.rankLosses) || 0) + (countRankLoss ? 1 : 0);
       if (countMatch) {
@@ -992,11 +1072,12 @@ export function settleRankedMatch({ matchKey, gameMode = 'pool8', earlyAborted =
   return { ok: true, earlyAborted: isEarlyAborted, pairCapped, results };
 }
 
-export function settleCasualMatch({ matchKey, gameMode = 'pool8', durationMs, outcomes }) {
+export function settleCasualMatch({ matchKey, gameMode = 'pool8', durationMs, shotCount = 0, outcomes }) {
   ensureDataLoaded();
   const rawKey = String(matchKey || '').replace(/[^A-Za-z0-9_:-]/g, '').slice(0, 56);
   if (!rawKey) return { ok: false, results: [] };
-  if (typeof durationMs === 'number' && durationMs < 10_000) {
+  const validShots = Math.max(0, Math.floor(Number(shotCount) || 0));
+  if (typeof durationMs === 'number' && durationMs < 8_000 && validShots < 3) {
     return { ok: false, results: [] };
   }
   const cleanKey = `casual:${rawKey}`.slice(0, 64);
@@ -1016,6 +1097,7 @@ export function settleCasualMatch({ matchKey, gameMode = 'pool8', durationMs, ou
       u,
       seat: Number(o.seat) || 0,
       won: Boolean(o.won),
+      forfeit: Boolean(o.forfeit),
       highRun: Math.max(0, Math.min(150, Math.floor(Number(o.highRun) || 0))),
     });
   }
@@ -1037,7 +1119,7 @@ export function settleCasualMatch({ matchKey, gameMode = 'pool8', durationMs, ou
         const pk = `casual:${normalizePairKey(w.u.id, l.u.id)}`;
         const fresh = (pairWinHistory.get(pk) || []).filter((t) => now - t < RANK_PAIR_WINDOW_MS);
         pairWinHistory.set(pk, fresh);
-        if (fresh.length >= 3) {
+        if (fresh.length >= CASUAL_PAIR_MAX_REWARDS) {
           pairCapped = true;
           break;
         }
@@ -1060,7 +1142,13 @@ export function settleCasualMatch({ matchKey, gameMode = 'pool8', durationMs, ou
   for (const o of validOutcomes) {
     const u = o.u;
     const oldCoins = u.coins === undefined || u.coins === null ? INITIAL_COINS : sanitizeCoins(u.coins);
-    const coinsDelta = pairCapped ? 0 : o.won ? COIN_REWARDS.online.win : COIN_REWARDS.online.loss;
+    const coinsDelta = pairCapped
+      ? 0
+      : o.forfeit
+      ? COIN_REWARDS.online.forfeit
+      : o.won
+      ? COIN_REWARDS.online.win
+      : COIN_REWARDS.online.loss;
     const newCoins = sanitizeCoins(oldCoins + coinsDelta);
     if (!pairCapped) {
       const modeKey = ['pool8', 'pool9', 'carom3c', 'libre'].includes(String(gameMode)) ? String(gameMode) : 'pool8';
@@ -1150,13 +1238,15 @@ function sendAuthJSON(req, res, status, payload, setSessionToken = undefined) {
   const origin = String(req.headers['origin'] || '');
   const extraAllowed = String(process.env.ALLOWED_ORIGINS || '').trim();
   const allowedOrigin = origin && isAllowedHttpOrigin(origin, reqOrigin, extraAllowed);
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const isHttps = Boolean(req.socket?.encrypted) || forwardedProto === 'https';
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    'X-Frame-Options': 'DENY',
-    'Referrer-Policy': 'strict-origin-when-cross-origin',
-    'Permissions-Policy': 'camera=(), geolocation=(), payment=(), usb=()',
+    ...buildSecurityHeaders({ host: req.headers['host'] || 'localhost', isHttps }),
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     Vary: 'Origin',
@@ -1166,9 +1256,7 @@ function sendAuthJSON(req, res, status, payload, setSessionToken = undefined) {
     headers['Access-Control-Allow-Credentials'] = 'true';
   }
   if (setSessionToken !== undefined) {
-    const proto = String(req.headers['x-forwarded-proto'] || '');
-    const isSecure = proto === 'https';
-    headers['Set-Cookie'] = buildSessionSetCookie(setSessionToken, isSecure);
+    headers['Set-Cookie'] = buildSessionSetCookie(setSessionToken, isHttps);
   }
   res.writeHead(status, headers);
   res.end(status === 204 ? '' : JSON.stringify(payload));
@@ -1179,6 +1267,8 @@ function isAdminApiRoute(pathname) {
     pathname === '/api/admin/overview' ||
     pathname === '/api/admin/shop' ||
     pathname === '/api/admin/discord' ||
+    pathname === '/api/admin/halls' ||
+    pathname === '/api/admin/halls/action' ||
     pathname === '/api/admin/purge-suspects' ||
     pathname === '/api/admin/ips/ban' ||
     pathname.startsWith('/api/admin/ips/') ||
@@ -1261,18 +1351,43 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
     return true;
   }
 
-  if (isAdminApiRoute(pathname)) {
+  if (isAdminApiRoute(pathname) && !pathname.startsWith('/api/admin/mail/') && !pathname.startsWith('/api/admin/giftcodes')) {
     const caller = resolveAuthenticatedUser(req, secret);
     if (!caller || caller.authProvider === 'guest') {
       sendAuthJSON(req, res, 401, { ok: false, error: 'Chưa đăng nhập.' });
       return true;
     }
-    if (!isStrictAdminUser(caller)) {
+    const callerIsAdmin = isStrictAdminUser(caller);
+    const callerIsCoAdmin = isCoAdminUser(caller);
+    const callerPerms = callerIsAdmin
+      ? COADMIN_PERM_KEYS.reduce((acc, k) => { acc[k] = true; return acc; }, {})
+      : callerIsCoAdmin
+      ? normalizeCoAdminPerms(caller.coAdminPerms)
+      : {};
+    if (!callerIsAdmin && !callerIsCoAdmin) {
       sendAuthJSON(req, res, 403, {
         ok: false,
-        error: 'Chỉ quản trị viên Cần Thơ (@sang_107) mới có quyền truy cập.',
+        error: 'Chỉ quản trị viên hoặc đồng quản trị mới có quyền truy cập.',
       });
       return true;
+    }
+    const isVerifyRoute = /^\/api\/admin\/users\/[A-Za-z0-9_-]+\/verify$/.test(pathname);
+    const isRoleRoute = /^\/api\/admin\/users\/[A-Za-z0-9_-]+\/role$/.test(pathname);
+    const isReadOverview = pathname === '/api/admin/overview' && req.method === 'GET';
+    const isReadHalls = pathname === '/api/admin/halls' && req.method === 'GET';
+    const isCloseRoom =
+      (pathname === '/api/admin/rooms/sweep' && req.method === 'POST') ||
+      (/^\/api\/admin\/rooms\/[A-Za-z0-9]+$/.test(pathname) && req.method === 'DELETE');
+    if (!callerIsAdmin) {
+      const allowCoAdmin =
+        (isReadOverview && (callerPerms.view_overview || callerPerms.view_users || callerPerms.view_rooms_halls || callerPerms.view_audit_logs)) ||
+        (isReadHalls && callerPerms.view_rooms_halls) ||
+        (isVerifyRoute && req.method === 'POST' && callerPerms.grant_verified) ||
+        (isCloseRoom && callerPerms.close_zombie_rooms);
+      if (!allowCoAdmin || isRoleRoute) {
+        sendAuthJSON(req, res, 403, { ok: false, error: 'Bạn không có quyền thực hiện thao tác quản trị này.' });
+        return true;
+      }
     }
 
     if (pathname === '/api/admin/overview' && req.method === 'GET') {
@@ -1303,16 +1418,20 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
           if (online) onlineRegisteredUsers += 1;
           if (inMatch) inMatchRegisteredUsers += 1;
           const netTag = String(u.lastNetTag || '');
+          const showPii = callerIsAdmin;
           return {
             ...dto,
-            networkTag: netTag,
-            subnetTag: String(u.lastSubnetTag || ''),
-            ipHint: String(u.lastIpHint || ''),
-            sameNetUsers: netTag && netTag !== 'loopback' ? netCounts.get(netTag) || 1 : 0,
+            email: showPii ? dto.email : '',
+            networkTag: showPii ? netTag : '',
+            subnetTag: showPii ? String(u.lastSubnetTag || '') : '',
+            ipHint: showPii ? String(u.lastIpHint || '') : '',
+            sameNetUsers: showPii && netTag && netTag !== 'loopback' ? netCounts.get(netTag) || 1 : 0,
             online,
             inMatch,
             tabs: live?.tabs ?? 0,
             connectedAt: live?.connectedAt ?? null,
+            activity: live?.activity ?? null,
+            lastActivity: dto.lastActivity ?? null,
           };
         })
         .sort((a, b) => {
@@ -1335,12 +1454,18 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
           bannedNetworksCount: bannedNetList.length,
           activeRooms: rooms.length,
         },
-        users,
-        rooms,
-        bannedNetworks: bannedNetList,
-        auditLogs: adminAuditLogs.slice(0, 30),
-        shopCatalog: shopCatalogState,
-        discordWebhook: getDiscordWebhookStatus(getResolvedDiscordWebhookUrl(), discordWebhookEnabled),
+        callerRole: userRole(caller),
+        callerPerms,
+        users: callerIsAdmin || callerPerms.view_users || callerPerms.grant_verified ? users : [],
+        rooms: callerIsAdmin || callerPerms.view_rooms_halls ? rooms : [],
+        bannedNetworks: callerIsAdmin ? bannedNetList : [],
+        auditLogs: callerIsAdmin || callerPerms.view_audit_logs ? adminAuditLogs.slice(0, 30) : [],
+        activityLogs: callerIsAdmin || callerPerms.view_overview || callerPerms.view_users ? (adminHooks.getActivityLogs?.() ?? []) : [],
+        shopCatalog: callerIsAdmin ? shopCatalogState : undefined,
+        hallPolicy: callerIsAdmin || callerPerms.view_rooms_halls ? hallAdminPolicy : undefined,
+        discordWebhook: callerIsAdmin
+          ? getDiscordWebhookStatus(getResolvedDiscordWebhookUrl(), discordWebhookEnabled)
+          : undefined,
         serverTime: Date.now(),
       });
       return true;
@@ -1373,6 +1498,65 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         recordAuditLog(caller.username || caller.id, 'update_shop', 'shop_catalog', 'Updated shop base prices and discounts');
         adminHooks.onShopCatalogUpdated?.(shopCatalogState);
         sendAuthJSON(req, res, 200, { ok: true, shopCatalog: shopCatalogState });
+      });
+      return true;
+    }
+
+    if (pathname === '/api/admin/halls' && req.method === 'GET') {
+      const halls = adminHooks.getHallAdminDetails?.() ?? [];
+      sendAuthJSON(req, res, 200, {
+        ok: true,
+        policy: hallAdminPolicy,
+        halls,
+        serverTime: Date.now(),
+      });
+      return true;
+    }
+
+    if (pathname === '/api/admin/halls' && req.method === 'PUT') {
+      readBody(req).then((body) => {
+        const next = normalizeHallPolicy(body?.policy ?? body);
+        next.updatedAt = Date.now();
+        hallAdminPolicy = next;
+        flushUsersToDisk();
+        recordAuditLog(
+          caller.username || caller.id,
+          'update_halls_policy',
+          'halls',
+          `auto=${next.autoScaleEnabled ? 'on' : 'off'}, threshold=${next.unlockThresholdPct}%, max=${next.maxPlayersPerHall}`
+        );
+        adminHooks.onHallPolicyUpdated?.(hallAdminPolicy);
+        const halls = adminHooks.getHallAdminDetails?.() ?? [];
+        sendAuthJSON(req, res, 200, {
+          ok: true,
+          policy: hallAdminPolicy,
+          halls,
+          serverTime: Date.now(),
+        });
+      });
+      return true;
+    }
+
+    if (pathname === '/api/admin/halls/action' && req.method === 'POST') {
+      readBody(req).then((body) => {
+        const action = String(body?.action || '').trim();
+        const hallId = String(body?.hallId || '').trim();
+        const result = adminHooks.onHallAdminAction?.(body || {}) ?? { ok: false, error: 'Hành động không hợp lệ.' };
+        if (result?.ok) {
+          recordAuditLog(
+            caller.username || caller.id,
+            `hall_${action || 'action'}`,
+            hallId || 'all',
+            String(result.detail || action).slice(0, 180)
+          );
+        }
+        const halls = adminHooks.getHallAdminDetails?.() ?? [];
+        sendAuthJSON(req, res, result?.ok ? 200 : 400, {
+          ok: Boolean(result?.ok),
+          ...(result || {}),
+          policy: hallAdminPolicy,
+          halls,
+        });
       });
       return true;
     }
@@ -1531,7 +1715,7 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
       return true;
     }
 
-    const userMatch = pathname.match(/^\/api\/admin\/users\/([A-Za-z0-9_-]+)(?:\/(kick))?$/);
+    const userMatch = pathname.match(/^\/api\/admin\/users\/([A-Za-z0-9_-]+)(?:\/(kick|verify|role))?$/);
     if (!userMatch) {
       sendAuthJSON(req, res, 404, { ok: false, error: 'Đường dẫn quản trị không hợp lệ.' });
       return true;
@@ -1543,6 +1727,62 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
       return true;
     }
     const targetIsAdmin = isStrictAdminUser(target);
+
+    if (subAction === 'verify' && req.method === 'POST') {
+      readBody(req).then((body) => {
+        target.isVerified = Boolean(body?.verified);
+        target.updatedAt = Date.now();
+        leaderboardCache = null;
+        recordAuditLog(
+          caller.username || caller.id,
+          target.isVerified ? 'grant_verified' : 'revoke_verified',
+          target.id,
+          target.username || target.displayName
+        );
+        flushUsersToDisk();
+        sendAuthJSON(req, res, 200, { ok: true, user: toDTO(target) });
+      });
+      return true;
+    }
+
+    if (subAction === 'role' && req.method === 'POST') {
+      if (!callerIsAdmin) {
+        sendAuthJSON(req, res, 403, { ok: false, error: 'Chỉ quản trị viên mới có quyền quản lý đồng quản trị.' });
+        return true;
+      }
+      if (targetIsAdmin) {
+        sendAuthJSON(req, res, 400, { ok: false, error: 'Không thể thay đổi vai trò của quản trị viên.' });
+        return true;
+      }
+      readBody(req).then((body) => {
+        const nextRole = body?.role === 'coadmin' ? 'coadmin' : 'player';
+        target.role = nextRole;
+        target.coAdminPerms = nextRole === 'coadmin' ? normalizeCoAdminPerms(body?.perms ?? target.coAdminPerms) : {};
+        const shouldKick = Boolean(body?.kick);
+        if (shouldKick) {
+          target.tokenVersion = Math.max(1, Number(target.tokenVersion) || 1) + 1;
+        }
+        target.updatedAt = Date.now();
+        leaderboardCache = null;
+        recordAuditLog(
+          caller.username || caller.id,
+          nextRole === 'coadmin' ? 'set_coadmin' : shouldKick ? 'kick_coadmin' : 'revoke_coadmin',
+          target.id,
+          `${target.username || target.displayName} -> ${nextRole}`
+        );
+        flushUsersToDisk();
+        if (shouldKick) {
+          adminHooks.disconnectUserSockets?.(
+            target.id,
+            nextRole === 'player'
+              ? 'Quyền đồng quản trị của bạn đã bị thu hồi.'
+              : 'Quyền truy cập của bạn đã được cập nhật. Vui lòng đăng nhập lại.'
+          );
+        }
+        sendAuthJSON(req, res, 200, { ok: true, user: toDTO(target) });
+      });
+      return true;
+    }
 
     if (subAction === 'kick' && req.method === 'POST') {
       if (targetIsAdmin) {
@@ -1568,6 +1808,13 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
           sendAuthJSON(req, res, 409, {
             ok: false,
             error: 'Tên hiển thị Cần Thơ chỉ dành riêng cho quản trị viên duy nhất.',
+          });
+          return;
+        }
+        if (findDuplicateDisplayName(nextName, target.id)) {
+          sendAuthJSON(req, res, 409, {
+            ok: false,
+            error: 'Tên hiển thị đã có người sử dụng. Vui lòng chọn tên khác.',
           });
           return;
         }
@@ -1632,11 +1879,7 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
           target.tokenVersion = Math.max(1, Number(target.tokenVersion) || 1) + 1;
         }
         target.updatedAt = Date.now();
-        target.unlockedCues = sanitizeUnlockedCues(
-          target.unlockedCues,
-          sanitizeCue(target.selectedCue, 'classic'),
-          target.rankPoints
-        );
+        target.unlockedCues=permanent(target,'cue',target.rankPoints);
         recordAuditLog(
           caller.username || caller.id,
           body.resetRank === true ? 'reset_rank' : target.isBanned && !wasBanned ? 'ban_user' : !target.isBanned && wasBanned ? 'unban_user' : 'edit_user',
@@ -1877,6 +2120,13 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         });
         return;
       }
+      if (findDuplicateDisplayName(displayName)) {
+        sendAuthJSON(req, res, 409, {
+          ok: false,
+          error: 'Tên hiển thị đã có người sử dụng. Vui lòng chọn tên khác.',
+        });
+        return;
+      }
 
       const passwordHash = hashPasswordPBKDF2(password);
       recordFailure(regKey, REGISTER_WINDOW_MS);
@@ -1915,10 +2165,36 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         isBanned: false,
         banReason: '',
         tokenVersion: 1,
+        referralRewardClaimedAt: 0,
+        referredBy: '',
+        referralCount: 0,
         lastSeenAt: now,
         createdAt: now,
         updatedAt: now,
       };
+      const refUsername = normalizeUsername(body.referredBy);
+      if (refUsername && refUsername !== username) {
+        const refId = userIdByUsername.get(refUsername);
+        const refUser = refId ? usersById.get(refId) : null;
+        const sameNet =
+          !net.isLoopback &&
+          refUser &&
+          ((refUser.lastNetTag && refUser.lastNetTag === net.netTag) ||
+            (refUser.lastSubnetTag && refUser.lastSubnetTag === net.subnetTag));
+        if (
+          refUser &&
+          refUser.id !== id &&
+          !refUser.isBanned &&
+          !(Number(refUser.referralRewardClaimedAt) > 0) &&
+          !sameNet
+        ) {
+          user.referredBy = refUser.id;
+          refUser.coins = sanitizeCoins((Number(refUser.coins) || 0) + 500);
+          refUser.referralRewardClaimedAt = now;
+          refUser.referralCount = Math.max(0, Math.floor(Number(refUser.referralCount) || 0)) + 1;
+          refUser.updatedAt = now;
+        }
+      }
       usersById.set(id, user);
       userIdByUsername.set(username, id);
       flushUsersToDisk();
@@ -2038,10 +2314,20 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
           });
           return;
         }
+        if (
+          normalizeDisplayNameKey(candidateName) !== normalizeDisplayNameKey(user.displayName || '') &&
+          findDuplicateDisplayName(candidateName, user.id)
+        ) {
+          sendAuthJSON(req, res, 409, {
+            ok: false,
+            error: 'Tên hiển thị đã có người sử dụng. Vui lòng chọn tên khác.',
+          });
+          return;
+        }
         user.displayName = candidateName;
       }
       if (body.selectedChampion !== undefined) {
-        const unlocked = sanitizeUnlockedChampions(user.unlockedChampions, user.selectedChampion);
+        const unlocked = inventory(user).unlockedChampions;
         const requested = sanitizeChampion(body.selectedChampion, user.selectedChampion);
         if (!unlocked.includes(requested)) {
           sendAuthJSON(req, res, 403, {
@@ -2053,7 +2339,7 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         user.selectedChampion = requested;
       }
       if (body.selectedCue !== undefined) {
-        const unlockedCues = sanitizeUnlockedCues(user.unlockedCues, user.selectedCue, sanitizeRankPoints(user.rankPoints));
+        const unlockedCues = inventory(user).unlockedCues;
         const requestedCue = sanitizeCue(body.selectedCue, user.selectedCue || 'classic');
         if (!unlockedCues.includes(requestedCue)) {
           const rankReq = getCueRankRequirement(requestedCue);
@@ -2068,7 +2354,7 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         user.selectedCue = requestedCue;
       }
       if (body.selectedCloth !== undefined) {
-        const unlockedCloths = sanitizeUnlockedCloths(user.unlockedCloths, user.selectedCloth);
+        const unlockedCloths = inventory(user).unlockedCloths;
         const requestedCloth = sanitizeCloth(body.selectedCloth, user.selectedCloth || 'navy');
         if (!unlockedCloths.includes(requestedCloth)) {
           sendAuthJSON(req, res, 403, {
@@ -2135,6 +2421,8 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         selectedCue: dto.selectedCue,
         selectedCloth: dto.selectedCloth,
         isAdmin: dto.isAdmin,
+        isCoAdmin: dto.isCoAdmin,
+        isVerified: dto.isVerified,
         rankPoints: dto.rankPoints,
         peakRankPoints: dto.peakRankPoints,
         rankWins: dto.rankWins,
@@ -2182,6 +2470,8 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         selectedCue: dto.selectedCue,
         rankPoints: dto.rankPoints,
         isAdmin: dto.isAdmin,
+        isCoAdmin: dto.isCoAdmin,
+        isVerified: dto.isVerified,
         relation,
         live,
         lastSeenAt: dto.lastSeenAt,
@@ -2277,6 +2567,8 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
           selectedChampion: dto.selectedChampion,
           rankPoints: dto.rankPoints,
           isAdmin: dto.isAdmin,
+          isCoAdmin: dto.isCoAdmin,
+          isVerified: dto.isVerified,
           relation: rel,
           live: rel === 'friends' ? adminHooks.resolveUserLiveStatus?.(dto.id) ?? { state: 'offline' } : { state: 'offline' },
         },
@@ -2450,7 +2742,8 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
 
   if (pathname === '/api/leaderboard' && req.method === 'GET') {
     const now = Date.now();
-    const requestedTab = urlObj.searchParams.get('mode') === 'wins' ? 'wins' : 'rank';
+    const modeParam = urlObj.searchParams.get('mode');
+    const requestedTab = modeParam === 'wins' ? 'wins' : modeParam === 'highrun' ? 'highrun' : 'rank';
     const toPublicLb = (dto, rank) => ({
       rank,
       id: dto.id,
@@ -2463,6 +2756,8 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
       wins: dto.wins,
       highRun: dto.highRun,
       isAdmin: dto.isAdmin,
+      isCoAdmin: dto.isCoAdmin,
+      isVerified: dto.isVerified,
     });
 
     if (!leaderboardCache || leaderboardCache.expiresAt <= now) {
@@ -2492,9 +2787,18 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         })
         .map((dto, idx) => toPublicLb(dto, idx + 1));
 
+      const highRunSorted = [...baseDtos]
+        .sort((a, b) => {
+          if (b.highRun !== a.highRun) return b.highRun - a.highRun;
+          if (b.wins !== a.wins) return b.wins - a.wins;
+          return b.matchesPlayed - a.matchesPlayed;
+        })
+        .map((dto, idx) => toPublicLb(dto, idx + 1));
+
       leaderboardCache = {
         rankSorted,
         winsSorted,
+        highRunSorted,
         expiresAt: now + 35_000,
       };
     }
@@ -2503,10 +2807,14 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
     const isRegMe = Boolean(meUser && meUser.authProvider !== 'guest');
     const rankMe = isRegMe ? leaderboardCache.rankSorted.find((e) => e.id === meUser.id) || null : null;
     const winsMe = isRegMe ? leaderboardCache.winsSorted.find((e) => e.id === meUser.id) || null : null;
+    const highRunMe = isRegMe ? leaderboardCache.highRunSorted.find((e) => e.id === meUser.id) || null : null;
     const rankEntries = leaderboardCache.rankSorted.slice(0, 50);
     const winsEntries = leaderboardCache.winsSorted.slice(0, 50);
-    const activeEntries = requestedTab === 'wins' ? winsEntries : rankEntries;
-    const activeMe = requestedTab === 'wins' ? winsMe : rankMe;
+    const highRunEntries = leaderboardCache.highRunSorted.slice(0, 50);
+    const activeEntries =
+      requestedTab === 'wins' ? winsEntries : requestedTab === 'highrun' ? highRunEntries : rankEntries;
+    const activeMe =
+      requestedTab === 'wins' ? winsMe : requestedTab === 'highrun' ? highRunMe : rankMe;
 
     sendAuthJSON(req, res, 200, {
       ok: true,
@@ -2517,6 +2825,8 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
       rankMe,
       winsEntries,
       winsMe,
+      highRunEntries,
+      highRunMe,
       cachedAt: now,
     });
     return true;
@@ -2540,8 +2850,9 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
           sendAuthJSON(req, res, 400, { ok: false, error: 'Mẫu nỉ bàn không hợp lệ.' });
           return;
         }
-        const price = shopCatalogState.cloths[rawClothId]?.finalPrice ?? CLOTH_PRICES[rawClothId];
-        const unlockedCloths = sanitizeUnlockedCloths(user.unlockedCloths, user.selectedCloth);
+        const rawPrice = shopCatalogState.cloths[rawClothId]?.finalPrice ?? CLOTH_PRICES[rawClothId];
+        const price = hasPermUser(user, 'free_shop') ? 0 : rawPrice;
+        const unlockedCloths = permanent(user,'cloth');
         if (unlockedCloths.includes(rawClothId)) {
           sendAuthJSON(req, res, 400, { ok: false, error: 'Bạn đã sở hữu mẫu nỉ bàn này rồi.' });
           return;
@@ -2586,8 +2897,9 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
           });
           return;
         }
-        const price = shopCatalogState.cues[rawCueId]?.finalPrice ?? CUE_PRICES[rawCueId];
-        const unlockedCues = sanitizeUnlockedCues(user.unlockedCues, user.selectedCue, sanitizeRankPoints(user.rankPoints));
+        const rawPrice = shopCatalogState.cues[rawCueId]?.finalPrice ?? CUE_PRICES[rawCueId];
+        const price = hasPermUser(user, 'free_shop') ? 0 : rawPrice;
+        const unlockedCues = permanent(user,'cue');
         if (unlockedCues.includes(rawCueId)) {
           sendAuthJSON(req, res, 400, { ok: false, error: 'Bạn đã sở hữu cây cơ này rồi.' });
           return;
@@ -2623,8 +2935,9 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         sendAuthJSON(req, res, 400, { ok: false, error: 'Nhân vật không hợp lệ.' });
         return;
       }
-      const price = shopCatalogState.champions[rawId]?.finalPrice ?? CHAMPION_PRICES[rawId];
-      const unlocked = sanitizeUnlockedChampions(user.unlockedChampions, user.selectedChampion);
+      const rawPrice = shopCatalogState.champions[rawId]?.finalPrice ?? CHAMPION_PRICES[rawId];
+      const price = hasPermUser(user, 'free_shop') ? 0 : rawPrice;
+      const unlocked = permanent(user,'champion');
       if (unlocked.includes(rawId)) {
         sendAuthJSON(req, res, 400, { ok: false, error: 'Bạn đã sở hữu nhân vật này rồi.' });
         return;
@@ -2710,11 +3023,6 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
   }
 
   // Node in-memory Mailbox & Giftcode store (mirrors Worker DO SQLite)
-  if (!globalThis.__gitroMails) globalThis.__gitroMails = [];
-  if (!globalThis.__gitroMailStates) globalThis.__gitroMailStates = new Map();
-  if (!globalThis.__gitroGiftcodes) globalThis.__gitroGiftcodes = new Map();
-  if (!globalThis.__gitroGiftRedeems) globalThis.__gitroGiftRedeems = new Set();
-
   if (pathname === '/api/mail' && req.method === 'GET') {
     const user = resolveAuthenticatedUser(req, secret);
     if (!user || user.authProvider === 'guest') {
@@ -2722,10 +3030,10 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
       return true;
     }
     const now = Date.now();
-    const items = globalThis.__gitroMails
+    const items = mails
       .filter((m) => (m.targetUserId === user.id || m.targetUserId === '*') && (m.expiresAt === 0 || m.expiresAt > now))
       .map((m) => {
-        const st = globalThis.__gitroMailStates.get(`${m.id}:${user.id}`) || { readAt: 0, claimedAt: 0, deletedAt: 0 };
+        const st = mailStates.get(`${m.id}:${user.id}`) || { readAt: 0, claimedAt: 0, deletedAt: 0 };
         return { ...m, ...st };
       })
       .filter((m) => !m.deletedAt)
@@ -2753,65 +3061,57 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
           user.coins = sanitizeCoins((user.coins ?? INITIAL_COINS) + m.rewardCoins);
           coinsAdded += m.rewardCoins;
         }
-        if (m.rewardType === 'champion' && VALID_CHAMPIONS.has(m.rewardItemId)) {
-          user.ownedChampions = Array.from(new Set([...(user.ownedChampions || ['braum']), m.rewardItemId]));
-          unlockedItems.push(`champion:${m.rewardItemId}`);
-        } else if (m.rewardType === 'cue' && VALID_CUES.has(m.rewardItemId)) {
-          user.ownedCues = Array.from(new Set([...(user.ownedCues || ['classic']), m.rewardItemId]));
-          unlockedItems.push(`cue:${m.rewardItemId}`);
-        } else if (m.rewardType === 'cloth' && VALID_CLOTHS.has(m.rewardItemId)) {
-          user.ownedCloths = Array.from(new Set([...(user.ownedCloths || ['navy']), m.rewardItemId]));
-          unlockedItems.push(`cloth:${m.rewardItemId}`);
-        }
+        const {patch,granted}=grantItems(user,m.rewardType,m.rewardItemId,now);
+        Object.assign(user,patch);
+        unlockedItems.push(...granted);
       };
       if (action === 'read' && mailId) {
         const key = `${mailId}:${user.id}`;
-        const st = globalThis.__gitroMailStates.get(key) || { readAt: 0, claimedAt: 0, deletedAt: 0 };
+        const st = mailStates.get(key) || { readAt: 0, claimedAt: 0, deletedAt: 0 };
         if (!st.readAt) st.readAt = now;
-        globalThis.__gitroMailStates.set(key, st);
+        mailStates.set(key, st);
       } else if (action === 'claim' && mailId) {
-        const m = globalThis.__gitroMails.find((x) => x.id === mailId && (x.targetUserId === user.id || x.targetUserId === '*'));
+        const m = mails.find((x) => x.id === mailId && (x.targetUserId === user.id || x.targetUserId === '*'));
         if (!m) {
           sendAuthJSON(req, res, 404, { ok: false, error: 'Thư không tồn tại.' });
           return;
         }
         const key = `${mailId}:${user.id}`;
-        const st = globalThis.__gitroMailStates.get(key) || { readAt: 0, claimedAt: 0, deletedAt: 0 };
-        if (!st.claimedAt) {
+        const st = mailStates.get(key) || { readAt: 0, claimedAt: 0, deletedAt: 0 };
+        if (!st.claimedAt && !st.deletedAt && (!m.expiresAt || m.expiresAt>now)) {
           st.readAt = st.readAt || now;
           st.claimedAt = now;
-          globalThis.__gitroMailStates.set(key, st);
+          mailStates.set(key, st);
           grant(m);
-          flushUsersToDisk();
         }
       } else if (action === 'claim_all') {
-        for (const m of globalThis.__gitroMails) {
+        for (const m of mails) {
           if (m.targetUserId !== user.id && m.targetUserId !== '*') continue;
-          if (!m.hasReward) continue;
+          if (!m.hasReward || (m.expiresAt && m.expiresAt<=now)) continue;
           const key = `${m.id}:${user.id}`;
-          const st = globalThis.__gitroMailStates.get(key) || { readAt: 0, claimedAt: 0, deletedAt: 0 };
+          const st = mailStates.get(key) || { readAt: 0, claimedAt: 0, deletedAt: 0 };
           if (st.deletedAt || st.claimedAt) continue;
           st.readAt = st.readAt || now;
           st.claimedAt = now;
-          globalThis.__gitroMailStates.set(key, st);
+          mailStates.set(key, st);
           grant(m);
         }
-        if (coinsAdded > 0 || unlockedItems.length > 0) flushUsersToDisk();
       } else if (action === 'delete' && mailId) {
         const key = `${mailId}:${user.id}`;
-        const st = globalThis.__gitroMailStates.get(key) || { readAt: 0, claimedAt: 0, deletedAt: 0 };
+        const st = mailStates.get(key) || { readAt: 0, claimedAt: 0, deletedAt: 0 };
         st.deletedAt = now;
-        globalThis.__gitroMailStates.set(key, st);
+        mailStates.set(key, st);
       } else if (action === 'clear_read') {
-        for (const m of globalThis.__gitroMails) {
+        for (const m of mails) {
           const key = `${m.id}:${user.id}`;
-          const st = globalThis.__gitroMailStates.get(key);
+          const st = mailStates.get(key);
           if (st && st.readAt && (!m.hasReward || st.claimedAt)) {
             st.deletedAt = now;
-            globalThis.__gitroMailStates.set(key, st);
+            mailStates.set(key, st);
           }
         }
       }
+      flushUsersToDisk();
       const token = issueSessionToken(user.id, secret, Number(user.tokenVersion) || 1);
       sendAuthJSON(req, res, 200, { ok: true, coinsAdded, unlockedItems, authenticated: true, user: toDTO(user) }, token);
     });
@@ -2826,7 +3126,7 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         return;
       }
       const code = String(body?.code || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
-      const gc = globalThis.__gitroGiftcodes.get(code);
+      const gc = giftcodes.get(code);
       if (!gc || !gc.isActive) {
         sendAuthJSON(req, res, 404, { ok: false, error: 'Mã Giftcode không tồn tại hoặc đã tạm đóng.' });
         return;
@@ -2840,24 +3140,16 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         return;
       }
       const rKey = `${code}:${user.id}`;
-      if (globalThis.__gitroGiftRedeems.has(rKey)) {
+      if (giftRedeems.has(rKey)) {
         sendAuthJSON(req, res, 409, { ok: false, error: 'Bạn đã sử dụng mã Giftcode này rồi.' });
         return;
       }
-      globalThis.__gitroGiftRedeems.add(rKey);
+      giftRedeems.add(rKey);
       gc.usedCount += 1;
       if (gc.coins > 0) user.coins = sanitizeCoins((user.coins ?? INITIAL_COINS) + gc.coins);
-      let itemUnlocked = '';
-      if (gc.rewardType === 'champion' && VALID_CHAMPIONS.has(gc.rewardItemId)) {
-        user.ownedChampions = Array.from(new Set([...(user.ownedChampions || ['braum']), gc.rewardItemId]));
-        itemUnlocked = `champion:${gc.rewardItemId}`;
-      } else if (gc.rewardType === 'cue' && VALID_CUES.has(gc.rewardItemId)) {
-        user.ownedCues = Array.from(new Set([...(user.ownedCues || ['classic']), gc.rewardItemId]));
-        itemUnlocked = `cue:${gc.rewardItemId}`;
-      } else if (gc.rewardType === 'cloth' && VALID_CLOTHS.has(gc.rewardItemId)) {
-        user.ownedCloths = Array.from(new Set([...(user.ownedCloths || ['navy']), gc.rewardItemId]));
-        itemUnlocked = `cloth:${gc.rewardItemId}`;
-      }
+      const {patch,granted}=grantItems(user,gc.rewardType,gc.rewardItemId,Date.now());
+      Object.assign(user,patch);
+      const itemUnlocked=granted.join(',');
       flushUsersToDisk();
       const token = issueSessionToken(user.id, secret, Number(user.tokenVersion) || 1);
       sendAuthJSON(req, res, 200, { ok: true, code, coinsAdded: gc.coins, itemUnlocked, authenticated: true, user: toDTO(user) }, token);
@@ -2876,16 +3168,19 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
       const title = String(body?.title || '').trim().slice(0, 80);
       const msgBody = String(body?.body || '').trim().slice(0, 600);
       const rewardCoins = Math.max(0, Math.min(5_000_000, Math.floor(Number(body?.coins) || 0)));
-      const rewardType = ['champion', 'cue', 'cloth'].includes(String(body?.rewardType || '')) ? String(body.rewardType) : '';
-      const rewardItemId = rewardType ? String(body?.rewardItemId || '').trim().slice(0, 40) : '';
+      const attachment=encodeReward(body ?? {});
+      if(!attachment) return sendAuthJSON(req,res,400,{ok:false,error:'Quà tặng không hợp lệ.'});
+      const {rewardType,rewardItemId}=attachment;
       if (!title || !msgBody) {
         sendAuthJSON(req, res, 400, { ok: false, error: 'Vui lòng nhập tiêu đề và nội dung thư.' });
         return;
       }
       const now = Date.now();
+      const targetUserId=rawTarget==='*' ? '*' : usersById.get(rawTarget)?.id ?? userIdByUsername.get(rawTarget.replace(/^@/,'').toLowerCase());
+      if(!targetUserId) return sendAuthJSON(req,res,404,{ok:false,error:'Không tìm thấy người nhận.'});
       const mail = {
         id: `m_${now.toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
-        targetUserId: rawTarget || '*',
+        targetUserId,
         senderName: 'Hệ thống Gitro',
         title,
         body: msgBody,
@@ -2897,8 +3192,81 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         createdAt: now,
         expiresAt: now + 30 * 86400_000,
       };
-      globalThis.__gitroMails.push(mail);
+      mails.push(mail);
+      flushUsersToDisk();
       sendAuthJSON(req, res, 200, { ok: true, mailId: mail.id, targetUserId: mail.targetUserId });
+    });
+    return true;
+  }
+
+  if (pathname === '/api/admin/mail/list' && req.method === 'GET') {
+    const caller = resolveAuthenticatedUser(req, secret);
+    if (!isStrictAdminUser(caller)) {
+      sendAuthJSON(req, res, 403, { ok: false, error: 'Không có quyền quản trị.' });
+      return true;
+    }
+    const items = [...mails]
+      .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0))
+      .slice(0, 80)
+      .map((m) => {
+        const prefix = `${m.id}:`;
+        let readCount = 0;
+        let claimedCount = 0;
+        for (const [k, st] of mailStates.entries()) {
+          if (!String(k).startsWith(prefix)) continue;
+          if (st?.readAt > 0) readCount += 1;
+          if (st?.claimedAt > 0) claimedCount += 1;
+        }
+        const target = m.targetUserId === '*' ? null : usersById.get(m.targetUserId);
+        return {
+          id: m.id,
+          targetUserId: m.targetUserId || '*',
+          targetDisplayName: target?.displayName || '',
+          targetUsername: target?.username || '',
+          isBroadcast: m.targetUserId === '*',
+          senderName: m.senderName || 'Hệ thống Gitro',
+          title: m.title || '',
+          body: m.body || '',
+          coins: Number(m.rewardCoins) || 0,
+          rewardType: m.rewardType || '',
+          rewardItemId: m.rewardItemId || '',
+          createdAt: Number(m.createdAt) || 0,
+          expiresAt: Number(m.expiresAt) || 0,
+          readCount,
+          claimedCount,
+        };
+      });
+    sendAuthJSON(req, res, 200, { ok: true, items });
+    return true;
+  }
+
+  if (pathname === '/api/admin/mail/revoke' && req.method === 'POST') {
+    readBody(req).then((body) => {
+      const caller = resolveAuthenticatedUser(req, secret);
+      if (!isStrictAdminUser(caller)) {
+        sendAuthJSON(req, res, 403, { ok: false, error: 'Không có quyền quản trị.' });
+        return;
+      }
+      const mailId = String(body?.mailId || '').trim();
+      if (!mailId) {
+        sendAuthJSON(req, res, 400, { ok: false, error: 'Thiếu mã thư cần thu hồi.' });
+        return;
+      }
+      const idx = mails.findIndex((m) => m.id === mailId);
+      if (idx < 0) {
+        sendAuthJSON(req, res, 404, { ok: false, error: 'Thư không tồn tại hoặc đã bị thu hồi.' });
+        return;
+      }
+      const prefix = `${mailId}:`;
+      let claimedCount = 0;
+      for (const [k, st] of [...mailStates.entries()]) {
+        if (!String(k).startsWith(prefix)) continue;
+        if (st?.claimedAt > 0) claimedCount += 1;
+        mailStates.delete(k);
+      }
+      mails.splice(idx, 1);
+      flushUsersToDisk();
+      sendAuthJSON(req, res, 200, { ok: true, mailId, claimedCount });
     });
     return true;
   }
@@ -2909,7 +3277,7 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
       sendAuthJSON(req, res, 403, { ok: false, error: 'Không có quyền quản trị.' });
       return true;
     }
-    sendAuthJSON(req, res, 200, { ok: true, items: Array.from(globalThis.__gitroGiftcodes.values()) });
+    sendAuthJSON(req, res, 200, { ok: true, items: Array.from(giftcodes.values()) });
     return true;
   }
 
@@ -2922,8 +3290,9 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
       }
       const code = String(body?.code || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
       const coins = Math.max(0, Math.min(5_000_000, Math.floor(Number(body?.coins) || 0)));
-      const rewardType = ['champion', 'cue', 'cloth'].includes(String(body?.rewardType || '')) ? String(body.rewardType) : '';
-      const rewardItemId = rewardType ? String(body?.rewardItemId || '').trim().slice(0, 40) : '';
+      const attachment=encodeReward(body ?? {});
+      if(!attachment) return sendAuthJSON(req,res,400,{ok:false,error:'Quà tặng không hợp lệ.'});
+      const {rewardType,rewardItemId}=attachment;
       const maxUses = Math.max(0, Math.min(1_000_000, Math.floor(Number(body?.maxUses) || 0)));
       const expiresInDays = Math.max(0, Math.min(365, Math.floor(Number(body?.expiresInDays) || 0)));
       const note = String(body?.note || '').trim().slice(0, 120);
@@ -2932,7 +3301,9 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         return;
       }
       const now = Date.now();
-      globalThis.__gitroGiftcodes.set(code, {
+      if(!coins && !rewardType) return sendAuthJSON(req,res,400,{ok:false,error:'Chọn quà hoặc nhập số Xu.'});
+      if(giftcodes.has(code)) return sendAuthJSON(req,res,409,{ok:false,error:'Mã đã tồn tại.'});
+      giftcodes.set(code, {
         code,
         coins,
         rewardType,
@@ -2944,6 +3315,7 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         createdAt: now,
         expiresAt: expiresInDays > 0 ? now + expiresInDays * 86400_000 : 0,
       });
+      flushUsersToDisk();
       sendAuthJSON(req, res, 200, { ok: true, code });
     });
     return true;
@@ -2957,8 +3329,9 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         return;
       }
       const code = String(body?.code || '').trim().toUpperCase();
-      const gc = globalThis.__gitroGiftcodes.get(code);
+      const gc = giftcodes.get(code);
       if (gc) gc.isActive = Boolean(body?.isActive);
+      flushUsersToDisk();
       sendAuthJSON(req, res, 200, { ok: true, code, isActive: Boolean(body?.isActive) });
     });
     return true;
@@ -2972,7 +3345,9 @@ export function handleAuthOrProfileApi(req, res, urlObj, readBody, adminHooks = 
         return;
       }
       const code = String(body?.code || '').trim().toUpperCase();
-      globalThis.__gitroGiftcodes.delete(code);
+      giftcodes.delete(code);
+      for (const key of giftRedeems) if (key.startsWith(code + ":")) giftRedeems.delete(key);
+      flushUsersToDisk();
       sendAuthJSON(req, res, 200, { ok: true, code });
     });
     return true;

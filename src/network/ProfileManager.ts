@@ -13,6 +13,7 @@ import {
   type MatchMode,
   type RoomListing,
 } from '../types/game';
+import type { HallAdminDetail, HallAdminPolicy, HallId } from '../types/hall';
 import {
   FREE_CHAMPIONS,
   FREE_CLOTHS,
@@ -78,6 +79,8 @@ export interface PublicPlayerProfile {
   selectedCue: CueId;
   selectedCloth?: ClothId;
   isAdmin: boolean;
+  isCoAdmin?: boolean;
+  isVerified?: boolean;
   rankPoints: number;
   peakRankPoints: number;
   rankWins: number;
@@ -109,6 +112,8 @@ export interface FriendCardItem {
   selectedCue?: CueId;
   rankPoints: number;
   isAdmin: boolean;
+  isCoAdmin?: boolean;
+  isVerified?: boolean;
   relation: FriendRelation;
   live: PublicLiveStatus;
   lastSeenAt?: number;
@@ -142,6 +147,24 @@ export interface MailItemDTO {
   expiresAt: number;
   readAt: number;
   claimedAt: number;
+}
+
+export interface AdminSentMailDTO {
+  id: string;
+  targetUserId: string;
+  targetDisplayName: string;
+  targetUsername: string;
+  isBroadcast: boolean;
+  senderName: string;
+  title: string;
+  body: string;
+  coins: number;
+  rewardType: string;
+  rewardItemId: string;
+  createdAt: number;
+  expiresAt: number;
+  readCount: number;
+  claimedCount: number;
 }
 
 export interface GiftcodeItemDTO {
@@ -178,11 +201,18 @@ export interface UserProfile {
   rankLosses: number;
   modeStats?: ModeStats;
   recentMatches?: RecentMatchItem[];
+  itemExpiries?: Record<string,number>;
   unlockedChampions: ChampionId[];
   unlockedCues: CueId[];
   unlockedCloths: ClothId[];
   discordRewardClaimed?: boolean;
+  referralRewardClaimed?: boolean;
+  referralCount?: number;
+  role?: 'admin' | 'coadmin' | 'player';
   isAdmin?: boolean;
+  isCoAdmin?: boolean;
+  coAdminPerms?: Record<string, boolean>;
+  isVerified?: boolean;
   isBanned?: boolean;
   banReason?: string;
   lastSeenAt?: number;
@@ -190,8 +220,37 @@ export interface UserProfile {
   updatedAt: number;
 }
 
+export interface PresenceActivity {
+  kind: 'menu' | 'practice' | 'ai' | 'room_wait' | 'room_play' | 'ranked' | 'spectate' | 'hall_walk' | 'hall_play';
+  detail?: string;
+  lastAction?: string;
+  roomCode?: string;
+  hallId?: string;
+  tableIndex?: number;
+  gameMode?: string;
+  since?: number;
+}
+
+export interface AdminActivityLogEntry {
+  uid: string;
+  displayName: string;
+  username: string;
+  kind: string;
+  detail: string;
+  lastAction: string;
+  roomCode: string;
+  hallId: string;
+  tableIndex?: number;
+  gameMode: string;
+  at: number;
+}
+
 export interface AdminUserRecord extends UserProfile {
+  role: 'admin' | 'coadmin' | 'player';
   isAdmin: boolean;
+  isCoAdmin: boolean;
+  coAdminPerms: Record<string, boolean>;
+  isVerified: boolean;
   isBanned: boolean;
   banReason: string;
   networkTag?: string;
@@ -203,6 +262,8 @@ export interface AdminUserRecord extends UserProfile {
   inMatch: boolean;
   tabs: number;
   connectedAt: number | null;
+  activity?: PresenceActivity | null;
+  lastActivity?: PresenceActivity | null;
 }
 
 export interface BannedNetworkRecord {
@@ -230,6 +291,8 @@ export interface AdminOverviewData {
     bannedNetworksCount?: number;
     activeRooms: number;
   };
+  callerRole?: 'admin' | 'coadmin' | 'player';
+  callerPerms?: Record<string, boolean>;
   users: AdminUserRecord[];
   rooms: RoomListing[];
   bannedNetworks?: BannedNetworkRecord[];
@@ -241,7 +304,9 @@ export interface AdminOverviewData {
     detail: string;
     createdAt: number;
   }>;
+  activityLogs?: AdminActivityLogEntry[];
   shopCatalog?: ShopCatalogConfig;
+  hallPolicy?: HallAdminPolicy;
   discordWebhook?: DiscordWebhookStatus;
   serverTime: number;
 }
@@ -290,6 +355,7 @@ interface GoogleIdentityWindow extends Window {
 
 const SESSION_TOKEN_KEY = 'bida3d_session_token_v1';
 const PROFILE_CACHE_KEY = 'bida3d_profile_cache_v1';
+const PENDING_REF_KEY = 'bida3d_pending_ref_v1';
 const SHOP_CATALOG_CACHE_KEY = 'bida3d_shop_catalog_v1';
 const NICK_KEY = 'bida3d_nick';
 const CHAMP_KEY = 'bida3d_champ';
@@ -501,6 +567,7 @@ function buildInitialCachedProfile(): { user: UserProfile; authenticated: boolea
             rankLosses: Math.max(0, Math.floor(Number(parsed.rankLosses) || 0)),
             modeStats: parsed.modeStats,
             recentMatches: Array.isArray(parsed.recentMatches) ? parsed.recentMatches.slice(0, 10) : [],
+            itemExpiries: parsed.itemExpiries ?? {},
             unlockedChampions: sanitizeUnlockedList(parsed.unlockedChampions, selChamp),
             unlockedCues: sanitizeUnlockedCueList(
               parsed.unlockedCues,
@@ -509,6 +576,8 @@ function buildInitialCachedProfile(): { user: UserProfile; authenticated: boolea
             ),
             unlockedCloths: sanitizeUnlockedClothList(parsed.unlockedCloths, selCloth),
             discordRewardClaimed: Boolean(parsed.discordRewardClaimed),
+            referralRewardClaimed: Boolean(parsed.referralRewardClaimed),
+            referralCount: Math.max(0, Math.floor(Number(parsed.referralCount) || 0)),
             isAdmin: false,
             isBanned: Boolean(parsed.isBanned),
             banReason: String(parsed.banReason || ''),
@@ -578,6 +647,8 @@ export class ProfileManager {
       rankMe: LeaderboardEntry | null;
       winsEntries: LeaderboardEntry[];
       winsMe: LeaderboardEntry | null;
+      highRunEntries: LeaderboardEntry[];
+      highRunMe: LeaderboardEntry | null;
     };
   } | null = null;
   private inflightLeaderboard: Promise<{
@@ -588,6 +659,8 @@ export class ProfileManager {
     rankMe: LeaderboardEntry | null;
     winsEntries: LeaderboardEntry[];
     winsMe: LeaderboardEntry | null;
+    highRunEntries: LeaderboardEntry[];
+    highRunMe: LeaderboardEntry | null;
     error?: string;
   }> | null = null;
   private publicProfileCache = new Map<string, { data: PublicPlayerProfile; expiresAt: number }>();
@@ -597,12 +670,24 @@ export class ProfileManager {
   >();
   private friendsOverviewCache: { data: FriendsOverviewData; expiresAt: number } | null = null;
   private inflightFriendsOverview: Promise<{ ok: boolean; data?: FriendsOverviewData; error?: string }> | null = null;
+  private mailboxCache: { unreadCount: number; items: MailItemDTO[]; expiresAt: number } | null = null;
+  private inflightMailbox: Promise<{ ok: boolean; unreadCount?: number; items?: MailItemDTO[]; error?: string }> | null = null;
   private playerSearchCache = new Map<string, { results: FriendCardItem[]; expiresAt: number }>();
 
   constructor() {
     const init = buildInitialCachedProfile();
     this.user = init.user;
+    this.scheduleExpiry();
     this.authenticated = init.authenticated;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const rawRef = (params.get('ref') || '').trim().toLowerCase();
+      if (/^[a-z0-9._-]{3,24}$/.test(rawRef)) {
+        sessionStorage.setItem(PENDING_REF_KEY, rawRef);
+      }
+    } catch {
+      // ignore storage/url errors
+    }
     try {
       const rawShop = readStorage(SHOP_CATALOG_CACHE_KEY);
       if (rawShop) {
@@ -618,15 +703,18 @@ export class ProfileManager {
   }
 
   getChampionPricing(id: ChampionId): ShopItemPricing {
-    return this.shopCatalog.champions[id] ?? { basePrice: 0, discountPct: 0, finalPrice: 0 };
+    const p = this.shopCatalog.champions[id] ?? { basePrice: 0, discountPct: 0, finalPrice: 0 };
+    return this.hasFreeShop() ? { ...p, finalPrice: 0 } : p;
   }
 
   getCuePricing(id: CueId): ShopItemPricing {
-    return this.shopCatalog.cues[id] ?? { basePrice: 0, discountPct: 0, finalPrice: 0 };
+    const p = this.shopCatalog.cues[id] ?? { basePrice: 0, discountPct: 0, finalPrice: 0 };
+    return this.hasFreeShop() ? { ...p, finalPrice: 0 } : p;
   }
 
   getClothPricing(id: ClothId): ShopItemPricing {
-    return this.shopCatalog.cloths?.[id] ?? { basePrice: 0, discountPct: 0, finalPrice: 0 };
+    const p = this.shopCatalog.cloths?.[id] ?? { basePrice: 0, discountPct: 0, finalPrice: 0 };
+    return this.hasFreeShop() ? { ...p, finalPrice: 0 } : p;
   }
 
   applyShopCatalog(raw: unknown, emitChange = true) {
@@ -634,6 +722,41 @@ export class ProfileManager {
     this.shopCatalog = normalizeShopCatalog(raw);
     writeStorage(SHOP_CATALOG_CACHE_KEY, JSON.stringify(this.shopCatalog));
     if (emitChange) this.emit();
+  }
+
+  private expiryTimer?: ReturnType<typeof setTimeout>;
+  private scheduleExpiry() {
+    clearTimeout(this.expiryTimer);
+    const u=this.user;
+    const now=Date.now();
+    let next=Infinity;
+    let changed=false;
+    for(const [key,end] of Object.entries(u.itemExpiries ?? {})){
+      if(end>now){next=Math.min(next,end); continue;}
+      const [kind,id]=key.split(':');
+      if(kind==='cue'){
+        u.unlockedCues=u.unlockedCues.filter(v=>v!==id);
+        if(u.selectedCue===id)u.selectedCue='classic';
+      }else if(kind==='champion'){
+        u.unlockedChampions=u.unlockedChampions.filter(v=>v!==id);
+        if(u.selectedChampion===id)u.selectedChampion='braum';
+      }else if(kind==='cloth'){
+        u.unlockedCloths=u.unlockedCloths.filter(v=>v!==id);
+        if(u.selectedCloth===id)u.selectedCloth='navy';
+      }
+      delete u.itemExpiries![key];
+      changed=true;
+    }
+    if(changed){
+      writeStorage(CHAMP_KEY,u.selectedChampion);
+      writeStorage(CUE_KEY,u.selectedCue);
+      writeStorage(CLOTH_KEY,u.selectedCloth);
+      writeStorage(PROFILE_CACHE_KEY,JSON.stringify(u));
+    }
+    if(Number.isFinite(next))this.expiryTimer=setTimeout(()=>{
+      this.scheduleExpiry();
+      this.emit();
+    },Math.min(2147483647,next-now+1));
   }
 
   getProfile(): UserProfile {
@@ -648,9 +771,43 @@ export class ProfileManager {
     return (
       this.sessionChecked &&
       this.isAuthenticated() &&
-      this.user.isAdmin === true &&
-      isStrictAdminUser(this.user.username)
+      (this.user.role === 'admin' || (this.user.isAdmin === true && isStrictAdminUser(this.user.username)))
     );
+  }
+
+  isCoAdmin(): boolean {
+    return (
+      this.sessionChecked &&
+      this.isAuthenticated() &&
+      !this.isAdmin() &&
+      (this.user.role === 'coadmin' || this.user.isCoAdmin === true)
+    );
+  }
+
+  hasCoAdminPerm(perm: string): boolean {
+    if (this.isAdmin()) return true;
+    if (!this.isCoAdmin()) return false;
+    return this.user.coAdminPerms?.[perm] === true;
+  }
+
+  canOpenAdminPanel(): boolean {
+    if (this.isAdmin()) return true;
+    if (!this.isCoAdmin()) return false;
+    return (
+      this.hasCoAdminPerm('view_overview') ||
+      this.hasCoAdminPerm('view_users') ||
+      this.hasCoAdminPerm('view_rooms_halls') ||
+      this.hasCoAdminPerm('grant_verified') ||
+      this.hasCoAdminPerm('view_audit_logs')
+    );
+  }
+
+  hasFreeShop(): boolean {
+    return this.hasCoAdminPerm('free_shop');
+  }
+
+  isVerified(): boolean {
+    return this.user.isVerified === true;
   }
 
   handleRemoteRevoke() {
@@ -700,6 +857,8 @@ export class ProfileManager {
     this.cachedWsTicket = '';
     this.cachedWsTicketAt = 0;
     this.inflightWsTicket = null;
+    this.mailboxCache = null;
+    this.inflightMailbox = null;
     writeStorage(SESSION_TOKEN_KEY, '');
     writeStorage(PROFILE_CACHE_KEY, '');
     const now = Date.now();
@@ -788,6 +947,7 @@ export class ProfileManager {
         rankLosses: Math.max(0, Math.floor(Number(u.rankLosses) || 0)),
         modeStats: u.modeStats,
         recentMatches: Array.isArray(u.recentMatches) ? u.recentMatches.slice(0, 10) : [],
+        itemExpiries: u.itemExpiries ?? {},
         unlockedChampions: sanitizeUnlockedList(u.unlockedChampions, selChamp),
         unlockedCues: sanitizeUnlockedCueList(
           u.unlockedCues,
@@ -796,13 +956,24 @@ export class ProfileManager {
         ),
         unlockedCloths: sanitizeUnlockedClothList(u.unlockedCloths, selCloth),
         discordRewardClaimed: Boolean(u.discordRewardClaimed),
-        isAdmin: u.isAdmin === true && isStrictAdminUser(u.username),
+        referralRewardClaimed: Boolean(u.referralRewardClaimed),
+        referralCount: Math.max(0, Math.floor(Number(u.referralCount) || 0)),
+        role: u.role === 'admin' || (u.isAdmin === true && isStrictAdminUser(u.username))
+          ? 'admin'
+          : u.role === 'coadmin' || u.isCoAdmin === true
+          ? 'coadmin'
+          : 'player',
+        isAdmin: u.role === 'admin' || (u.isAdmin === true && isStrictAdminUser(u.username)),
+        isCoAdmin: u.role === 'coadmin' || (u.isCoAdmin === true && !u.isAdmin),
+        coAdminPerms: u.coAdminPerms && typeof u.coAdminPerms === 'object' ? { ...u.coAdminPerms } : {},
+        isVerified: Boolean(u.isVerified),
         isBanned: Boolean(u.isBanned),
         banReason: String(u.banReason || ''),
         lastSeenAt: Number(u.lastSeenAt) || Number(u.updatedAt) || Date.now(),
         createdAt: Number(u.createdAt) || Date.now(),
         updatedAt: Number(u.updatedAt) || Date.now(),
       };
+      this.scheduleExpiry();
       this.authenticated = provider === 'local' || provider === 'google';
       this.serverOnline = true;
       writeStorage(NICK_KEY, this.user.displayName);
@@ -921,6 +1092,12 @@ export class ProfileManager {
         return { ok: false, error: chData.error || 'Không thể tạo phiên xác thực đăng ký.' };
       }
       const challengeNonce = solveRegPowChallenge(chData.prefix, chData.difficulty || 12);
+      let pendingRef = '';
+      try {
+        pendingRef = (sessionStorage.getItem(PENDING_REF_KEY) || '').trim().toLowerCase();
+      } catch {
+        pendingRef = '';
+      }
 
       const res = await fetch(buildApiUrl('/api/auth/register'), {
         method: 'POST',
@@ -933,12 +1110,18 @@ export class ProfileManager {
           selectedChampion: params.selectedChampion || this.user.selectedChampion || 'braum',
           challengeToken: chData.challengeToken,
           challengeNonce,
+          ...(pendingRef ? { referredBy: pendingRef } : {}),
           ...(params.turnstileToken ? { turnstileToken: params.turnstileToken } : {}),
         }),
       });
       const data = (await res.json().catch(() => ({}))) as SessionResponse;
       if (!res.ok || !data.ok || !data.user) {
         return { ok: false, error: data.error || 'Không thể tạo tài khoản.' };
+      }
+      try {
+        sessionStorage.removeItem(PENDING_REF_KEY);
+      } catch {
+        // ignore
       }
       this.applyServerResponse(data);
       return { ok: true, user: this.user };
@@ -979,6 +1162,7 @@ export class ProfileManager {
     selectedCue?: CueId;
     selectedCloth?: ClothId;
   }): Promise<{ ok: boolean; user: UserProfile; synced: boolean }> {
+    const prev = this.user;
     if (patch.displayName !== undefined) {
       const cleanName = patch.displayName.replace(/[\r\n\t<>&"]/g, '').trim() || 'Cơ thủ';
       this.user = { ...this.user, displayName: cleanName.slice(0, 22), updatedAt: Date.now() };
@@ -1008,6 +1192,15 @@ export class ProfileManager {
       const cleanCloth = normalizeClothId(patch.selectedCloth);
       this.user = { ...this.user, selectedCloth: cleanCloth, updatedAt: Date.now() };
       writeStorage(CLOTH_KEY, this.user.selectedCloth);
+    }
+    const changed =
+      prev.displayName !== this.user.displayName ||
+      (prev.bio ?? '') !== (this.user.bio ?? '') ||
+      prev.selectedChampion !== this.user.selectedChampion ||
+      prev.selectedCue !== this.user.selectedCue ||
+      prev.selectedCloth !== this.user.selectedCloth;
+    if (!changed) {
+      return { ok: true, user: this.user, synced: true };
     }
     if (this.user.id) {
       this.publicProfileCache.delete(this.user.id);
@@ -1145,6 +1338,21 @@ export class ProfileManager {
     return Boolean(this.user.discordRewardClaimed);
   }
 
+  hasClaimedReferralReward(): boolean {
+    return Boolean(this.user.referralRewardClaimed);
+  }
+
+  getReferralUrl(): string {
+    const origin =
+      typeof window !== 'undefined' && /^https?:/.test(window.location.origin)
+        ? window.location.origin
+        : 'https://gitro.gitrohub.workers.dev';
+    if (this.user.username) {
+      return `${origin}/?ref=${encodeURIComponent(this.user.username)}`;
+    }
+    return origin;
+  }
+
   async claimDiscordReward(): Promise<{
     ok: boolean;
     alreadyClaimed?: boolean;
@@ -1178,7 +1386,7 @@ export class ProfileManager {
     }
   }
 
-  async fetchMailbox(): Promise<{
+  async fetchMailbox(force = false): Promise<{
     ok: boolean;
     unreadCount?: number;
     items?: MailItemDTO[];
@@ -1187,28 +1395,48 @@ export class ProfileManager {
     if (!this.isAuthenticated()) {
       return { ok: false, error: 'Vui lòng đăng nhập để xem hộp thư.' };
     }
-    try {
-      const res = await fetch(buildApiUrl('/api/mail'), {
-        method: 'GET',
-        headers: this.authHeaders(),
-        credentials: 'include',
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        unreadCount?: number;
-        items?: MailItemDTO[];
-        error?: string;
-      };
-      if (!res.ok || !data.ok) {
-        return { ok: false, error: data.error || 'Không tải được hộp thư.' };
-      }
+    const now = Date.now();
+    if (!force && this.mailboxCache && this.mailboxCache.expiresAt > now) {
       return {
         ok: true,
-        unreadCount: Number(data.unreadCount) || 0,
-        items: Array.isArray(data.items) ? data.items : [],
+        unreadCount: this.mailboxCache.unreadCount,
+        items: this.mailboxCache.items,
       };
-    } catch {
-      return { ok: false, error: 'Không kết nối được máy chủ hộp thư.' };
+    }
+    if (this.inflightMailbox) {
+      return this.inflightMailbox;
+    }
+    const job = (async () => {
+      try {
+        const res = await fetch(buildApiUrl('/api/mail'), {
+          method: 'GET',
+          headers: this.authHeaders(),
+          credentials: 'include',
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          unreadCount?: number;
+          items?: MailItemDTO[];
+          error?: string;
+        };
+        if (!res.ok || !data.ok) {
+          return { ok: false, error: data.error || 'Không tải được hộp thư.' };
+        }
+        const unreadCount = Number(data.unreadCount) || 0;
+        const items = Array.isArray(data.items) ? data.items : [];
+        this.mailboxCache = { unreadCount, items, expiresAt: Date.now() + 30_000 };
+        return { ok: true, unreadCount, items };
+      } catch {
+        return { ok: false, error: 'Không kết nối được máy chủ hộp thư.' };
+      }
+    })();
+    this.inflightMailbox = job;
+    try {
+      return await job;
+    } finally {
+      if (this.inflightMailbox === job) {
+        this.inflightMailbox = null;
+      }
     }
   }
 
@@ -1237,6 +1465,7 @@ export class ProfileManager {
       if (!res.ok || !data.ok) {
         return { ok: false, error: data.error || 'Không thể xử lý thư.' };
       }
+      this.mailboxCache = null;
       if (data.user) this.applyServerResponse(data);
       return {
         ok: true,
@@ -1289,6 +1518,8 @@ export class ProfileManager {
     title: string;
     body: string;
     coins: number;
+    rewardItems?: string[];
+    rewardDays?: number;
     rewardType?: string;
     rewardItemId?: string;
   }): Promise<{ ok: boolean; error?: string }> {
@@ -1301,6 +1532,47 @@ export class ProfileManager {
       });
       const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
       return res.ok && data.ok ? { ok: true } : { ok: false, error: data.error || 'Gửi thư thất bại.' };
+    } catch {
+      return { ok: false, error: 'Lỗi kết nối máy chủ.' };
+    }
+  }
+
+  async adminFetchSentMails(): Promise<{ ok: boolean; items?: AdminSentMailDTO[]; error?: string }> {
+    try {
+      const res = await fetch(buildApiUrl('/api/admin/mail/list'), {
+        method: 'GET',
+        headers: this.authHeaders(),
+        credentials: 'include',
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        items?: AdminSentMailDTO[];
+        error?: string;
+      };
+      return res.ok && data.ok
+        ? { ok: true, items: Array.isArray(data.items) ? data.items : [] }
+        : { ok: false, error: data.error || 'Không tải được danh sách thư đã gửi.' };
+    } catch {
+      return { ok: false, error: 'Lỗi kết nối máy chủ.' };
+    }
+  }
+
+  async adminRevokeMail(mailId: string): Promise<{ ok: boolean; claimedCount?: number; error?: string }> {
+    try {
+      const res = await fetch(buildApiUrl('/api/admin/mail/revoke'), {
+        method: 'POST',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify({ mailId }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        claimedCount?: number;
+        error?: string;
+      };
+      return res.ok && data.ok
+        ? { ok: true, claimedCount: Number(data.claimedCount) || 0 }
+        : { ok: false, error: data.error || 'Thu hồi thư thất bại.' };
     } catch {
       return { ok: false, error: 'Lỗi kết nối máy chủ.' };
     }
@@ -1329,6 +1601,8 @@ export class ProfileManager {
   async adminCreateGiftcode(payload: {
     code: string;
     coins: number;
+    rewardItems?: string[];
+    rewardDays?: number;
     rewardType?: string;
     rewardItemId?: string;
     maxUses?: number;
@@ -1565,6 +1839,8 @@ export class ProfileManager {
     rankMe: LeaderboardEntry | null;
     winsEntries: LeaderboardEntry[];
     winsMe: LeaderboardEntry | null;
+    highRunEntries: LeaderboardEntry[];
+    highRunMe: LeaderboardEntry | null;
     error?: string;
   }> {
     const now = Date.now();
@@ -1589,6 +1865,8 @@ export class ProfileManager {
           rankMe?: LeaderboardEntry | null;
           winsEntries?: LeaderboardEntry[];
           winsMe?: LeaderboardEntry | null;
+          highRunEntries?: LeaderboardEntry[];
+          highRunMe?: LeaderboardEntry | null;
           error?: string;
         };
         if (!res.ok || !data.ok) {
@@ -1600,6 +1878,8 @@ export class ProfileManager {
             rankMe: null,
             winsEntries: [],
             winsMe: null,
+            highRunEntries: [],
+            highRunMe: null,
             error: data.error || 'Không tải được bảng xếp hạng.',
           };
         }
@@ -1611,6 +1891,8 @@ export class ProfileManager {
         const rankMe = data.rankMe !== undefined ? data.rankMe : data.me ?? null;
         const winsEntries = Array.isArray(data.winsEntries) ? data.winsEntries : [];
         const winsMe = data.winsMe ?? null;
+        const highRunEntries = Array.isArray(data.highRunEntries) ? data.highRunEntries : [];
+        const highRunMe = data.highRunMe ?? null;
         const okPayload = {
           ok: true,
           entries: rankEntries,
@@ -1619,6 +1901,8 @@ export class ProfileManager {
           rankMe,
           winsEntries,
           winsMe,
+          highRunEntries,
+          highRunMe,
         };
         this.leaderboardMemCache = { data: okPayload, expiresAt: Date.now() + 25_000 };
         return okPayload;
@@ -1631,6 +1915,8 @@ export class ProfileManager {
           rankMe: null,
           winsEntries: [],
           winsMe: null,
+          highRunEntries: [],
+          highRunMe: null,
           error: 'Mất kết nối máy chủ.',
         };
       }
@@ -1711,6 +1997,7 @@ export class ProfileManager {
       newTier: tier,
       promoted: false,
       demoted: false,
+      pairCapped: Boolean(entry.pairCapped),
     };
   }
 
@@ -1862,6 +2149,7 @@ export class ProfileManager {
           bannedNetworks: Array.isArray(json.bannedNetworks) ? json.bannedNetworks : [],
           auditLogs: Array.isArray(json.auditLogs) ? json.auditLogs : [],
           shopCatalog: catalog,
+          hallPolicy: json.hallPolicy,
           discordWebhook:
             json.discordWebhook && typeof json.discordWebhook === 'object'
               ? {
@@ -1935,6 +2223,112 @@ export class ProfileManager {
     }
   }
 
+  async adminGetHalls(): Promise<{
+    ok: boolean;
+    policy?: HallAdminPolicy;
+    halls?: HallAdminDetail[];
+    error?: string;
+  }> {
+    try {
+      const res = await fetch(buildApiUrl('/api/admin/halls'), {
+        method: 'GET',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        policy?: HallAdminPolicy;
+        halls?: HallAdminDetail[];
+        error?: string;
+      };
+      if (!res.ok || !json.ok) {
+        return { ok: false, error: json.error || 'Không thể tải trạng thái sảnh lớn.' };
+      }
+      return {
+        ok: true,
+        policy: json.policy,
+        halls: Array.isArray(json.halls) ? json.halls : [],
+      };
+    } catch {
+      return { ok: false, error: 'Không kết nối được máy chủ quản trị.' };
+    }
+  }
+
+  async adminUpdateHallPolicy(policy: HallAdminPolicy): Promise<{
+    ok: boolean;
+    policy?: HallAdminPolicy;
+    halls?: HallAdminDetail[];
+    error?: string;
+  }> {
+    try {
+      const res = await fetch(buildApiUrl('/api/admin/halls'), {
+        method: 'PUT',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify({ policy }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        policy?: HallAdminPolicy;
+        halls?: HallAdminDetail[];
+        error?: string;
+      };
+      if (!res.ok || !json.ok) {
+        return { ok: false, error: json.error || 'Không thể lưu cấu hình sảnh lớn.' };
+      }
+      return {
+        ok: true,
+        policy: json.policy,
+        halls: Array.isArray(json.halls) ? json.halls : [],
+      };
+    } catch {
+      return { ok: false, error: 'Không kết nối được máy chủ quản trị.' };
+    }
+  }
+
+  async adminHallAction(payload: {
+    action: 'broadcast_notice' | 'reset_table' | 'kick_visitor';
+    hallId: HallId | 'all';
+    tableIndex?: number;
+    cid?: string;
+    text?: string;
+    reason?: string;
+  }): Promise<{
+    ok: boolean;
+    delivered?: number;
+    halls?: HallAdminDetail[];
+    policy?: HallAdminPolicy;
+    error?: string;
+  }> {
+    try {
+      const res = await fetch(buildApiUrl('/api/admin/halls/action'), {
+        method: 'POST',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        delivered?: number;
+        halls?: HallAdminDetail[];
+        policy?: HallAdminPolicy;
+        error?: string;
+      };
+      if (!res.ok || !json.ok) {
+        return { ok: false, error: json.error || 'Không thể thực thi thao tác trên sảnh.' };
+      }
+      return {
+        ok: true,
+        delivered: Number(json.delivered) || 0,
+        policy: json.policy,
+        halls: Array.isArray(json.halls) ? json.halls : [],
+      };
+    } catch {
+      return { ok: false, error: 'Không kết nối được máy chủ quản trị.' };
+    }
+  }
+
   async adminUpdateUser(
     userId: string,
     patch: {
@@ -1986,6 +2380,48 @@ export class ProfileManager {
         return { ok: false, error: json.error || 'Không thể đăng xuất người chơi.' };
       }
       return { ok: true };
+    } catch {
+      return { ok: false, error: 'Không kết nối được máy chủ quản trị.' };
+    }
+  }
+
+  async adminSetUserVerified(
+    userId: string,
+    verified: boolean
+  ): Promise<{ ok: boolean; user?: UserProfile; error?: string }> {
+    try {
+      const res = await fetch(buildApiUrl(`/api/admin/users/${encodeURIComponent(userId)}/verify`), {
+        method: 'POST',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify({ verified }),
+      });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; user?: UserProfile; error?: string };
+      if (!res.ok || !json.ok) {
+        return { ok: false, error: json.error || 'Không thể cập nhật tích xác minh.' };
+      }
+      return { ok: true, user: json.user };
+    } catch {
+      return { ok: false, error: 'Không kết nối được máy chủ quản trị.' };
+    }
+  }
+
+  async adminSetUserRole(
+    userId: string,
+    payload: { role: 'coadmin' | 'player'; perms?: Record<string, boolean>; kick?: boolean }
+  ): Promise<{ ok: boolean; user?: UserProfile; error?: string }> {
+    try {
+      const res = await fetch(buildApiUrl(`/api/admin/users/${encodeURIComponent(userId)}/role`), {
+        method: 'POST',
+        headers: this.authHeaders(),
+        credentials: 'include',
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; user?: UserProfile; error?: string };
+      if (!res.ok || !json.ok) {
+        return { ok: false, error: json.error || 'Không thể cập nhật quyền đồng quản trị.' };
+      }
+      return { ok: true, user: json.user };
     } catch {
       return { ok: false, error: 'Không kết nối được máy chủ quản trị.' };
     }

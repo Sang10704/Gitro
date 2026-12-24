@@ -13,6 +13,8 @@ import {
 
 export const INITIAL_CHALK_CHARGES = 3;
 export const MAX_CHALK_CHARGES = 3;
+export const CHALK_CUBE_COUNT = 2;
+export const CHALK_USES_BEFORE_MOVE = 3;
 
 export function isChalkMechanismEnabled(
   state: Pick<MatchState, 'autoChalk' | 'matchMode' | 'isRanked'>
@@ -29,10 +31,15 @@ export function isChalkMechanismEnabled(
  */
 export function pickRandomChalkRailSpot(
   gameMode: GameMode,
-  prevSpot?: ChalkSpot | null,
+  avoidSpots?: ChalkSpot | ChalkSpot[] | null,
   rng: () => number = Math.random
 ): ChalkSpot {
   const isCarom = gameMode === 'carom3c' || gameMode === 'libre';
+  const avoids: ChalkSpot[] = Array.isArray(avoidSpots)
+    ? avoidSpots.filter(Boolean)
+    : avoidSpots
+    ? [avoidSpots]
+    : [];
   const sampleOnce = (): ChalkSpot => {
     if (isCarom) {
       const seg = Math.min(3, Math.floor(rng() * 4));
@@ -40,11 +47,11 @@ export function pickRandomChalkRailSpot(
       if (seg === 0 || seg === 1) {
         const z = seg === 0 ? -0.795 : 0.795;
         const x = -1.32 + u * 2.64;
-        return { x, z, yaw: (rng() - 0.5) * 1.4 };
+        return { x: Math.round(x * 1000) / 1000, z, yaw: Math.round((rng() - 0.5) * 1400) / 1000, uses: 0 };
       }
       const x = seg === 2 ? -1.505 : 1.505;
       const z = -0.64 + u * 1.28;
-      return { x, z, yaw: (rng() - 0.5) * 1.4 };
+      return { x, z: Math.round(z * 1000) / 1000, yaw: Math.round((rng() - 0.5) * 1400) / 1000, uses: 0 };
     }
 
     // 6 safe wooden rail bands between the 6 pockets on 9ft Pool table
@@ -80,17 +87,85 @@ export function pickRandomChalkRailSpot(
         break;
       }
     }
-    return { x: Math.round(x * 1000) / 1000, z: Math.round(z * 1000) / 1000, yaw: Math.round((rng() - 0.5) * 1400) / 1000 };
+    return { x: Math.round(x * 1000) / 1000, z: Math.round(z * 1000) / 1000, yaw: Math.round((rng() - 0.5) * 1400) / 1000, uses: 0 };
   };
 
   let picked = sampleOnce();
-  if (prevSpot) {
-    for (let attempt = 0; attempt < 6; attempt++) {
-      if (Math.hypot(picked.x - prevSpot.x, picked.z - prevSpot.z) >= 0.55) break;
+  if (avoids.length > 0) {
+    for (let attempt = 0; attempt < 16; attempt++) {
+      if (avoids.every((a) => Math.hypot(picked.x - a.x, picked.z - a.z) >= 0.55)) break;
       picked = sampleOnce();
     }
   }
   return picked;
+}
+
+export function pickInitialChalkRailSpots(
+  gameMode: GameMode,
+  rng: () => number = Math.random
+): ChalkSpot[] {
+  const first = pickRandomChalkRailSpot(gameMode, null, rng);
+  let second = pickRandomChalkRailSpot(gameMode, first, rng);
+  for (let attempt = 0; attempt < 16; attempt++) {
+    if (Math.hypot(second.x - first.x, second.z - first.z) >= 0.9) break;
+    second = pickRandomChalkRailSpot(gameMode, first, rng);
+  }
+  return [first, second];
+}
+
+function normalizeChalkSpot(s: ChalkSpot): ChalkSpot {
+  const uses = Math.max(0, Math.min(CHALK_USES_BEFORE_MOVE - 1, Math.trunc(Number(s.uses) || 0)));
+  return {
+    x: Math.round(Number(s.x) * 1000) / 1000,
+    z: Math.round(Number(s.z) * 1000) / 1000,
+    yaw: Math.round((Number(s.yaw) || 0) * 1000) / 1000,
+    uses,
+  };
+}
+
+export function ensureTwoChalkSpots(
+  gameMode: GameMode,
+  spots?: ChalkSpot[] | null,
+  legacySpot?: ChalkSpot | null,
+  rng: () => number = Math.random
+): ChalkSpot[] {
+  const list = Array.isArray(spots)
+    ? spots.filter((s) => s && Number.isFinite(Number(s.x)) && Number.isFinite(Number(s.z)))
+    : [];
+  const first = list[0]
+    ? normalizeChalkSpot(list[0])
+    : legacySpot && Number.isFinite(Number(legacySpot.x)) && Number.isFinite(Number(legacySpot.z))
+    ? normalizeChalkSpot(legacySpot)
+    : pickRandomChalkRailSpot(gameMode, null, rng);
+  const second = list[1]
+    ? normalizeChalkSpot(list[1])
+    : pickRandomChalkRailSpot(gameMode, first, rng);
+  return [first, second];
+}
+
+export function applyChalkCubeUse(
+  gameMode: GameMode,
+  spots: ChalkSpot[] | null | undefined,
+  cubeIndex: number,
+  rng: () => number = Math.random
+): {
+  usedIndex: number;
+  fromSpot: ChalkSpot;
+  nextSpot: ChalkSpot;
+  relocated: boolean;
+  nextSpots: ChalkSpot[];
+} {
+  const nextSpots = ensureTwoChalkSpots(gameMode, spots, null, rng);
+  const usedIndex = cubeIndex === 1 ? 1 : 0;
+  const fromSpot: ChalkSpot = { ...nextSpots[usedIndex] };
+  const otherSpot = nextSpots[1 - usedIndex];
+  const nextUses = Math.max(0, Math.trunc(Number(fromSpot.uses) || 0)) + 1;
+  const relocated = nextUses >= CHALK_USES_BEFORE_MOVE;
+  const nextSpot: ChalkSpot = relocated
+    ? pickRandomChalkRailSpot(gameMode, [fromSpot, otherSpot], rng)
+    : { ...fromSpot, uses: nextUses };
+  nextSpots[usedIndex] = { ...nextSpot };
+  return { usedIndex, fromSpot, nextSpot, relocated, nextSpots };
 }
 
 export function computeMiscueChance(
@@ -149,6 +224,12 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
       ? `${p2Champ.name} (AI)`
       : config.p2Name || p2Champ.name;
 
+  const seats = config.matchMode === 'online' ? config.seats : undefined;
+  const requested = config.openingSeat ?? 0;
+  const opener = !isPractice && Number.isInteger(requested) && requested >= 0 && requested < (seats?.length || 2)
+    ? requested : 0;
+  const openerName = seats?.[opener]?.name || (opener === 1 ? p2Name : config.p1Name || p1Champ.name);
+
   const modeLabel =
     config.gameMode === 'pool8'
       ? 'Bida 6 Lỗ (8-Ball)'
@@ -164,6 +245,14 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
     ? true
     : Boolean(config.autoChalk);
 
+  const initialSpots = !effectiveAutoChalk
+    ? config.initialChalkSpots?.length
+      ? ensureTwoChalkSpots(config.gameMode, config.initialChalkSpots, config.initialChalkSpot)
+      : config.initialChalkSpot
+      ? ensureTwoChalkSpots(config.gameMode, null, config.initialChalkSpot)
+      : pickInitialChalkRailSpots(config.gameMode)
+    : [];
+
   return {
     gameMode: config.gameMode,
     matchMode: config.matchMode,
@@ -175,7 +264,7 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
     isRanked: Boolean(config.isRanked),
     teamSize: config.teamSize === 2 ? 2 : 1,
     players: config.matchMode === 'online' && config.seats?.length
-      ? config.seats.map(({ userId, name, champion, cue, rankPoints, teamIndex, isAdmin }, index) => ({
+      ? config.seats.map(({ userId, name, champion, cue, rankPoints, teamIndex, isAdmin, isCoAdmin, isVerified }, index) => ({
           ...(userId ? { userId } : {}),
           name,
           champion,
@@ -192,6 +281,8 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
           rankPoints,
           teamIndex: config.teamSize === 2 ? (teamIndex ?? ((index % 2) as 0 | 1)) : undefined,
           isAdmin: Boolean(isAdmin),
+          isCoAdmin: Boolean(isCoAdmin),
+          isVerified: Boolean(isVerified),
           chalkCharges: INITIAL_CHALK_CHARGES,
           noChalkStreak: 0,
         }))
@@ -212,6 +303,8 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
         pottedBalls: [],
         rankPoints: config.p1RankPoints,
         isAdmin: Boolean(config.p1IsAdmin),
+        isCoAdmin: Boolean(config.p1IsCoAdmin),
+        isVerified: Boolean(config.p1IsVerified),
         chalkCharges: INITIAL_CHALK_CHARGES,
         noChalkStreak: 0,
       },
@@ -232,7 +325,7 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
         noChalkStreak: 0,
       },
     ],
-    activePlayerIndex: 0,
+    activePlayerIndex: opener,
     turnNumber: 1,
     shotCount: 0,
     isBreakShot: true,
@@ -241,14 +334,13 @@ export function createInitialMatchState(config: MatchConfig): MatchState {
     gameOver: false,
     winnerIndex: null,
     winReason: '',
-    statusBanner: `${modeLabel} — ${config.p1Name || p1Champ.name} khai cuộc!`,
+    statusBanner: `${modeLabel} — ${openerName} khai cuộc!`,
     lastOutcome: null,
     liveCueCushions: 0,
     liveHitBalls: [],
     chalkRemaining: INITIAL_CHALK_CHARGES,
-    chalkSpot: !effectiveAutoChalk
-      ? config.initialChalkSpot ?? pickRandomChalkRailSpot(config.gameMode)
-      : null,
+    chalkSpot: initialSpots[0] ?? null,
+    chalkSpots: initialSpots,
     balkline: { zoneId: null, consecutiveShotsInZone: 0 },
     phase: 'aiming',
   };

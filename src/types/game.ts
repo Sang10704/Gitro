@@ -4,7 +4,7 @@ export type AIDifficulty = 'easy' | 'medium' | 'pro';
 export type AssistLevel = 'full' | 'short' | 'realistic';
 export type StrokeStyle = 'pullRelease' | 'realStroke';
 export type CameraMode = 'walk' | 'aim';
-export type ChampionId = 'braum' | 'ekko' | 'masteryi' | 'nasus' | 'spiderman' | 'naruto';
+export type ChampionId = 'braum' | 'ekko' | 'masteryi' | 'nasus' | 'spiderman' | 'naruto' | 'gentleman' | 'banhkha';
 export type CueId =
   | 'classic'
   | 'carbon'
@@ -14,6 +14,10 @@ export type CueId =
   | 'tube'
   | 'ruler'
   | 'katana'
+  | 'phonglon'
+  | 'pointer'
+  | 'angler'
+  | 'dongson'
   | 'recon'
   | 'flux'
   | 'silverbolt'
@@ -21,8 +25,8 @@ export type CueId =
   | 'platcrystal'
   | 'diamondice'
   | 'mastercrimson';
-export type EmoteId = 'laugh' | 'clap' | 'jump' | 'wave' | 'flex' | 'shrug';
-export type MapId = 'club' | 'football' | 'square' | 'modern';
+export type EmoteId = 'laugh' | 'clap' | 'jump' | 'wave' | 'flex' | 'shrug' | 'cue_flex';
+export type MapId = 'club' | 'football' | 'square' | 'modern' | 'intersection';
 export type ClothId =
   | 'navy'
   | 'emerald'
@@ -201,6 +205,9 @@ export const CUE_IDS: readonly CueId[] = [
   'ruler',
   'mop',
   'katana',
+  'phonglon',
+  'pointer', 'angler',
+  'dongson',
   'recon',
   'flux',
   'carbon',
@@ -220,6 +227,10 @@ export function normalizeCueId(raw: unknown): CueId {
     raw === 'tube' ||
     raw === 'ruler' ||
     raw === 'katana' ||
+    raw === 'phonglon' ||
+    raw === 'pointer' ||
+    raw === 'angler' ||
+    raw === 'dongson' ||
     raw === 'recon' ||
     raw === 'flux' ||
     raw === 'silverbolt' ||
@@ -246,59 +257,79 @@ export interface CueInfo {
 export const CUES: Record<CueId, CueInfo> = {
   classic: {
     id: 'classic',
-    name: 'Gỗ cổ điển',
-    shortName: 'Gỗ cổ điển',
+    name: 'Phong Mộc',
+    shortName: 'Phong Mộc',
     subtitle: 'Ngọn gỗ phong · Chuôi cẩm 4 chĩa',
     accentColor: '#d9a45b',
     tagline: 'Ngọn gỗ phong Canada, khớp đồng thau, chuôi gỗ cẩm ghép 4 chĩa.',
   },
   carbon: {
     id: 'carbon',
-    name: 'Carbon',
-    shortName: 'Carbon',
+    name: 'Hắc Vân',
+    shortName: 'Hắc Vân',
     subtitle: 'Sợi carbon 3K · Khớp Titan',
     accentColor: '#06b6d4',
     tagline: 'Ngọn sợi carbon đan 3K, khớp nối Titan và tay cầm bọc da.',
   },
   pvc: {
     id: 'pvc',
-    name: 'Ống nước',
-    shortName: 'Ống nước',
+    name: 'Thủy Quản',
+    shortName: 'Thủy Quản',
     subtitle: 'Ống nhựa uPVC Ø27 · Măng sông nối',
     accentColor: '#6090b2',
     tagline: 'Ống uPVC Ø27 nối măng sông giữa thân, đầu thu băng keo đen và nắp bịt gân.',
   },
   bamboo: {
     id: 'bamboo',
-    name: 'Cây tre',
-    shortName: 'Cây tre',
+    name: 'Thanh Trúc',
+    shortName: 'Thanh Trúc',
     subtitle: 'Thân tre 7 đốt · Cổ quấn dây gai',
     accentColor: '#a8b848',
     tagline: 'Thân tre già 7 đốt nổi tự nhiên, cổ đầu cơ quấn dây gai.',
   },
   mop: {
     id: 'mop',
-    name: 'Cây lau',
-    shortName: 'Cây lau',
+    name: 'Phất Trần',
+    shortName: 'Phất Trần',
     subtitle: 'Ống inox tăng đưa · Ngàm nhựa xoắn',
     accentColor: '#14b8a6',
     tagline: 'Cán inox tháo bông lau, giữ đầu ren xoắn, khóa tăng đưa và mút cầm tay.',
   },
   tube: {
     id: 'tube',
-    name: 'Bóng đèn tuýp',
-    shortName: 'Đèn tuýp',
+    name: 'Huỳnh Quang',
+    shortName: 'Huỳnh Quang',
     subtitle: 'Thủy tinh trắng mờ · Hai đầu bọc nhôm',
     accentColor: '#bfe6ff',
     tagline: 'Ống huỳnh quang 1m47 bọc nhôm cũ, nhấp nháy trắng lạnh khi ngắm và kêu bộp rè khi chọc bi.',
   },
   ruler: {
     id: 'ruler',
-    name: 'Thước gỗ giáo viên',
-    shortName: 'Thước gỗ',
+    name: 'Giới Xích',
+    shortName: 'Giới Xích',
     subtitle: 'Gỗ vàng nhạt · Vạch chia cm/mm',
     accentColor: '#eab308',
     tagline: 'Thước gỗ bảng đen bản dài với vạch chia centimet in đậm và vết trầy phấn cũ.',
+  },
+  phonglon: {
+    id: 'phonglon', name: 'Ngân Thương', shortName: 'Ngân Thương',
+    subtitle: 'Thép xước · Cạnh bạc', accentColor: '#c6d6e5',
+    tagline: 'Thân thép bạc liền trục, lưỡi cong một phía với cạnh sáng và mặt thép sẫm.',
+  },
+  pointer: {
+    id: 'pointer', name: 'Ngọc Chỉ', shortName: 'Ngọc Chỉ',
+    subtitle: 'Inox rút gọn · Xanh pastel', accentColor: '#8bcddc',
+    tagline: 'Thu cơ, gãi bụng ba nhịp rồi bung cơ trở lại.',
+  },
+  angler: {
+    id: 'angler', name: 'Hải Triều', shortName: 'Hải Triều',
+    subtitle: 'Carbon xanh ngọc · Tay cầm bần', accentColor: '#6dd7c6',
+    tagline: 'Cần câu máy viền đồng, dây xanh nhạt luồn qua sáu khoen thép.',
+  },
+  dongson: {
+    id: 'dongson', name: 'Yên Trúc', shortName: 'Yên Trúc',
+    subtitle: 'Tre già · Đồng khắc', accentColor: '#e9ac51',
+    tagline: 'Cơ tre thu ngọn thành điếu cày khi đứng nghỉ.',
   },
   recon: {
     id: 'recon', name: 'Trinh Sát', shortName: 'Trinh Sát',
@@ -312,15 +343,15 @@ export const CUES: Record<CueId, CueInfo> = {
   },
   katana: {
     id: 'katana',
-    name: 'Kiếm Katana',
-    shortName: 'Katana',
+    name: 'Ảnh Đao',
+    shortName: 'Ảnh Đao',
     subtitle: 'Thép tôi · Chuôi quấn đỏ đen',
     accentColor: '#e11d48',
     tagline: 'Lưỡi thép cong nhẹ với đường vân tôi, chắn tay đồng và chuôi quấn chéo.',
   },
   silverbolt: {
     id: 'silverbolt',
-    name: 'Ngân Tiễn Bạch Ngân',
+    name: 'Ngân Tiễn',
     shortName: 'Ngân Tiễn',
     subtitle: 'Thưởng Rank Bạc · Hợp kim bạc phay',
     accentColor: '#cbd5e1',
@@ -328,7 +359,7 @@ export const CUES: Record<CueId, CueInfo> = {
   },
   goldpearl: {
     id: 'goldpearl',
-    name: 'Hoàng Kim Khảm Xà Cừ',
+    name: 'Hoàng Kim',
     shortName: 'Hoàng Kim',
     subtitle: 'Thưởng Rank Vàng · Gỗ mun khảm rồng',
     accentColor: '#f59e0b',
@@ -336,41 +367,42 @@ export const CUES: Record<CueId, CueInfo> = {
   },
   platcrystal: {
     id: 'platcrystal',
-    name: 'Bạch Kim Thiên Thanh',
-    shortName: 'Bạch Kim',
+    name: 'Thiên Thanh',
+    shortName: 'Thiên Thanh',
     subtitle: 'Thưởng Rank Bạch Kim · Lưới tinh thể',
     accentColor: '#a5b4fc',
     tagline: 'Ngọn trắng sứ phủ bóng, thân sơn mài indigo khảm tinh thể bạch kim và tay cầm da xanh đêm.',
   },
   diamondice: {
     id: 'diamondice',
-    name: 'Lam Ngọc Băng Giá',
-    shortName: 'Kim Cương',
+    name: 'Lam Ngọc',
+    shortName: 'Lam Ngọc',
     subtitle: 'Thưởng Rank Kim Cương · Giác cắt 8 cạnh',
     accentColor: '#38bdf8',
     tagline: 'Khớp bát giác cắt kim cương lam ngọc phát quang nhẹ trên nền sơn mài đại dương thẫm.',
   },
   mastercrimson: {
     id: 'mastercrimson',
-    name: 'Huyết Long Vương Miện',
-    shortName: 'Cao Thủ',
+    name: 'Huyết Long',
+    shortName: 'Huyết Long',
     subtitle: 'Thưởng Rank Cao Thủ · Vương miện hồng ngọc',
     accentColor: '#fb7185',
     tagline: 'Sơn mài đen dung nham khảm vảy phượng hoàng vàng hồng, khớp vương miện phát sáng ruby.',
   },
 };
 
-export const MAP_IDS: readonly MapId[] = ['club', 'football', 'square', 'modern'] as const;
+export const MAP_IDS: readonly MapId[] = ['club', 'football', 'square', 'modern', 'intersection'] as const;
 
 export const MAP_LABELS: Record<MapId, string> = {
   club: 'Gitro Gallery',
-  football: 'Sân banh',
-  square: 'Phòng vuông',
-  modern: 'Phòng Modern',
+  football: 'Vân Đảo',
+  square: 'Bích Hải',
+  modern: 'Thiên Đài',
+  intersection: 'Ngã Tư',
 };
 
 export function normalizeMapId(raw: unknown): MapId {
-  if (raw === 'football' || raw === 'square' || raw === 'modern' || raw === 'club') {
+  if (raw === 'football' || raw === 'square' || raw === 'modern' || raw === 'club' || raw === 'intersection') {
     return raw;
   }
   return 'club';
@@ -400,16 +432,81 @@ export function isAdminAccount(name?: string | null, username?: string | null): 
 export interface EmoteDef {
   id: EmoteId;
   label: string;
+  cueAction?: boolean;
+  tagline?: string;
 }
 
 export const EMOTES: EmoteDef[] = [
-  { id: 'laugh', label: 'Cười bể bụng' },
-  { id: 'clap', label: 'Vỗ tay' },
-  { id: 'jump', label: 'Nhảy' },
-  { id: 'wave', label: 'Vẫy tay' },
-  { id: 'flex', label: 'Gồng cơ' },
-  { id: 'shrug', label: 'Bó tay' },
+  {
+    id: 'cue_flex',
+    label: 'Flex',
+    cueAction: true,
+    tagline: 'Kích hoạt hoạt ảnh đặc trưng của cây cơ đang trang bị (điếu cày, câu cá, bắn súng, gãi bụng, thả khói).',
+  },
+  { id: 'laugh', label: 'Cười bể bụng', tagline: 'Ôm bụng cười lớn sau những pha bi bất ngờ.' },
+  { id: 'clap', label: 'Vỗ tay', tagline: 'Vỗ tay tán thưởng đường cơ đẹp mắt.' },
+  { id: 'jump', label: 'Nhảy', tagline: 'Bật nhảy ăn mừng ngay cạnh bàn đấu.' },
+  { id: 'wave', label: 'Vẫy tay', tagline: 'Vẫy tay chào hỏi đối thủ và khán giả.' },
+  { id: 'flex', label: 'Gồng cơ', tagline: 'Tạo dáng gồng cơ thể hiện phong độ.' },
+  { id: 'shrug', label: 'Bó tay', tagline: 'Nhún vai bó tay trước cú đánh khó tin.' },
 ];
+
+export const MAX_EMOTE_SLOTS = 5;
+export const DEFAULT_EMOTE_LOADOUT: readonly EmoteId[] = ['cue_flex', 'laugh', 'clap', 'wave', 'flex'] as const;
+const EMOTE_LOADOUT_STORAGE_KEY = 'gitro_emote_loadout_v1';
+export const EMOTE_LOADOUT_EVENT = 'gitro:emote-loadout-changed';
+
+export function normalizeEmoteId(raw: unknown): EmoteId | null {
+  if (
+    raw === 'laugh' ||
+    raw === 'clap' ||
+    raw === 'jump' ||
+    raw === 'wave' ||
+    raw === 'flex' ||
+    raw === 'shrug' ||
+    raw === 'cue_flex'
+  ) {
+    return raw;
+  }
+  return null;
+}
+
+export function normalizeEmoteLoadout(raw: unknown): EmoteId[] {
+  const out: EmoteId[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const id = normalizeEmoteId(item);
+      if (id && !out.includes(id)) {
+        out.push(id);
+        if (out.length >= MAX_EMOTE_SLOTS) break;
+      }
+    }
+  }
+  return out.length > 0 ? out : [...DEFAULT_EMOTE_LOADOUT];
+}
+
+export function loadEmoteLoadout(): EmoteId[] {
+  try {
+    const raw = localStorage.getItem(EMOTE_LOADOUT_STORAGE_KEY);
+    if (!raw) return [...DEFAULT_EMOTE_LOADOUT];
+    return normalizeEmoteLoadout(JSON.parse(raw));
+  } catch {
+    return [...DEFAULT_EMOTE_LOADOUT];
+  }
+}
+
+export function saveEmoteLoadout(list: EmoteId[]): EmoteId[] {
+  const clean = normalizeEmoteLoadout(list);
+  try {
+    localStorage.setItem(EMOTE_LOADOUT_STORAGE_KEY, JSON.stringify(clean));
+  } catch {
+    // ignore storage quota errors
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(EMOTE_LOADOUT_EVENT, { detail: clean }));
+  }
+  return clean;
+}
 
 export interface ChampionInfo {
   id: ChampionId;
@@ -515,6 +612,40 @@ export const CHAMPIONS: Record<ChampionId, ChampionInfo> = {
     hasSkeleton: true,
     isNativeMixamo: true,
   },
+  gentleman: {
+    id: 'gentleman',
+    name: 'Công Tử',
+    title: 'Cơ thủ',
+    region: 'Việt Nam',
+    accentColor: '#bf4658',
+    badgeText: 'Công Tử',
+    tagline: '',
+    heightMeters: 1.56,
+    eyeHeight: 1.42,
+    modelPath: './assets/mixamo-champions/gentleman.glb?v=3',
+    cueHandOffset: { x: 0.22, y: 0.86, z: 0.20 },
+    scaleFactor: 1,
+    facingYawOffset: Math.PI,
+    hasSkeleton: true,
+    isNativeMixamo: true,
+  },
+  banhkha: {
+    id: 'banhkha',
+    name: 'Bánh Khả',
+    title: 'Cơ thủ',
+    region: 'Việt Nam',
+    accentColor: '#88afce',
+    badgeText: 'Bánh Khả',
+    tagline: '',
+    heightMeters: 1.56,
+    eyeHeight: 1.42,
+    modelPath: './assets/mixamo-champions/banhkha.glb?v=3',
+    cueHandOffset: { x: 0.22, y: 0.86, z: 0.20 },
+    scaleFactor: 1,
+    facingYawOffset: Math.PI,
+    hasSkeleton: true,
+    isNativeMixamo: true,
+  },
   naruto: {
     id: 'naruto',
     name: 'Naruto',
@@ -596,6 +727,7 @@ export interface ChalkSpot {
   x: number;
   z: number;
   yaw: number;
+  uses?: number;
 }
 
 export interface ShotParams {
@@ -654,6 +786,8 @@ export interface PlayerProfile {
   teamIndex?: 0 | 1;
   rankPoints?: number;
   isAdmin?: boolean;
+  isCoAdmin?: boolean;
+  isVerified?: boolean;
   chalkCharges?: number;
   noChalkStreak?: number;
   afkWarnings?: number;
@@ -690,11 +824,13 @@ export interface MatchState {
   liveHitBalls: number[];
   chalkRemaining: number; // 0..3 safe shots before chalk runs out
   chalkSpot?: ChalkSpot | null;
+  chalkSpots?: ChalkSpot[];
   balkline: BalklineZoneState;
   phase: 'aiming' | 'simulating' | 'aiThinking' | 'ballPlacement' | 'gameOver';
   isRanked?: boolean;
   teamSize?: 1 | 2;
   initialChalkSpot?: ChalkSpot | null;
+  initialChalkSpots?: ChalkSpot[];
 }
 
 export interface RemoteAvatarState {
@@ -727,13 +863,19 @@ export interface Seat {
   rankPoints?: number;
   teamIndex?: 0 | 1;
   isAdmin?: boolean;
+  isCoAdmin?: boolean;
+  isVerified?: boolean;
 }
 export interface SpectatorProfile {
+  cue?: CueId;
+  showCue?: boolean;
   id: string;
   userId?: string;
   name: string;
   champion: ChampionId;
   isAdmin?: boolean;
+  isCoAdmin?: boolean;
+  isVerified?: boolean;
 }
 export interface TableState {
   type: 'table_state';
@@ -746,6 +888,7 @@ export interface TableState {
 }
 
 export interface RoomCreateOptions {
+  code?: string;
   maxPlayers: number;
   roomName: string;
   hostName: string;
@@ -791,6 +934,7 @@ export interface RoomListing {
 }
 
 export interface MatchConfig {
+  openingSeat?: number;
   seats?: Seat[];
   gameMode: GameMode;
   mapId?: MapId;
@@ -809,6 +953,8 @@ export interface MatchConfig {
   p1UserId?: string;
   p1RankPoints?: number;
   p1IsAdmin?: boolean;
+  p1IsCoAdmin?: boolean;
+  p1IsVerified?: boolean;
   targetScore: number;
   roomName?: string;
   isPublic?: boolean;
@@ -816,6 +962,7 @@ export interface MatchConfig {
   isRanked?: boolean;
   teamSize?: 1 | 2;
   initialChalkSpot?: ChalkSpot | null;
+  initialChalkSpots?: ChalkSpot[];
 }
 
 export type LiveBallTuple = [
@@ -838,13 +985,14 @@ export type LiveBallTuple = [
 
 export type NetPacket =
   | { type: 'lobby_cue'; visible:boolean }
+  | { type: 'seat_wardrobe'; champion?: ChampionId; cue?: CueId; clothId?: ClothId }
   | { type: 'lobby_emote'; emoteId: EmoteId; senderSeat?: number; spectatorId?: string; idleSinceMs?: number }
   | TableState
   | { type: 'table_settings'; gameMode: GameMode; mapId?: MapId; maxPlayers: number; assistLevel: AssistLevel; targetScore: number; chalkEnabled?: boolean }
   | { type: 'return_table' }
   | { type: 'lobby_sync'; config: MatchConfig; guestReady: boolean; guestChampion: ChampionId; guestName: string; roomName?: string }
-  | { type: 'guest_join'; champion: ChampionId; cue?: CueId; name: string; password?: string; rankPoints?: number }
-  | { type: 'guest_pick'; champion: ChampionId; cue?: CueId; name: string; ready: boolean; rankPoints?: number }
+  | { type: 'guest_join'; showCue?: boolean; champion: ChampionId; cue?: CueId; name: string; password?: string; rankPoints?: number }
+  | { type: 'guest_pick'; showCue?: boolean; champion: ChampionId; cue?: CueId; name: string; ready: boolean; rankPoints?: number }
   | { type: 'room_rejected'; reason: string }
   | { type: 'start_match'; config: MatchConfig; balls: BallState[] }
   | { type: 'avatar_state'; senderSeat?: number; spectatorId?: string; state: RemoteAvatarState }
@@ -858,8 +1006,8 @@ export type NetPacket =
   | { type: 'rematch'; config: MatchConfig; balls: BallState[] }
   | { type: 'rematch_request'; senderSeat?: number }
   | { type: 'shot_clock_extend'; seat?: number }
-  | { type: 'chalk_cue'; seat: number; nextSpot: ChalkSpot }
-  | { type: 'chat_ping'; text: string; sender?: string; isAdmin?: boolean }
+  | { type: 'chalk_cue'; seat: number; cubeIndex?: number; nextSpot: ChalkSpot }
+  | { type: 'chat_ping'; text: string; sender?: string; isAdmin?: boolean; isCoAdmin?: boolean; isVerified?: boolean }
   | { type: 'emote'; emoteId: EmoteId; senderSeat?: number; spectatorId?: string; senderName?: string }
   | {
       type: 'rank_settled';

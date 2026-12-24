@@ -14,11 +14,11 @@ import { getTableOuterBounds } from './TableCollision';
 const GRAVITY = 9.81;
 export const FIXED_PHYSICS_DT = 1 / 240; // Strict 240Hz fixed timestep for cross-client determinism & zero tunneling
 const MAX_SPEED = 8.8;      // m/s realistic pro break velocity
-const MIN_SPEED = 0.35;     // m/s gentle controlled tap
+const MIN_SPEED = 0.22;     // m/s delicate ca re / gather touch
 
 function computeShotLaunch(params: ShotParams) {
   const clampedPower = Math.max(0.02, Math.min(1.0, params.power));
-  const curvedPower = Math.pow(clampedPower, 1.75);
+  const curvedPower = Math.pow(clampedPower, 1.68);
   const baseSpeed = MIN_SPEED + curvedPower * (MAX_SPEED - MIN_SPEED);
   let effTipX = Math.max(-0.85, Math.min(0.85, params.tipOffsetX));
   let effTipY = Math.max(-0.85, Math.min(0.85, params.tipOffsetY));
@@ -297,10 +297,10 @@ export function applyCueStrike(
   const rollAxisZ = -dirX;
 
   const spinDamp = miscued ? 0.14 : 1.0;
-  const spinGain = (1.53 / R) * vHoriz * spinDamp;
+  const spinGain = (1.68 / R) * vHoriz * spinDamp;
   const forwardSpinMag = effTipY * spinGain;
 
-  const totalEnglishSpin = effTipX * (1.48 / R) * baseSpeed * spinDamp;
+  const totalEnglishSpin = effTipX * (1.56 / R) * baseSpeed * spinDamp;
   const sideSpinMag = totalEnglishSpin * Math.cos(elevRad);
   const axialSwerveSpin = totalEnglishSpin * Math.sin(elevRad);
 
@@ -789,8 +789,8 @@ function resolveRailAndPockets(
     b.vel.z = newVn * nz + newVt * tz;
 
     // Angular momentum exchange around Y from tangential rail impulse (dOmega_y = -(5 / 2R) * deltaVt)
-    b.omega.y -= (2.5 / b.radius) * deltaVt * 0.85;
-    b.omega.y *= 0.92;
+    b.omega.y -= (2.5 / b.radius) * deltaVt * (spec.isCarom ? 0.78 : 0.84);
+    b.omega.y *= 0.94;
 
     // 2. 3D Cushion-Nose Horizontal Spin Conversion (Mathavan 2010):
     // Decompose (omega.x, omega.z) into outward-normal roll axis a_n = (nz, -nx) and along-rail roll axis a_t = (-nx, -nz).

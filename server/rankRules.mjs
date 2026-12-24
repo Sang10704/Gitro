@@ -1,6 +1,66 @@
 // Shared rank, coin reward, anti-abuse, and security helpers (used by Node server & Cloudflare Worker).
 
 export const SOLE_ADMIN_USERNAME = 'sang_107';
+export const COADMIN_SEED_USERNAMES = ['hoanglan', 'thanklan2004', 'dat_1234'];
+export const COADMIN_PERM_KEYS = [
+  'view_overview',
+  'view_users',
+  'view_rooms_halls',
+  'free_shop',
+  'grant_verified',
+  'moderate_chat',
+  'close_zombie_rooms',
+  'hall_announce',
+  'view_audit_logs',
+];
+export const DEFAULT_COADMIN_PERMS = {
+  view_overview: true,
+  view_users: true,
+  view_rooms_halls: true,
+  free_shop: true,
+  grant_verified: false,
+  moderate_chat: false,
+  close_zombie_rooms: false,
+  hall_announce: false,
+  view_audit_logs: false,
+};
+
+export function normalizeCoAdminPerms(raw) {
+  let obj = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) obj = {};
+    else {
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {
+        obj = {};
+      }
+    }
+  }
+  const src = obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+  const out = {};
+  for (const key of COADMIN_PERM_KEYS) {
+    out[key] = typeof src[key] === 'boolean' ? src[key] : Boolean(DEFAULT_COADMIN_PERMS[key]);
+  }
+  return out;
+}
+
+export function normalizeRole(raw) {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'admin') return 'admin';
+  if (s === 'coadmin') return 'coadmin';
+  return 'player';
+}
+
+export function normalizeDisplayNameKey(raw) {
+  return stripInvisibleChars(raw)
+    .replace(/[\r\n\t<>&"]/g, '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
 const ADMIN_COMPACT_ALIASES = new Set([
   'cầnthơ',
   'cantho',
@@ -73,7 +133,21 @@ export function normalizePairKey(a, b) {
 
 export function isStrictAdminAccount(acc) {
   if (!acc || acc.authProvider === 'guest' || acc.auth_provider === 'guest') return false;
+  if (acc.role === 'admin') return true;
   return String(acc.username ?? '').trim().toLowerCase() === SOLE_ADMIN_USERNAME;
+}
+
+export function isCoAdminAccount(acc) {
+  if (!acc || acc.authProvider === 'guest' || acc.auth_provider === 'guest') return false;
+  if (isStrictAdminAccount(acc)) return false;
+  return acc.role === 'coadmin';
+}
+
+export function hasCoAdminPerm(acc, perm) {
+  if (isStrictAdminAccount(acc)) return true;
+  if (!isCoAdminAccount(acc)) return false;
+  const perms = normalizeCoAdminPerms(acc.coAdminPerms ?? acc.coadmin_perms);
+  return perms[perm] === true;
 }
 
 export function isAllowedHttpOrigin(originHeader, requestOrigin, extraAllowedEnv = '') {
@@ -105,7 +179,7 @@ export function isAllowedHttpOrigin(originHeader, requestOrigin, extraAllowedEnv
   return false;
 }
 
-export const FREE_CHAMPIONS = ['braum', 'ekko'];
+export const FREE_CHAMPIONS = ['braum', 'ekko', 'gentleman'];
 
 export const CHAMPION_SALE_DISCOUNT_PCT = 0;
 
@@ -116,6 +190,8 @@ export const CHAMPION_ORIGINAL_PRICES = {
   masteryi: 500,
   naruto: 800,
   spiderman: 1000,
+  gentleman: 0,
+  banhkha: 1599,
 };
 
 export const CHAMPION_PRICES = { ...CHAMPION_ORIGINAL_PRICES };
@@ -143,6 +219,10 @@ export const CUE_ORIGINAL_PRICES = {
   ruler: 420,
   mop: 450,
   katana: 750,
+  phonglon: 1999,
+  pointer: 1999,
+  angler: 1999,
+  dongson: 9999,
   recon: 1599,
   flux: 1999,
   carbon: 900,
@@ -280,6 +360,7 @@ export const RANK_MIN_VALID_SHOTS = 3;
 export const RANK_MIN_MATCH_DURATION_MS = 15_000;
 export const RANK_PAIR_WINDOW_MS = 4 * 60 * 60_000;
 export const RANK_PAIR_MAX_FULL_REWARDS = 2;
+export const CASUAL_PAIR_MAX_REWARDS = 10;
 export const RANK_SAME_IP_MAX_REWARDS = 1;
 export const RANK_FEEDER_MAX_AGE_MS = 12 * 60 * 60_000;
 export const RANK_FEEDER_MAX_MATCHES = 2;
@@ -371,7 +452,7 @@ export function maskClientIpHint(rawIp) {
 
 export const COIN_REWARDS = {
   rank: { win: 50, loss: 20, forfeit: 0 },
-  online: { win: 35, loss: 15 },
+  online: { win: 35, loss: 15, forfeit: 0 },
   ai: { win: 15, loss: 5 },
 };
 

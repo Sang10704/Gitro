@@ -8,6 +8,7 @@ import type {
   RoomCreateOptions,
   RoomListing,
 } from '../types/game';
+import type { HallSummary } from '../types/hall';
 import type {
   PartyVoiceSignalIn,
   PartyVoiceSignalOut,
@@ -51,6 +52,8 @@ export interface WorldChatMessage {
   text: string;
   ts: number;
   isAdmin?: boolean;
+  isCoAdmin?: boolean;
+  isVerified?: boolean;
   rankPoints?: number;
   invite?: WorldInvitePayload;
 }
@@ -128,6 +131,7 @@ export interface MultiplayerEvents {
   onHealthChange?: (health: NetHealthSnapshot) => void;
   onLobbyUpdated?: () => void;
   onLobbyRoomsPush?: (rooms: RoomListing[], backendOnline: boolean) => void;
+  onHallsPush?: (halls: HallSummary[]) => void;
   onPresencePush?: (stats: PresenceStats) => void;
   onWorldChatHistory?: (messages: WorldChatMessage[], hasMore: boolean) => void;
   onWorldChatMessage?: (message: WorldChatMessage, isSelf: boolean) => void;
@@ -284,10 +288,12 @@ export class MultiplayerManager {
   private presenceStreamDesired = false;
   private presenceUid = '';
   private presenceInMatch = false;
+  private presenceActivity: Record<string, unknown> | null = null;
   private latestPresence: PresenceStats | null = null;
   private lobbySnapshotReady = false;
   private lobbySnapshotWaiters: Array<() => void> = [];
   private lobbyRoomsMap = new Map<string, RoomListing>();
+  private lobbyHalls: HallSummary[] = [];
   private lobbyPingTimer: number | null = null;
   private lobbyPongTimer: number | null = null;
   private lastLobbyPongAt = 0;
@@ -310,6 +316,7 @@ export class MultiplayerManager {
   private rtcPendingIce: RTCIceCandidateInit[] = [];
   private roomSeatCount = 1;
   private roomSpectatorCount = 0;
+  private hallWatchersCount = 0;
 
   // NTP-style server clock offset & RTT estimator
   private serverClockOffsetMs = 0;
@@ -427,6 +434,9 @@ export class MultiplayerManager {
       if (!this.presenceStreamDesired && !this.lobbyWatchDesired && this.role === 'offline') {
         return;
       }
+      if (typeof document !== 'undefined' && document.hidden) {
+        return;
+      }
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         this.netOffline = true;
         return;
@@ -444,7 +454,7 @@ export class MultiplayerManager {
       try {
         const res = await fetch('./manifest.webmanifest', {
           method: 'HEAD',
-          cache: 'no-store',
+          cache: 'no-cache',
         });
         if (res.ok) {
           this.recordRttSample(performance.now() - t0);
@@ -455,7 +465,7 @@ export class MultiplayerManager {
     };
     this.idleEdgePingTimer = window.setInterval(() => {
       void probe();
-    }, 15_000);
+    }, 120_000);
   }
 
   private onBrowserOffline = () => {
@@ -568,6 +578,10 @@ export class MultiplayerManager {
 
   getClientId(): string {
     return this.clientId;
+  }
+
+  getHalls(): HallSummary[] {
+    return this.lobbyHalls;
   }
 
   private saveActiveSession(code: string, role: 'host' | 'guest' | 'spectator', password?: string) {
@@ -1007,14 +1021,37 @@ export class MultiplayerManager {
     }
   }
 
-  setPresenceIdentity(patch: { userId?: string; inMatch?: boolean; enabled?: boolean }) {
+  private activitySignature(act: Record<string, unknown> | null | undefined): string {
+    if (!act || typeof act !== 'object') return '';
+    return [
+      String(act.kind ?? ''),
+      String(act.detail ?? ''),
+      String(act.lastAction ?? ''),
+      String(act.roomCode ?? ''),
+      String(act.hallId ?? ''),
+      act.tableIndex === undefined || act.tableIndex === null ? '' : String(act.tableIndex),
+      String(act.gameMode ?? ''),
+    ].join('|');
+  }
+
+  setPresenceIdentity(patch: {
+    userId?: string;
+    inMatch?: boolean;
+    enabled?: boolean;
+    activity?: Record<string, unknown> | null;
+  }) {
     const nextUid = patch.userId !== undefined ? patch.userId.trim().slice(0, 48) : this.presenceUid;
     const nextInMatch =
       typeof patch.inMatch === 'boolean' ? patch.inMatch : this.presenceInMatch;
+    const nextActivity =
+      patch.activity !== undefined ? patch.activity : this.presenceActivity;
     const uidChanged = nextUid !== this.presenceUid;
-    const changed = uidChanged || nextInMatch !== this.presenceInMatch;
+    const actChanged =
+      this.activitySignature(nextActivity) !== this.activitySignature(this.presenceActivity);
+    const changed = uidChanged || nextInMatch !== this.presenceInMatch || actChanged;
     this.presenceUid = nextUid;
     this.presenceInMatch = nextInMatch;
+    this.presenceActivity = nextActivity;
 
     if (typeof patch.enabled === 'boolean') {
       this.presenceStreamDesired = patch.enabled;
@@ -1045,6 +1082,7 @@ export class MultiplayerManager {
             __sys: 'presence_state',
             uid: this.presenceUid,
             inMatch: this.presenceInMatch,
+            ...(this.presenceActivity ? { activity: this.presenceActivity } : {}),
           })
         );
       } catch {
@@ -1350,6 +1388,7 @@ export class MultiplayerManager {
                 __sys: 'presence_state',
                 uid: this.presenceUid,
                 inMatch: this.presenceInMatch,
+                ...(this.presenceActivity ? { activity: this.presenceActivity } : {}),
               })
             );
           }
@@ -1514,7 +1553,17 @@ export class MultiplayerManager {
             return;
           }
 
+          if (msg.__sys === 'halls_snapshot' && Array.isArray((msg as { halls?: HallSummary[] }).halls)) {
+            this.lobbyHalls = (msg as { halls: HallSummary[] }).halls;
+            this.events.onHallsPush?.(this.lobbyHalls);
+            return;
+          }
+
           if (msg.__sys === 'lobby_snapshot' && Array.isArray(msg.rooms)) {
+            if (Array.isArray((msg as { halls?: HallSummary[] }).halls)) {
+              this.lobbyHalls = (msg as { halls: HallSummary[] }).halls;
+              this.events.onHallsPush?.(this.lobbyHalls);
+            }
             if (typeof msg.pendingFriendCount === 'number') {
               this.events.onPendingFriendCount?.(Math.max(0, Math.trunc(msg.pendingFriendCount)));
             }
@@ -1629,10 +1678,27 @@ export class MultiplayerManager {
     );
   }
 
+  private inflightRoomLists = new Map<string, Promise<{ rooms: RoomListing[]; backendOnline: boolean }>>();
+
   /**
    * Lists live public tables from `/ws/lobby` cache when connected, or `/api/rooms` HTTP API.
    */
   async listPublicRooms(modeFilter = 'all'): Promise<{ rooms: RoomListing[]; backendOnline: boolean }> {
+    const key = modeFilter && modeFilter !== 'all' ? modeFilter : 'all';
+    const existing = this.inflightRoomLists.get(key);
+    if (existing) return existing;
+    const job = this.listPublicRoomsInternal(modeFilter);
+    this.inflightRoomLists.set(key, job);
+    try {
+      return await job;
+    } finally {
+      if (this.inflightRoomLists.get(key) === job) {
+        this.inflightRoomLists.delete(key);
+      }
+    }
+  }
+
+  private async listPublicRoomsInternal(modeFilter = 'all'): Promise<{ rooms: RoomListing[]; backendOnline: boolean }> {
     if (
       !this.isLobbyStreamLive() &&
       this.lobbyWs &&
@@ -1654,10 +1720,15 @@ export class MultiplayerManager {
       if (res.ok && ct.includes('application/json')) {
         const data = (await res.json()) as {
           rooms?: RoomListing[];
+          halls?: HallSummary[];
           online?: number;
           inMatch?: number;
           serverTime?: number;
         };
+        if (Array.isArray(data.halls)) {
+          this.lobbyHalls = data.halls;
+          this.events.onHallsPush?.(this.lobbyHalls);
+        }
         if (typeof data.serverTime === 'number' && this.clockSamples.length === 0) {
           this.serverClockOffsetMs = data.serverTime - Date.now();
         }
@@ -1774,7 +1845,7 @@ export class MultiplayerManager {
     this.manualDisconnect = false;
     this.reconnectAttempts = 0;
     this.role = 'host';
-    this.roomCode = makeRoomCode();
+    this.roomCode = (opts.code || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) || makeRoomCode();
     this.hostPassword = (opts.password || '').trim();
 
     const now = Date.now();
@@ -2114,6 +2185,9 @@ export class MultiplayerManager {
     this.keepaliveTickCount = 0;
     this.wsPingTimer = window.setInterval(() => {
       if (this.manualDisconnect || this.role === 'offline' || !this.roomCode) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        return;
+      }
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         this.onBrowserOffline();
         return;
@@ -2331,6 +2405,10 @@ export class MultiplayerManager {
             }
             if (msg?.__sys === 'rtc_signal') {
               void this.handleRtcSignal(msg);
+              return;
+            }
+            if (msg?.__sys === 'hall_watchers') {
+              this.hallWatchersCount = Math.max(0, Math.trunc(Number(msg.count) || 0));
               return;
             }
             if (msg?.type === 'table_state') {
@@ -2720,6 +2798,7 @@ export class MultiplayerManager {
       case 'guest_join':
       case 'guest_pick':
       case 'lobby_cue':
+      case 'seat_wardrobe':
         return true;
       default:
         return false;
@@ -2763,6 +2842,11 @@ export class MultiplayerManager {
       this.rtcDc !== null &&
       this.rtcDc.readyState === 'open'
     );
+  }
+
+  /** True when live_balls is sent directly over P2P (not mirrored through GameRoom WS for Hall <5m watchers). */
+  isLiveBallsOverP2p(): boolean {
+    return this.isP2pFastPathActive() && !(this.role === 'host' && this.hallWatchersCount > 0);
   }
 
   private closeRtcFastPath() {
@@ -3021,8 +3105,13 @@ export class MultiplayerManager {
   send(packet: NetPacket) {
     // Fast-path: offload 1v1 high-frequency telemetry (avatar_state / live_balls) over direct WebRTC P2P
     // -> 0 Cloudflare Durable Object requests while keeping GameRoom WS as instant automatic fallback!
+    // When visitors in the parent Hall stand <5m from this table (hallWatchersCount > 0), keep avatar_state
+    // on P2P (0 DO req) and route only live_balls through WS so Hall visitors see balls roll live.
+    const allowP2pForPacket =
+      packet.type === 'avatar_state' ||
+      (packet.type === 'live_balls' && !(this.role === 'host' && this.hallWatchersCount > 0));
     if (
-      (packet.type === 'avatar_state' || packet.type === 'live_balls') &&
+      allowP2pForPacket &&
       this.isP2pFastPathActive() &&
       this.rtcDc &&
       this.rtcDc.bufferedAmount < 65_536
@@ -3098,6 +3187,7 @@ export class MultiplayerManager {
     this.closeRtcFastPath();
     this.roomSeatCount = 1;
     this.roomSpectatorCount = 0;
+    this.hallWatchersCount = 0;
     this.setHealth({
       kind: 'healthy',
       attempt: 0,

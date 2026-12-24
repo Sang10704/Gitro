@@ -1,4 +1,16 @@
 import * as table from './table.mjs';
+import {
+  HALL_CATALOG,
+  HALL_MAX_PLAYERS,
+  computeHallDirectory,
+  createDefaultHallTables,
+  getHallDef,
+  getHallEffectiveMaxPlayers,
+  parseHallTableCode,
+  validHallChamp,
+  validHallCue,
+} from './hallProtocol.mjs';
+import { applySecurityHeaders } from './securityHeaders.mjs';
 import { DiscordInviteDispatcher } from './discordInvite.mjs';
 import {
   MAX_CONCURRENT_ACCOUNTS_PER_IP,
@@ -11,12 +23,15 @@ import {
 import {
   areUsersBlocked,
   extractHttpClientIp,
+  getHallAdminPolicy,
   getIncomingFriendCount,
   getResolvedDiscordWebhookUrl,
+  getUserBrief,
   getUserSummaryForQueue,
   handleAuthOrProfileApi,
   inspectNetwork,
   isDiscordInviteEnabled,
+  persistLastActivity,
   resolveWsAuthUser,
   settleCasualMatch,
   settleRankedMatch,
@@ -566,10 +581,13 @@ function settleNodeCasualRoom(r, opts) {
   if (shotCount < 1) return;
   const startedAt = Number(r.liveMatch?.matchStartedAt) || 0;
   const durationMs = startedAt > 0 ? Math.max(0, Date.now() - startedAt) : 0;
-  if (durationMs < 10_000 && shotCount < 3) return;
+  if (durationMs < 8_000 && shotCount < 3) return;
   r.casualSettled = true;
   const isTeam = r.teamSize === 2 && r.seats.length === 4;
-  const winTeam = r.seats[opts.winnerSeat]?.teamIndex ?? (opts.winnerSeat % 2);
+  const winTeam =
+    typeof opts.winnerTeam === 'number'
+      ? opts.winnerTeam
+      : r.seats[opts.winnerSeat]?.teamIndex ?? (opts.winnerSeat % 2);
   const outcomes = r.seats
     .map((seat, idx) => {
       if (!seat.userId) return null;
@@ -579,6 +597,7 @@ function settleNodeCasualRoom(r, opts) {
         userId: seat.userId,
         seat: idx,
         won,
+        forfeit: idx === opts.forfeitSeat,
         highRun,
       };
     })
@@ -588,6 +607,7 @@ function settleNodeCasualRoom(r, opts) {
     matchKey: `${r.code}_c${r.matchNum || 1}`,
     gameMode: r.gameMode || 'pool8',
     durationMs,
+    shotCount,
     outcomes,
   });
   if (settled?.results?.length > 0) {
@@ -612,12 +632,452 @@ function getSortedPublicRooms(modeFilter = '') {
   const now = Date.now();
   return [...rooms.values()]
     .filter((r) => isRoomVisibleInLobby(r, now))
+    .filter((r) => !parseHallTableCode(r.code))
     .filter((r) => !modeFilter || modeFilter === 'all' || r.gameMode === modeFilter)
     .sort((a, b) => {
       if (a.status !== b.status) return a.status === 'waiting' ? -1 : 1;
       return b.createdAt - a.createdAt;
     })
     .map(toPublicRoom);
+}
+
+// --- Persistent 3D Social Halls (12 max/hall, 4 live tables, 50% auto-scaling) ---
+const HALL_RECONNECT_GRACE_MS = 12_000;
+const hallStateById = new Map(
+  HALL_CATALOG.map((def) => [
+    def.id,
+    {
+      id: def.id,
+      visitors: new Map(), // socket -> meta
+      tables: createDefaultHallTables(def.id),
+      dirtyCids: new Set(),
+      flushTimer: null,
+      chatRate: new Map(),
+      calloutRate: new Map(),
+      lastBallsPushByTable: new Map(),
+      disconnectTimers: new Map(),
+    },
+  ])
+);
+
+function clearHallDisconnectTimerNode(hall, cid) {
+  if (!hall || !cid || !hall.disconnectTimers) return;
+  const t = hall.disconnectTimers.get(cid);
+  if (t !== undefined) {
+    clearTimeout(t);
+    hall.disconnectTimers.delete(cid);
+  }
+}
+
+function hasLiveHallVisitorForCidNode(hall, cid, excludeSock = null) {
+  if (!hall || !cid) return false;
+  for (const [sock, m] of hall.visitors.entries()) {
+    if (sock !== excludeSock && m?.cid === cid) return true;
+  }
+  return false;
+}
+let hallUnlockedState = { lamdien: false, moccang: false };
+
+function getHallSummaries() {
+  const stats = {};
+  for (const [id, st] of hallStateById.entries()) {
+    stats[id] = {
+      players: st.visitors.size,
+      activeTables: st.tables.filter((t) => t.status !== 'empty').length,
+    };
+  }
+  const policy = getHallAdminPolicy();
+  const res = computeHallDirectory(stats, hallUnlockedState, policy);
+  hallUnlockedState = res.unlocked;
+  return res.summaries;
+}
+
+function getHallAdminDetailsNode() {
+  const policy = getHallAdminPolicy();
+  const summaries = getHallSummaries();
+  return summaries.map((sum) => {
+    const st = hallStateById.get(sum.id);
+    const cfg = policy.halls?.[sum.id] || { mode: 'auto', maxPlayers: null, notice: '' };
+    const tableByCid = new Map();
+    if (st) {
+      for (const tbl of st.tables) {
+        for (const p of tbl.players || []) {
+          if (p.cid) tableByCid.set(p.cid, tbl.index);
+        }
+      }
+    }
+    const visitors = st
+      ? [...st.visitors.values()].map((v) => ({
+          cid: v.cid,
+          uid: v.uid || undefined,
+          name: v.name,
+          champion: v.champion,
+          cue: v.cue,
+          isAdmin: Boolean(v.isAdmin),
+          seatChair: typeof v.seatChair === 'number' ? v.seatChair : -1,
+          nearTable: typeof v.nearTable === 'number' ? v.nearTable : -1,
+          playingTable: tableByCid.has(v.cid) ? tableByCid.get(v.cid) : -1,
+        }))
+      : [];
+    const tables = st
+      ? st.tables.map((t) => ({
+          index: t.index,
+          roomCode: t.roomCode,
+          gameMode: t.gameMode,
+          assistLevel: t.assistLevel,
+          targetScore: t.targetScore,
+          chalkEnabled: t.chalkEnabled !== false,
+          status: t.status,
+          players: (t.players || []).map((p) => ({
+            cid: p.cid,
+            name: p.name,
+            champion: p.champion,
+            score: p.score || 0,
+            isAdmin: Boolean(p.isAdmin),
+          })),
+          maxPlayers: t.maxPlayers || 2,
+          spectators: t.spectators || 0,
+          activePlayerIndex: t.activePlayerIndex || 0,
+        }))
+      : [];
+    return {
+      ...sum,
+      policy: {
+        mode: cfg.mode || 'auto',
+        maxPlayers: cfg.maxPlayers || 0,
+        notice: cfg.notice || '',
+      },
+      tables,
+      visitors,
+    };
+  });
+}
+
+function handleNodeHallAdminAction(body) {
+  const action = String(body?.action || '').trim();
+  const hallId = String(body?.hallId || '').trim();
+
+  if (action === 'broadcast_notice') {
+    const cleanText = sanitizeStr(body?.text, 110, '');
+    if (!cleanText) return { ok: false, error: 'Vui lòng nhập nội dung thông báo.' };
+    const targets = hallId === 'all' ? [...hallStateById.values()] : [hallStateById.get(hallId)].filter(Boolean);
+    if (targets.length === 0) return { ok: false, error: 'Không tìm thấy sảnh mục tiêu.' };
+    let delivered = 0;
+    for (const h of targets) {
+      delivered += h.visitors.size;
+      broadcastToHall(h, {
+        __sys: 'hall_callout',
+        table: -1,
+        text: `[Admin] ${cleanText}`,
+        until: Date.now() + 12_000,
+      });
+    }
+    return { ok: true, delivered, detail: `Broadcast to ${hallId} (${delivered} online): ${cleanText}` };
+  }
+
+  const hall = hallStateById.get(hallId);
+  if (!hall) return { ok: false, error: 'Không tìm thấy sảnh.' };
+
+  if (action === 'reset_table') {
+    const idx = Math.trunc(Number(body?.tableIndex));
+    if (!Number.isInteger(idx) || idx < 0 || idx > 3) {
+      return { ok: false, error: 'Số thứ tự bàn không hợp lệ.' };
+    }
+    const tbl = hall.tables[idx];
+    if (!tbl) return { ok: false, error: 'Không tìm thấy bàn.' };
+    for (const p of tbl.players) {
+      if (p.cid) clearHallDisconnectTimerNode(hall, p.cid);
+    }
+    tbl.status = 'empty';
+    tbl.players = [];
+    tbl.spectators = 0;
+    tbl.activePlayerIndex = 0;
+    tbl.balls = undefined;
+    tbl.matchState = undefined;
+    tbl.calloutText = '';
+    tbl.calloutUntil = 0;
+    tbl.shotCount = 0;
+    tbl.lastSettledShotSeq = 0;
+    broadcastToHall(hall, { __sys: 'hall_table_reset', table: idx, reason: `Quản trị viên đã làm mới Bàn 0${idx + 1}.` });
+    broadcastToHall(hall, { __sys: 'hall_table_update', table: tbl });
+    broadcastHallsSnapshot();
+    return { ok: true, detail: `Reset table ${idx + 1} in ${hallId}` };
+  }
+
+  if (action === 'kick_visitor') {
+    const targetCid = sanitizeStr(body?.cid, 48, '');
+    if (!targetCid) return { ok: false, error: 'Thiếu mã khách cần mời ra.' };
+    const reason = sanitizeStr(body?.reason, 110, 'Quản trị viên đã mời bạn rời khỏi sảnh.');
+    let kickedName = '';
+    for (const [sock, m] of [...hall.visitors.entries()]) {
+      if (m.cid !== targetCid) continue;
+      if (m.isAdmin) return { ok: false, error: 'Không thể mời quản trị viên khỏi sảnh.' };
+      kickedName = m.name || targetCid;
+      hall.visitors.delete(sock);
+      hall.dirtyCids.delete(targetCid);
+      hall.chatRate.delete(targetCid);
+      clearHallDisconnectTimerNode(hall, targetCid);
+      removeCidFromHallTablesNode(hall, targetCid, sock);
+      sendWsJSON(sock, { __sys: 'hall_kicked', reason });
+      try { sock.end(); } catch {}
+      broadcastToHall(hall, { __sys: 'hall_leave', cid: targetCid }, sock);
+      broadcastHallsSnapshot();
+      break;
+    }
+    if (!kickedName) return { ok: false, error: 'Người chơi không còn trong sảnh này.' };
+    return { ok: true, detail: `Kicked ${kickedName} from ${hallId}` };
+  }
+
+  return { ok: false, error: 'Hành động quản trị sảnh không hợp lệ.' };
+}
+
+function broadcastHallsSnapshot() {
+  broadcastLobbyEvent({ __sys: 'halls_snapshot', halls: getHallSummaries() });
+}
+
+function broadcastToHallTableNear(hall, tableIndex, payload, excludeSock = null) {
+  if (!hall || hall.visitors.size === 0) return;
+  const tbl = hall.tables[tableIndex];
+  const seatedCids = new Set((tbl?.players || []).map((p) => p.cid).filter(Boolean));
+  const frame = encodeWsText(JSON.stringify(payload));
+  for (const [sock, m] of hall.visitors.entries()) {
+    if (sock === excludeSock) continue;
+    if (!sock || sock.destroyed || !sock.writable) continue;
+    if (m.nearTable === tableIndex || seatedCids.has(m.cid)) {
+      try {
+        sock.write(frame);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function settleNodeHallTable(hall, tbl, winnerSeat, forfeitSeat = -1, matchState = null) {
+  if (!hall || !tbl || tbl.status !== 'playing' || tbl.casualSettled || !Array.isArray(tbl.players) || tbl.players.length < 2) {
+    return;
+  }
+  const shotCount = Math.max(
+    Number(tbl.shotCount || 0),
+    Number(matchState?.shotCount || 0)
+  );
+  if (shotCount < 1) return;
+  const startedAt = Number(tbl.matchStartedAt) || 0;
+  const durationMs = startedAt > 0 ? Math.max(0, Date.now() - startedAt) : 0;
+  if (durationMs < 8_000 && shotCount < 3) return;
+  tbl.casualSettled = true;
+  const outcomes = tbl.players
+    .map((p, idx) => {
+      if (!p.uid) return null;
+      return {
+        userId: p.uid,
+        seat: idx,
+        won: idx === winnerSeat,
+        forfeit: idx === forfeitSeat,
+        highRun: Math.max(0, Math.floor(Number(matchState?.players?.[idx]?.highRun) || 0)),
+      };
+    })
+    .filter(Boolean);
+  if (outcomes.length === 0) return;
+  const settled = settleCasualMatch({
+    matchKey: `h_${hall.id}_t${tbl.index}_m${tbl.matchNum || 1}_${startedAt || Date.now()}`,
+    gameMode: tbl.gameMode || 'pool8',
+    durationMs,
+    shotCount,
+    outcomes,
+  });
+  if (settled?.results?.length > 0) {
+    broadcastToHallTableNear(hall, tbl.index, {
+      __sys: 'hall_casual_settled',
+      table: tbl.index,
+      forfeit: forfeitSeat >= 0,
+      results: settled.results,
+    });
+  }
+}
+
+function removeCidFromHallTablesNode(hall, cid, excludeSock = null) {
+  if (!hall || !cid) return;
+  let statsChanged = false;
+  for (const tbl of hall.tables) {
+    const idx = tbl.players.findIndex((p) => p.cid === cid);
+    if (idx < 0) continue;
+    if (tbl.status === 'playing' && tbl.players.length === 2 && !tbl.casualSettled) {
+      settleNodeHallTable(hall, tbl, idx === 0 ? 1 : 0, idx, tbl.matchState || null);
+    }
+    const prevStatus = tbl.status;
+    tbl.players.splice(idx, 1);
+    if (tbl.players.length === 0) {
+      tbl.status = 'empty';
+      tbl.activePlayerIndex = 0;
+      tbl.balls = undefined;
+      tbl.matchState = undefined;
+      tbl.casualSettled = false;
+      tbl.shotCount = 0;
+      tbl.lastSettledShotSeq = 0;
+    } else {
+      tbl.status = 'solo';
+      tbl.activePlayerIndex = 0;
+      tbl.players[0].score = 0;
+      tbl.balls = undefined;
+      tbl.matchState = undefined;
+      tbl.casualSettled = false;
+      tbl.shotCount = 0;
+      tbl.lastSettledShotSeq = 0;
+    }
+    if (prevStatus !== tbl.status) statsChanged = true;
+    broadcastToHall(hall, { __sys: 'hall_table_update', table: tbl }, excludeSock);
+  }
+  if (statsChanged) broadcastHallsSnapshot();
+}
+
+function broadcastToHall(hall, payload, excludeSock = null) {
+  if (!hall || hall.visitors.size === 0) return;
+  const frame = encodeWsText(JSON.stringify(payload));
+  for (const sock of hall.visitors.keys()) {
+    if (sock === excludeSock) continue;
+    if (!sock || sock.destroyed || !sock.writable) continue;
+    try {
+      sock.write(frame);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function scheduleHallPoseFlushNode(hall) {
+  if (hall.flushTimer) return;
+  hall.flushTimer = setTimeout(() => {
+    hall.flushTimer = null;
+    if (hall.dirtyCids.size === 0) return;
+    const dirty = new Set(hall.dirtyCids);
+    hall.dirtyCids.clear();
+    const poses = [];
+    for (const m of hall.visitors.values()) {
+      if (!dirty.has(m.cid)) continue;
+      const aimTable = typeof m.aimTable === 'number' ? Math.trunc(m.aimTable) : -1;
+      const row = [
+        m.cid,
+        Math.round((Number(m.x) || 0) * 100) / 100,
+        Math.round((Number(m.z) || 0) * 100) / 100,
+        Math.round((Number(m.yaw) || 0) * 100) / 100,
+        Math.round((Number(m.speed) || 0) * 100) / 100,
+        typeof m.seatChair === 'number' ? m.seatChair : -1,
+      ];
+      if (aimTable >= 0 && aimTable <= 3) {
+        row.push(
+          aimTable,
+          Math.round((Number(m.aimAngle) || 0) * 1000) / 1000,
+          Math.round((Number(m.elev) || 5) * 10) / 10,
+          Math.round((Number(m.pull) || 0) * 1000) / 1000,
+          Math.round((Number(m.tipX) || 0) * 1000) / 1000,
+          Math.round((Number(m.tipY) || 0) * 1000) / 1000
+        );
+      }
+      poses.push(row);
+    }
+    if (poses.length > 0) {
+      broadcastToHall(hall, { __sys: 'hall_poses', poses });
+    }
+  }, 110);
+}
+
+function syncRoomToParentHallNode(room, emptyReset = false) {
+  if (!room) return;
+  const parsed = parseHallTableCode(room.code);
+  if (!parsed) return;
+  const hall = hallStateById.get(parsed.hallId);
+  if (!hall) return;
+  const prev = hall.tables[parsed.tableIndex];
+  const lm = room.liveMatch;
+  const compactBalls =
+    !emptyReset && Array.isArray(lm?.balls)
+      ? lm.balls.map((b) => ({
+          id: Number(b.id) || 0,
+          x: Math.round((Number(b.pos?.x) || 0) * 1000) / 1000,
+          y: Math.round((Number(b.pos?.y) || 0) * 1000) / 1000,
+          z: Math.round((Number(b.pos?.z) || 0) * 1000) / 1000,
+          pocketed: Boolean(b.pocketed),
+        }))
+      : undefined;
+  const seats =
+    !emptyReset && Array.isArray(room.seats)
+      ? room.seats
+          .filter((s) => !s.left)
+          .map((s, idx) => ({
+            name: s.name,
+            champion: s.champion,
+            score: Math.max(0, Math.floor(Number(lm?.match?.players?.[idx]?.score) || 0)),
+            ready: Boolean(s.ready),
+            isAdmin: Boolean(s.isAdmin),
+          }))
+      : [];
+  const status =
+    emptyReset || seats.length === 0
+      ? 'empty'
+      : room.status === 'playing'
+      ? 'playing'
+      : 'waiting';
+  const next = {
+    ...prev,
+    gameMode: room.gameMode || prev.gameMode,
+    assistLevel: room.assistLevel || prev.assistLevel,
+    targetScore: room.targetScore || prev.targetScore,
+    chalkEnabled: room.chalkEnabled !== false,
+    status,
+    players: seats,
+    maxPlayers: room.maxPlayers || 2,
+    spectators: room.spectators?.length || 0,
+    activePlayerIndex: Math.max(0, Math.floor(Number(lm?.match?.activePlayerIndex) || 0)),
+    balls: status === 'empty' ? undefined : compactBalls ?? prev.balls,
+    calloutText: status === 'playing' ? '' : prev.calloutText,
+    calloutUntil: status === 'playing' ? 0 : prev.calloutUntil,
+  };
+  hall.tables[parsed.tableIndex] = next;
+  broadcastToHall(hall, { __sys: 'hall_table_update', table: next });
+  if (prev.status !== next.status) broadcastHallsSnapshot();
+}
+
+function relayLiveBallsToParentHallNode(room, rawText) {
+  if (!room || !rawText.includes('"live_balls"')) return;
+  const parsed = parseHallTableCode(room.code);
+  if (!parsed) return;
+  const hall = hallStateById.get(parsed.hallId);
+  if (!hall || hall.visitors.size === 0) return;
+  const now = Date.now();
+  const lastAt = hall.lastBallsPushByTable.get(parsed.tableIndex) || 0;
+  if (now - lastAt < 180) return;
+  const nearSockets = [];
+  for (const [sock, m] of hall.visitors.entries()) {
+    if (m.nearTable === parsed.tableIndex && sock && !sock.destroyed && sock.writable) {
+      nearSockets.push(sock);
+    }
+  }
+  if (nearSockets.length === 0) return;
+  try {
+    const pkt = JSON.parse(rawText);
+    if (pkt?.type !== 'live_balls' || !Array.isArray(pkt.balls)) return;
+    hall.lastBallsPushByTable.set(parsed.tableIndex, now);
+    const compact = pkt.balls.map((t) => ({
+      id: Number(t[0]) || 0,
+      x: Math.round((Number(t[1]) || 0) * 1000) / 1000,
+      y: Math.round((Number(t[2]) || 0) * 1000) / 1000,
+      z: Math.round((Number(t[3]) || 0) * 1000) / 1000,
+      pocketed: ((Number(t[14]) || 0) & 1) !== 0,
+    }));
+    const frame = encodeWsText(
+      JSON.stringify({ __sys: 'hall_table_balls', table: parsed.tableIndex, balls: compact })
+    );
+    for (const sock of nearSockets) {
+      try {
+        sock.write(frame);
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
 }
 
 function broadcastLobbyEvent(payload, excludeSock = null) {
@@ -655,6 +1115,26 @@ const chatRateByKey = new Map();
 const inviteRateByKey = new Map();
 const friendInviteRateByKey = new Map();
 const megaphoneRateByKey = new Map();
+const recentActivityLogs = [];
+const lastActivityPersistAt = new Map();
+const lastLoggedActivitySig = new Map();
+const MAJOR_PERSIST_ACTIVITY_KINDS = new Set(['ai', 'practice', 'room_play', 'ranked', 'hall_play', 'spectate']);
+const ACTIVITY_LOG_LIMIT = 100;
+const ACTIVITY_PERSIST_THROTTLE_MS = 30_000;
+const ACTIVITY_LOG_DEDUPE_MS = 5_000;
+
+function activitySignature(act) {
+  if (!act || typeof act !== 'object') return '';
+  return [
+    act.kind || '',
+    act.detail || '',
+    act.lastAction || '',
+    act.roomCode || '',
+    act.hallId || '',
+    act.tableIndex === undefined ? '' : String(act.tableIndex),
+    act.gameMode || '',
+  ].join('|');
+}
 
 function pushToUserNodeLobbySockets(targetUid, payload, skipInMatch = false) {
   if (!targetUid) return 0;
@@ -876,6 +1356,11 @@ function schedulePresenceBroadcast(excludeSock = null) {
 
 function syncRoomToLobby(room) {
   if (!room) return;
+  if (parseHallTableCode(room.code)) {
+    const { totalLiveCount } = getRoomPeerFlags(room.code);
+    syncRoomToParentHallNode(room, totalLiveCount === 0);
+    return;
+  }
   const now = Date.now();
   if (isRoomVisibleInLobby(room, now)) {
     room._lobbyListed = true;
@@ -888,14 +1373,22 @@ function syncRoomToLobby(room) {
 
 function closeRoomAndNotify(code, roleWhoClosed = 'host', reason) {
   const r = rooms.get(code);
-  if (r?.isRanked && r.status === 'playing' && !r.rankSettled) {
-    if (roleWhoClosed === 'host') {
-      const hostTeam = r.seats?.[0]?.teamIndex ?? 0;
-      const winTeam = hostTeam === 0 ? 1 : 0;
-      const oppSeat = Math.max(1, r.seats?.findIndex((s) => (s.teamIndex ?? 1) === winTeam && !s.left) ?? 1);
-      settleNodeRankedRoom(r, { winnerSeat: oppSeat, winnerTeam: winTeam, forfeitSeat: 0 });
-    } else {
-      settleNodeRankedRoom(r, { winnerSeat: 0, winnerTeam: r.seats?.[0]?.teamIndex ?? 0, forfeitSeat: 1 });
+  if (r?.status === 'playing') {
+    if (r.isRanked && !r.rankSettled) {
+      if (roleWhoClosed === 'host') {
+        const hostTeam = r.seats?.[0]?.teamIndex ?? 0;
+        const winTeam = hostTeam === 0 ? 1 : 0;
+        const oppSeat = Math.max(1, r.seats?.findIndex((s) => (s.teamIndex ?? 1) === winTeam && !s.left) ?? 1);
+        settleNodeRankedRoom(r, { winnerSeat: oppSeat, winnerTeam: winTeam, forfeitSeat: 0 });
+      } else {
+        settleNodeRankedRoom(r, { winnerSeat: 0, winnerTeam: r.seats?.[0]?.teamIndex ?? 0, forfeitSeat: 1 });
+      }
+    } else if (!r.isRanked && !r.casualSettled) {
+      const forfeitSeat = roleWhoClosed === 'host' ? 0 : 1;
+      const winSeat = roleWhoClosed === 'host'
+        ? Math.max(1, r.seats?.findIndex((s, i) => i !== 0 && !s.left) ?? 1)
+        : 0;
+      settleNodeCasualRoom(r, { winnerSeat: winSeat, forfeitSeat, matchState: r.liveMatch?.match });
     }
   }
   const peers = wsRooms.get(code);
@@ -912,7 +1405,11 @@ function closeRoomAndNotify(code, roleWhoClosed = 'host', reason) {
   }
   const existed = rooms.delete(code);
   if (existed) {
-    broadcastLobbyEvent({ __sys: 'lobby_remove', code, serverTime: Date.now() });
+    if (r && parseHallTableCode(code)) {
+      syncRoomToParentHallNode(r, true);
+    } else {
+      broadcastLobbyEvent({ __sys: 'lobby_remove', code, serverTime: Date.now() });
+    }
   }
 }
 
@@ -929,6 +1426,13 @@ function handleNodeSeatEliminatedInMatch(code, r, seatIdx, departedName, reason,
         winnerSeat: endCheck.winnerSeat,
         winnerTeam: endCheck.winnerTeam,
         forfeitSeat: seatIdx,
+      });
+    } else if (!r.isRanked && !r.casualSettled) {
+      settleNodeCasualRoom(r, {
+        winnerSeat: endCheck.winnerSeat,
+        winnerTeam: endCheck.winnerTeam,
+        forfeitSeat: seatIdx,
+        matchState: r.liveMatch?.match,
       });
     }
     if (peers) {
@@ -1463,11 +1967,20 @@ function buildOnlinePresenceSnapshot() {
     if (meta?.inMatch) matchKeys.add(key);
     if (uid) {
       const cur = byUid.get(uid);
+      const act = meta?.activity ?? null;
       if (cur) {
         cur.tabs += 1;
         if (meta?.inMatch) cur.inMatch = true;
+        if (act && (!cur.activity || (cur.activity.kind === 'menu' && act.kind !== 'menu'))) {
+          cur.activity = act;
+        }
       } else {
-        byUid.set(uid, { inMatch: Boolean(meta?.inMatch), tabs: 1, connectedAt: meta?.connectedAt ?? null });
+        byUid.set(uid, {
+          inMatch: Boolean(meta?.inMatch),
+          tabs: 1,
+          connectedAt: meta?.connectedAt ?? null,
+          activity: act,
+        });
       }
     } else {
       anonKeys.add(key);
@@ -1533,6 +2046,7 @@ function handleApi(req, res, urlObj) {
   if (
     handleAuthOrProfileApi(req, res, urlObj, readBody, {
       getOnlineSnapshot: buildOnlinePresenceSnapshot,
+      getActivityLogs: () => recentActivityLogs,
       getActiveRooms: () => getSortedPublicRooms(),
       resolveUserLiveStatus: resolveNodeUserLiveStatus,
       onFriendEvent: (ev) => {
@@ -1560,6 +2074,11 @@ function handleApi(req, res, urlObj) {
       onShopCatalogUpdated: (shopCatalog) => {
         broadcastLobbyEvent({ __sys: 'shop_catalog', shopCatalog });
       },
+      getHallAdminDetails: getHallAdminDetailsNode,
+      onHallPolicyUpdated: () => {
+        broadcastHallsSnapshot();
+      },
+      onHallAdminAction: handleNodeHallAdminAction,
     })
   ) {
     return true;
@@ -1606,11 +2125,21 @@ function handleApi(req, res, urlObj) {
     return true;
   }
 
+  if (pathname === '/api/halls' && req.method === 'GET') {
+    sendJSON(res, 200, {
+      ok: true,
+      halls: getHallSummaries(),
+      serverTime: Date.now(),
+    });
+    return true;
+  }
+
   if (pathname === '/api/rooms' && req.method === 'GET') {
     const modeFilter = urlObj.searchParams.get('mode') || '';
     const stats = computePresenceStats();
     sendJSON(res, 200, {
       rooms: getSortedPublicRooms(modeFilter),
+      halls: getHallSummaries(),
       online: stats.online,
       inMatch: stats.inMatch,
       serverTime: Date.now(),
@@ -1923,6 +2452,7 @@ function acceptWsHandshake(req, socket) {
 }
 
 const server = http.createServer((req, res) => {
+  applySecurityHeaders(req, res);
   const urlObj = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
   if (handleApi(req, res, urlObj)) return;
   serveStatic(req, res, urlObj);
@@ -1935,6 +2465,524 @@ server.on('upgrade', (req, socket) => {
   const extraAllowed = String(process.env.ALLOWED_ORIGINS || '').trim();
   if (originHeader && !isAllowedHttpOrigin(originHeader, reqOrigin, extraAllowed)) {
     socket.destroy();
+    return;
+  }
+
+  // 1b. Persistent 3D Social Hall WebSocket (`/ws/hall?hall=hongvan|lamdien|moccang&cid=...`)
+  if (urlObj.pathname === '/ws/hall') {
+    const def = getHallDef(urlObj.searchParams.get('hall'));
+    if (!def) {
+      socket.destroy();
+      return;
+    }
+    const hall = hallStateById.get(def.id);
+    if (!hall) {
+      socket.destroy();
+      return;
+    }
+    const clientIp = extractHttpClientIp(req);
+    const net = inspectNetwork(clientIp);
+    const authUser = resolveWsAuthUser(req);
+    if (net.banned && !authUser?.isAdmin) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nIP blocked');
+      socket.destroy();
+      return;
+    }
+    if (!acceptWsHandshake(req, socket)) return;
+
+    const cid = sanitizeStr(urlObj.searchParams.get('cid'), 48, '') || `hv_${crypto.randomBytes(4).toString('hex')}`;
+    const hallPolicy = getHallAdminPolicy();
+    const hallCfg = hallPolicy.halls?.[def.id];
+    const effectiveMaxPlayers = getHallEffectiveMaxPlayers(hallPolicy, def.id);
+    const curSummary = getHallSummaries().find((s) => s.id === def.id);
+    if (hallCfg?.mode === 'closed' && !authUser?.isAdmin) {
+      sendWsJSON(socket, {
+        __sys: 'hall_rejected',
+        reason: hallCfg.notice
+          ? `Sảnh ${def.name} đang bảo trì: ${hallCfg.notice}`
+          : `Sảnh ${def.name} hiện đang tạm khóa để bảo trì.`,
+      });
+      try { socket.end(); } catch {}
+      return;
+    }
+    if (curSummary && !curSummary.unlocked && !authUser?.isAdmin) {
+      sendWsJSON(socket, {
+        __sys: 'hall_rejected',
+        reason: `Sảnh ${def.name} chưa mở. Vui lòng chọn sảnh đang hoạt động.`,
+      });
+      try { socket.end(); } catch {}
+      return;
+    }
+    let replacedExisting = false;
+    for (const [oldSock, m] of hall.visitors.entries()) {
+      if (m.cid === cid) {
+        replacedExisting = true;
+        hall.visitors.delete(oldSock);
+        try { oldSock.end(); } catch {}
+      }
+    }
+    if (hall.visitors.size >= effectiveMaxPlayers && !authUser?.isAdmin) {
+      sendWsJSON(socket, {
+        __sys: 'hall_rejected',
+        reason: `Sảnh ${def.name} đã đủ ${effectiveMaxPlayers}/${effectiveMaxPlayers} người.`,
+      });
+      try { socket.end(); } catch {}
+      return;
+    }
+    clearHallDisconnectTimerNode(hall, cid);
+    const rejoinTbl = hall.tables.find((t) => t.players.some((p) => p.cid === cid)) || null;
+    const rawName = authUser?.displayName || sanitizeStr(urlObj.searchParams.get('name'), 22, 'Cơ thủ');
+    const safeName = !authUser?.isAdmin && isReservedAdminDisplayName(rawName) ? 'Cơ thủ' : rawName;
+    const visitor = {
+      cid,
+      uid: authUser?.id || undefined,
+      name: safeName,
+      champion: validHallChamp(urlObj.searchParams.get('champ')),
+      cue: validHallCue(urlObj.searchParams.get('cue')),
+      isAdmin: Boolean(authUser?.isAdmin),
+      isCoAdmin: Boolean(authUser?.isCoAdmin),
+      isVerified: Boolean(authUser?.isVerified),
+      x: Math.max(-25, Math.min(25, Number(urlObj.searchParams.get('x')) || 0)),
+      z: Math.max(-25, Math.min(25, Number(urlObj.searchParams.get('z')) || 0)),
+      yaw: Number(urlObj.searchParams.get('yaw')) || 0,
+      speed: 0,
+      seatChair: -1,
+      nearTable: rejoinTbl ? rejoinTbl.index : -1,
+      aimTable: -1,
+    };
+    const existingList = [...hall.visitors.values()];
+    hall.visitors.set(socket, visitor);
+    sendWsJSON(socket, {
+      __sys: 'hall_snapshot',
+      hallId: def.id,
+      selfCid: cid,
+      tables: hall.tables,
+      visitors: existingList,
+    });
+    if (rejoinTbl) {
+      broadcastToHallTableNear(
+        hall,
+        rejoinTbl.index,
+        { __sys: 'hall_callout', table: rejoinTbl.index, text: `${safeName} đã kết nối lại bàn!` },
+        socket
+      );
+    }
+    broadcastToHall(hall, { __sys: 'hall_join', visitor }, socket);
+    broadcastHallsSnapshot();
+    if (!rejoinTbl && !replacedExisting) {
+      const webhookUrl = getResolvedDiscordWebhookUrl();
+      if (webhookUrl && isDiscordInviteEnabled()) {
+        void DISCORD_DISPATCHER.dispatchHallJoin({
+          webhookUrl,
+          enabled: true,
+          hallId: def.id,
+          hallName: def.name,
+          visitorKey: authUser?.id || cid,
+          visitorName: safeName,
+          players: hall.visitors.size,
+          maxPlayers: effectiveMaxPlayers,
+          activeTables: hall.tables.filter((t) => t.status !== 'empty').length,
+        });
+      }
+    }
+
+    const wsState = { buf: Buffer.alloc(0), socket, fragChunks: null, fragBytes: 0 };
+    let cleanedHall = false;
+    const cleanupHall = () => {
+      if (cleanedHall) return;
+      cleanedHall = true;
+      if (!hall.visitors.delete(socket)) return;
+      if (hasLiveHallVisitorForCidNode(hall, cid, socket)) return;
+      hall.dirtyCids.delete(cid);
+      hall.chatRate.delete(cid);
+      broadcastToHall(hall, { __sys: 'hall_leave', cid }, socket);
+      const playingTbl = hall.tables.find(
+        (t) => t.status === 'playing' && t.players.some((p) => p.cid === cid)
+      );
+      if (playingTbl && hall.visitors.size > 0) {
+        clearHallDisconnectTimerNode(hall, cid);
+        const pName = playingTbl.players.find((p) => p.cid === cid)?.name || visitor.name || 'Cơ thủ';
+        broadcastToHallTableNear(
+          hall,
+          playingTbl.index,
+          {
+            __sys: 'hall_callout',
+            table: playingTbl.index,
+            text: `${pName} tạm mất kết nối — giữ bàn 12 giây...`,
+          },
+          socket
+        );
+        const timer = setTimeout(() => {
+          hall.disconnectTimers.delete(cid);
+          if (!hasLiveHallVisitorForCidNode(hall, cid)) {
+            removeCidFromHallTablesNode(hall, cid);
+          }
+        }, HALL_RECONNECT_GRACE_MS);
+        hall.disconnectTimers.set(cid, timer);
+      } else {
+        clearHallDisconnectTimerNode(hall, cid);
+        removeCidFromHallTablesNode(hall, cid, socket);
+        if (hall.visitors.size === 0 && hall.disconnectTimers.size > 0) {
+          for (const [pendingCid, t] of [...hall.disconnectTimers.entries()]) {
+            clearTimeout(t);
+            hall.disconnectTimers.delete(pendingCid);
+            removeCidFromHallTablesNode(hall, pendingCid, socket);
+          }
+        }
+      }
+      if (hall.visitors.size === 0) {
+        DISCORD_DISPATCHER.clearHall(hall.id);
+      }
+      broadcastHallsSnapshot();
+    };
+    socket.on('data', (chunk) => {
+      decodeWsFrames(
+        wsState,
+        chunk,
+        (text) => {
+          if (text === '{"__sys":"ping"}') {
+            sendWsJSON(socket, { __sys: 'pong' });
+            return;
+          }
+          if (!text.startsWith('{"__sys":')) return;
+          try {
+            const sys = JSON.parse(text);
+            const now = Date.now();
+            if (sys.__sys === 'hall_pose') {
+              const x = Number(sys.x);
+              const z = Number(sys.z);
+              if (!Number.isFinite(x) || !Number.isFinite(z)) return;
+              visitor.x = Math.max(-25, Math.min(25, x));
+              visitor.z = Math.max(-25, Math.min(25, z));
+              visitor.yaw = Number.isFinite(Number(sys.yaw)) ? Number(sys.yaw) : 0;
+              visitor.speed = Number.isFinite(Number(sys.speed)) ? Math.max(0, Math.min(6, Number(sys.speed))) : 0;
+              visitor.seatChair = typeof sys.seatChair === 'number' ? Math.max(-1, Math.min(32, Math.trunc(sys.seatChair))) : -1;
+              const aimTable = typeof sys.aimTable === 'number' ? Math.trunc(sys.aimTable) : -1;
+              if (aimTable >= 0 && aimTable <= 3) {
+                const aimAngle = Number(sys.aimAngle);
+                const elev = Number(sys.elev);
+                const pull = Number(sys.pull);
+                const tipX = Number(sys.tipX);
+                const tipY = Number(sys.tipY);
+                visitor.aimTable = aimTable;
+                visitor.aimAngle = Number.isFinite(aimAngle) ? aimAngle : 0;
+                visitor.elev = Number.isFinite(elev) ? Math.max(4, Math.min(65, elev)) : 5;
+                visitor.pull = Number.isFinite(pull) ? Math.max(0, Math.min(1, pull)) : 0;
+                visitor.tipX = Number.isFinite(tipX) ? Math.max(-0.85, Math.min(0.85, tipX)) : 0;
+                visitor.tipY = Number.isFinite(tipY) ? Math.max(-0.85, Math.min(0.85, tipY)) : 0;
+              } else {
+                visitor.aimTable = -1;
+              }
+              hall.dirtyCids.add(cid);
+              scheduleHallPoseFlushNode(hall);
+              return;
+            }
+            if (sys.__sys === 'hall_near') {
+              visitor.nearTable =
+                typeof sys.table === 'number' && sys.table >= 0 && sys.table <= 3
+                  ? Math.trunc(sys.table)
+                  : -1;
+              return;
+            }
+            if (sys.__sys === 'hall_emote') {
+              const eid = String(sys.emoteId || '');
+              if (!['laugh', 'clap', 'jump', 'wave', 'flex', 'shrug', 'cue_flex'].includes(eid)) return;
+              broadcastToHall(hall, { __sys: 'hall_emote', cid, emoteId: eid }, socket);
+              return;
+            }
+            if (sys.__sys === 'hall_cue') {
+              visitor.cue = validHallCue(sys.cue);
+              broadcastToHall(hall, { __sys: 'hall_cue', cid, cue: visitor.cue }, socket);
+              return;
+            }
+            if (sys.__sys === 'hall_chat') {
+              const lastAt = hall.chatRate.get(cid) || 0;
+              if (now - lastAt < 1200) return;
+              const cleanText = sanitizeStr(sys.text, 60, '').replace(/[\r\n\t<>]/g, ' ').trim();
+              if (!cleanText) return;
+              hall.chatRate.set(cid, now);
+              broadcastToHall(hall, {
+                __sys: 'hall_chat',
+                cid,
+                name: visitor.name,
+                isAdmin: visitor.isAdmin,
+                isCoAdmin: Boolean(visitor.isCoAdmin),
+                isVerified: Boolean(visitor.isVerified),
+                text: cleanText,
+                ts: now,
+              });
+              return;
+            }
+            if (sys.__sys === 'hall_table_config') {
+              const idx = Math.trunc(Number(sys.table));
+              if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+              const tbl = hall.tables[idx];
+              if (!tbl || tbl.status === 'playing') return;
+              if (tbl.players.length > 0 && tbl.players[0].cid && tbl.players[0].cid !== cid) return;
+              const rawMode = String(sys.gameMode ?? '');
+              if (['pool8', 'pool9', 'carom3c', 'libre'].includes(rawMode)) tbl.gameMode = rawMode;
+              const rawAssist = String(sys.assistLevel ?? '');
+              if (['full', 'short', 'realistic'].includes(rawAssist)) tbl.assistLevel = rawAssist;
+              if (typeof sys.targetScore === 'number' && Number.isFinite(sys.targetScore)) {
+                tbl.targetScore = Math.max(5, Math.min(50, Math.round(sys.targetScore)));
+              }
+              if (typeof sys.chalkEnabled === 'boolean') tbl.chalkEnabled = sys.chalkEnabled;
+              tbl.balls = undefined;
+              tbl.matchState = undefined;
+              broadcastToHall(hall, { __sys: 'hall_table_update', table: tbl, configChanged: true });
+              return;
+            }
+            if (sys.__sys === 'hall_table_join') {
+              const idx = Math.trunc(Number(sys.table));
+              if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+              const tbl = hall.tables[idx];
+              if (!tbl) return;
+              const already = tbl.players.findIndex((p) => p.cid === cid);
+              if (already >= 0) {
+                sendWsJSON(socket, { __sys: 'hall_table_joined', table: tbl, seat: already });
+                return;
+              }
+              if (tbl.players.length >= 2) {
+                sendWsJSON(socket, { __sys: 'hall_callout', table: idx, text: 'Bàn đã đủ 2 người — bạn có thể đứng ngay cạnh xem trực tiếp.' });
+                return;
+              }
+              clearHallDisconnectTimerNode(hall, cid);
+              removeCidFromHallTablesNode(hall, cid);
+              const seatIdx = tbl.players.length;
+              tbl.players.push({
+                cid,
+                ...(visitor.uid ? { uid: visitor.uid } : {}),
+                name: visitor.name,
+                champion: visitor.champion,
+                cue: visitor.cue,
+                score: 0,
+                ready: true,
+                isAdmin: visitor.isAdmin,
+              });
+              if (tbl.players.length === 1) {
+                tbl.status = 'solo';
+                tbl.activePlayerIndex = 0;
+                tbl.balls = undefined;
+                tbl.matchState = undefined;
+                tbl.casualSettled = false;
+                tbl.shotCount = 0;
+                tbl.lastSettledShotSeq = 0;
+              } else {
+                tbl.status = 'playing';
+                tbl.activePlayerIndex = 0;
+                tbl.players.forEach((p) => { p.score = 0; });
+                tbl.balls = undefined;
+                tbl.matchState = undefined;
+                tbl.calloutText = '';
+                tbl.calloutUntil = 0;
+                tbl.matchNum = (Number(tbl.matchNum) || 0) + 1;
+                tbl.matchStartedAt = Date.now();
+                tbl.shotCount = 0;
+                tbl.lastSettledShotSeq = 0;
+                tbl.casualSettled = false;
+              }
+              visitor.nearTable = idx;
+              broadcastToHall(hall, { __sys: 'hall_table_update', table: tbl });
+              sendWsJSON(socket, { __sys: 'hall_table_joined', table: tbl, seat: seatIdx });
+              if (tbl.status === 'playing') {
+                broadcastToHallTableNear(hall, idx, { __sys: 'hall_table_start', table: tbl }, socket);
+              }
+              broadcastHallsSnapshot();
+              return;
+            }
+            if (sys.__sys === 'hall_table_leave') {
+              clearHallDisconnectTimerNode(hall, cid);
+              removeCidFromHallTablesNode(hall, cid);
+              sendWsJSON(socket, { __sys: 'hall_table_left' });
+              return;
+            }
+            if (sys.__sys === 'hall_table_shot') {
+              const idx = Math.trunc(Number(sys.table));
+              if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+              const tbl = hall.tables[idx];
+              if (!tbl) return;
+              const seatIdx = tbl.players.findIndex((p) => p.cid === cid);
+              if (seatIdx < 0) return;
+              if (tbl.status === 'playing' && tbl.activePlayerIndex !== seatIdx) return;
+              tbl.shotCount = (Number(tbl.shotCount) || 0) + 1;
+              broadcastToHallTableNear(
+                hall,
+                idx,
+                {
+                  __sys: 'hall_table_shot',
+                  table: idx,
+                  shooterSeat: seatIdx,
+                  shooterCid: cid,
+                  shotSeq: tbl.shotCount,
+                  params: sys.params,
+                  ballsBefore: sys.ballsBefore,
+                },
+                socket
+              );
+              return;
+            }
+            if (sys.__sys === 'hall_table_settled') {
+              const idx = Math.trunc(Number(sys.table));
+              if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+              const tbl = hall.tables[idx];
+              if (!tbl) return;
+              const seatIdx = tbl.players.findIndex((p) => p.cid === cid);
+              if (seatIdx < 0) return;
+              const isTimeout = sys.isTimeout === true;
+              const isFallback = sys.fallback === true;
+              const reqShotSeq = typeof sys.shotSeq === 'number' && sys.shotSeq > 0 ? Math.trunc(sys.shotSeq) : 0;
+              if (isTimeout) {
+                if (tbl.status === 'playing' && tbl.activePlayerIndex !== seatIdx) return;
+                tbl.shotCount = (Number(tbl.shotCount) || 0) + 1;
+              } else if (isFallback) {
+                if ((tbl.lastSettledShotSeq || 0) >= (tbl.shotCount || 0)) return;
+              } else if (reqShotSeq > 0 && reqShotSeq <= (tbl.lastSettledShotSeq || 0)) {
+                return;
+              }
+              tbl.lastSettledShotSeq = tbl.shotCount || 0;
+              if (Array.isArray(sys.balls)) tbl.balls = sys.balls.slice(0, 16);
+              if (Array.isArray(sys.scores)) {
+                sys.scores.forEach((sc, i) => {
+                  if (tbl.players[i]) tbl.players[i].score = Math.max(0, Math.floor(Number(sc) || 0));
+                });
+              }
+              if (typeof sys.activePlayerIndex === 'number') {
+                tbl.activePlayerIndex = Math.max(0, Math.min(Math.max(0, tbl.players.length - 1), Math.trunc(sys.activePlayerIndex)));
+              }
+              if (sys.matchState !== undefined) tbl.matchState = sys.matchState;
+              broadcastToHall(hall, {
+                __sys: 'hall_table_update',
+                table: tbl,
+                settled: true,
+                settledByCid: cid,
+                shotSeq: tbl.shotCount || 0,
+              });
+              if (
+                tbl.status === 'playing' &&
+                !tbl.casualSettled &&
+                tbl.matchState?.gameOver === true &&
+                typeof tbl.matchState?.winnerIndex === 'number'
+              ) {
+                settleNodeHallTable(hall, tbl, tbl.matchState.winnerIndex, -1, tbl.matchState);
+              }
+              return;
+            }
+            if (sys.__sys === 'hall_table_chalk') {
+              const idx = Math.trunc(Number(sys.table));
+              if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+              const tbl = hall.tables[idx];
+              if (!tbl) return;
+              const seatIdx = tbl.players.findIndex((p) => p.cid === cid);
+              if (seatIdx < 0) return;
+              const cubeIndex = sys.cubeIndex === 1 ? 1 : 0;
+              let validNextSpot;
+              if (sys.nextSpot && typeof sys.nextSpot === 'object') {
+                const nx = Number(sys.nextSpot.x);
+                const nz = Number(sys.nextSpot.z);
+                const nyaw = Number(sys.nextSpot.yaw) || 0;
+                const nuses = Math.max(0, Math.min(2, Math.trunc(Number(sys.nextSpot.uses) || 0)));
+                if (Number.isFinite(nx) && Number.isFinite(nz) && Math.abs(nx) <= 1.7 && Math.abs(nz) <= 1.0) {
+                  validNextSpot = {
+                    x: Math.round(nx * 1000) / 1000,
+                    z: Math.round(nz * 1000) / 1000,
+                    yaw: Math.round(nyaw * 1000) / 1000,
+                    uses: nuses,
+                  };
+                }
+              }
+              if (tbl.matchState?.players?.[seatIdx]) {
+                tbl.matchState.players[seatIdx].chalkCharges = 3;
+                tbl.matchState.players[seatIdx].noChalkStreak = 0;
+                if (validNextSpot) {
+                  const spots = Array.isArray(tbl.matchState.chalkSpots) && tbl.matchState.chalkSpots.length >= 2
+                    ? tbl.matchState.chalkSpots.slice(0, 2).map((s) => ({ ...s }))
+                    : [{ ...(tbl.matchState.chalkSpot || validNextSpot) }, { ...validNextSpot }];
+                  spots[cubeIndex] = { ...validNextSpot };
+                  tbl.matchState.chalkSpots = spots;
+                  tbl.matchState.chalkSpot = { ...spots[0] };
+                }
+              }
+              broadcastToHallTableNear(
+                hall,
+                idx,
+                {
+                  __sys: 'hall_table_chalk',
+                  table: idx,
+                  seat: seatIdx,
+                  cid,
+                  cubeIndex,
+                  ...(validNextSpot ? { nextSpot: validNextSpot } : {}),
+                },
+                socket
+              );
+              return;
+            }
+            if (sys.__sys === 'hall_table_place_ball') {
+              const idx = Math.trunc(Number(sys.table));
+              if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+              const tbl = hall.tables[idx];
+              if (!tbl || !tbl.players.some((p) => p.cid === cid)) return;
+              broadcastToHallTableNear(
+                hall,
+                idx,
+                {
+                  __sys: 'hall_table_place_ball',
+                  table: idx,
+                  x: Number(sys.x) || 0,
+                  z: Number(sys.z) || 0,
+                  cueBallId: Number(sys.cueBallId) || 0,
+                },
+                socket
+              );
+              return;
+            }
+            if (sys.__sys === 'hall_table_rematch') {
+              const idx = Math.trunc(Number(sys.table));
+              if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+              const tbl = hall.tables[idx];
+              if (!tbl || !tbl.players.some((p) => p.cid === cid)) return;
+              tbl.players.forEach((p) => { p.score = 0; });
+              tbl.activePlayerIndex = 0;
+              tbl.balls = undefined;
+              tbl.matchState = undefined;
+              tbl.matchNum = (Number(tbl.matchNum) || 0) + 1;
+              tbl.matchStartedAt = Date.now();
+              tbl.shotCount = 0;
+              tbl.lastSettledShotSeq = 0;
+              tbl.casualSettled = false;
+              broadcastToHall(hall, { __sys: 'hall_table_update', table: tbl });
+              broadcastToHallTableNear(hall, idx, { __sys: 'hall_table_start', table: tbl });
+              return;
+            }
+            if (sys.__sys === 'hall_table_callout') {
+              const idx = Math.trunc(Number(sys.table));
+              if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+              const tbl = hall.tables[idx];
+              if (!tbl || tbl.status === 'playing') return;
+              const lastCo = hall.calloutRate.get(idx) || 0;
+              if (now - lastCo < 20_000) return;
+              hall.calloutRate.set(idx, now);
+              const ml = { pool8: '8 bi', pool9: '9 bi', libre: 'Líp', carom3c: '3 băng' };
+              tbl.calloutText = `${visitor.name} hô kèo · Bàn ${idx + 1} (${ml[tbl.gameMode] || tbl.gameMode})`;
+              tbl.calloutUntil = now + 18_000;
+              broadcastToHall(hall, { __sys: 'hall_table_update', table: tbl });
+              broadcastToHall(hall, {
+                __sys: 'hall_callout',
+                table: idx,
+                text: tbl.calloutText,
+                until: tbl.calloutUntil,
+              });
+              return;
+            }
+          } catch {
+            // ignore
+          }
+        },
+        cleanupHall
+      );
+    });
+    socket.on('close', cleanupHall);
+    socket.on('error', cleanupHall);
     return;
   }
 
@@ -1998,6 +3046,7 @@ server.on('upgrade', (req, socket) => {
     sendWsJSON(socket, {
       __sys: 'lobby_snapshot',
       rooms: getSortedPublicRooms(),
+      halls: getHallSummaries(),
       worldChat: inMatch ? [] : worldChatHistory,
       hasMoreWorldChat: inMatch ? false : hasOlderWorldChat(),
       pendingFriendCount,
@@ -2014,6 +3063,10 @@ server.on('upgrade', (req, socket) => {
     const cleanupLobby = () => {
       if (cleaned) return;
       cleaned = true;
+      const meta = lobbyPresenceMeta.get(socket);
+      if (meta?.uid && meta.activity) {
+        try { persistLastActivity(meta.uid, meta.activity); } catch { /* ignore */ }
+      }
       leaveRankParty(socket);
       removeFromRankQueues(socket, undefined, true);
       lobbyWatchers.delete(socket);
@@ -2052,17 +3105,68 @@ server.on('upgrade', (req, socket) => {
                 };
                 const nextUid = prev.authenticated ? prev.uid : '';
                 const nextInMatch = typeof parsed.inMatch === 'boolean' ? parsed.inMatch : prev.inMatch;
+                const validKinds = new Set(['menu', 'practice', 'ai', 'room_wait', 'room_play', 'ranked', 'spectate', 'hall_walk', 'hall_play']);
+                let nextActivity = prev.activity ?? null;
+                if (parsed.activity && typeof parsed.activity === 'object' && validKinds.has(String(parsed.activity.kind))) {
+                  nextActivity = {
+                    kind: String(parsed.activity.kind),
+                    detail: String(parsed.activity.detail || '').slice(0, 64),
+                    lastAction: parsed.activity.lastAction ? String(parsed.activity.lastAction).slice(0, 64) : undefined,
+                    roomCode: parsed.activity.roomCode ? String(parsed.activity.roomCode).toUpperCase().slice(0, 10) : undefined,
+                    hallId: parsed.activity.hallId ? String(parsed.activity.hallId).toLowerCase().slice(0, 20) : undefined,
+                    gameMode: parsed.activity.gameMode ? String(parsed.activity.gameMode).toLowerCase().slice(0, 16) : undefined,
+                    tableIndex: parsed.activity.tableIndex !== undefined && parsed.activity.tableIndex !== null && parsed.activity.tableIndex !== '' && Number.isInteger(Number(parsed.activity.tableIndex)) ? Math.max(0, Math.min(9, Math.trunc(Number(parsed.activity.tableIndex)))) : undefined,
+                    since: Number.isFinite(Number(parsed.activity.since)) ? Math.floor(Number(parsed.activity.since)) : Date.now(),
+                  };
+                }
                 const nextKey = nextUid || prev.cid || prev.key;
                 const leavingMatch = prev.inMatch && !nextInMatch;
-                if (nextKey !== prev.key || nextInMatch !== prev.inMatch) {
+                const prevSig = activitySignature(prev.activity);
+                const nextSig = activitySignature(nextActivity);
+                const actChanged = nextSig !== prevSig;
+                if (nextKey !== prev.key || nextInMatch !== prev.inMatch || actChanged) {
                   lobbyPresenceMeta.set(socket, {
                     ...prev,
                     key: nextKey,
                     uid: nextUid,
                     inMatch: nextInMatch,
+                    activity: nextActivity,
                     connectedAt: prev.connectedAt || Date.now(),
                   });
-                  schedulePresenceBroadcast();
+                  if (actChanged && nextUid && nextActivity) {
+                    const now = Date.now();
+                    const lastLog = lastLoggedActivitySig.get(nextUid);
+                    if (!lastLog || lastLog.sig !== nextSig || now - lastLog.at >= ACTIVITY_LOG_DEDUPE_MS) {
+                      lastLoggedActivitySig.set(nextUid, { sig: nextSig, at: now });
+                      const brief = getUserBrief(nextUid);
+                      recentActivityLogs.unshift({
+                        uid: nextUid,
+                        displayName: brief?.displayName || 'Cơ thủ',
+                        username: brief?.username || '',
+                        kind: nextActivity.kind,
+                        detail: nextActivity.detail || '',
+                        lastAction: nextActivity.lastAction || '',
+                        roomCode: nextActivity.roomCode || '',
+                        hallId: nextActivity.hallId || '',
+                        ...(nextActivity.tableIndex !== undefined ? { tableIndex: nextActivity.tableIndex } : {}),
+                        gameMode: nextActivity.gameMode || '',
+                        at: now,
+                      });
+                      if (recentActivityLogs.length > ACTIVITY_LOG_LIMIT) {
+                        recentActivityLogs.length = ACTIVITY_LOG_LIMIT;
+                      }
+                    }
+                    if (
+                      MAJOR_PERSIST_ACTIVITY_KINDS.has(nextActivity.kind) &&
+                      now - (lastActivityPersistAt.get(nextUid) || 0) >= ACTIVITY_PERSIST_THROTTLE_MS
+                    ) {
+                      lastActivityPersistAt.set(nextUid, now);
+                      try { persistLastActivity(nextUid, nextActivity); } catch { /* ignore */ }
+                    }
+                  }
+                  if (nextKey !== prev.key || nextInMatch !== prev.inMatch) {
+                    schedulePresenceBroadcast();
+                  }
                 }
                 if (leavingMatch && worldChatHistory.length > 0) {
                   sendWsJSON(socket, {
@@ -2096,6 +3200,8 @@ server.on('upgrade', (req, socket) => {
                   text: textClean,
                   ts: now,
                   ...(isAdmin ? { isAdmin: true } : {}),
+                  ...(!isAdmin && summary?.isCoAdmin ? { isCoAdmin: true } : {}),
+                  ...(summary?.isVerified ? { isVerified: true } : {}),
                 };
                 pushWorldEntryToMenuClients(entry, socket);
               } else if (parsed.__sys === 'world_megaphone_send') {
@@ -2134,6 +3240,8 @@ server.on('upgrade', (req, socket) => {
                   ts: now,
                   rankPoints,
                   ...(isAdmin ? { isAdmin: true } : {}),
+                  ...(!isAdmin && summary?.isCoAdmin ? { isCoAdmin: true } : {}),
+                  ...(summary?.isVerified ? { isVerified: true } : {}),
                 };
                 pushWorldEntryToMenuClients(entry, socket, { megaphone: true });
               } else if (parsed.__sys === 'rank_party_create') {
@@ -2866,6 +3974,7 @@ server.on('upgrade', (req, socket) => {
             }
             syncRoomToLobby(r);
           }
+          relayLiveBallsToParentHallNode(r, text);
           return;
         }
 

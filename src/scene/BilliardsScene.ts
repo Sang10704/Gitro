@@ -1,7 +1,8 @@
+import { TableBloom } from './TableBloom';
 import { disposeStroke } from '../assets/StrokeInk';
 import { applyTableCloth } from '../assets/GitroTables';
 import { railTopY } from '../physics/TableDimensions';
-import { cueLine, type WorldCueLine } from './CueStroke';
+import { orientCue, cueLine, type WorldCueLine } from './CueStroke';
 import * as THREE from 'three';
 import {
   AssetLoader,
@@ -23,6 +24,13 @@ import {
   setActiveMapCollision,
 } from '../physics/TableCollision';
 import { getMapDefinition, type MapDefinition } from './MapConfig';
+import {
+  AutoGraphics,
+  graphicsPixelRatio,
+  loadGraphicsSettings,
+  onGraphicsSettingsChange,
+  type GraphicsSettings,
+} from '../perf/GraphicsSettings';
 import {
   DEFAULT_CLOTH_ID,
   normalizeClothId,
@@ -101,19 +109,23 @@ export class BilliardsScene {
   private activeClothId: ClothId = DEFAULT_CLOTH_ID;
   private activeMapDef: MapDefinition = getMapDefinition('club');
   private activeMapGroup: THREE.Group | null = null;
-  private activeEnvTarget: THREE.WebGLRenderTarget | null = null;
-  private skyGroup = new THREE.Group();
+  private mapGroupCache = new Map<MapId, THREE.Group>();
+  private mapEnvCache = new Map<MapId, THREE.WebGLRenderTarget>();
+  private mapRevision = 0;
+  private cachedMapsLowQuality: boolean | null = null;
   private sofaGroup = new THREE.Group();
   private sofaLoaded = false;
   private mapLoadNonce = 0;
   private particles: ChalkParticle[] = [];
   private particleGeo = new THREE.SphereGeometry(0.0045, 6, 6);
-  private activeChalkMesh: THREE.Group | null = null;
-  private activeChalkSpot: ChalkSpot | null = null;
-  private pendingChalkSpot: ChalkSpot | null = null;
+  private chalkSlots: Array<{
+    mesh: THREE.Group;
+    spot: ChalkSpot;
+    pendingSpot: ChalkSpot | null;
+    spinElapsed: number;
+    spinDuration: number;
+  }> = [];
   private chalkRailY = railTopY(false);
-  private chalkSpinElapsed = 0;
-  private chalkSpinDuration = 0;
 
   // Camera smoothing state
   private camTargetPos = new THREE.Vector3(0, 1.65, 2.4);
@@ -132,7 +144,26 @@ export class BilliardsScene {
   private lastViewportW = 0;
   private lastViewportH = 0;
   private resizeObserver: ResizeObserver | null = null;
+  private bloom: TableBloom | null = null;
+  private readonly autoGraphics = new AutoGraphics();
+  private readonly cueShadow = new THREE.Mesh(
+    new THREE.CylinderGeometry(.016, .006, 1.47, 10).rotateX(Math.PI / 2).translate(0, 0, .735),
+    new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false }),
+  );
+  private readonly contacts = new THREE.InstancedMesh(
+    new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2),
+    new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false,
+      vertexShader: `varying vec2 p;
+        void main(){p = uv*2.-1.; gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position,1.);}`,
+      fragmentShader: `varying vec2 p;
+        void main(){float f=max(0.,1.-dot(p,p)); gl_FragColor=vec4(0.,0.,0.,.54*f*f);}`,
+    }), 16,
+  );
+  private readonly contactMatrix = new THREE.Matrix4();
   private baseDpr = 1;
+  private gfx: GraphicsSettings = loadGraphicsSettings();
+  private unsubscribeGfx?: () => void;
   private qualityScale = 1.0;
   private frameDtAccum = 0;
   private frameSampleCount = 0;
@@ -140,19 +171,20 @@ export class BilliardsScene {
   private rollingFps = 60;
 
   constructor(canvas: HTMLCanvasElement) {
+    this.gfx = loadGraphicsSettings();
     const rawDpr = window.devicePixelRatio || 1;
-    const maxDpr = window.innerWidth > 1280 ? 1.5 : 1.75;
-    this.baseDpr = Math.min(rawDpr, maxDpr);
+    this.baseDpr = graphicsPixelRatio(this.gfx, rawDpr);
     this.renderer = new THREE.WebGLRenderer({
       canvas,
-      antialias: true,
-      powerPreference: 'high-performance',
+      antialias: this.gfx.antialias,
+      powerPreference: this.gfx.preset === 'low' ? 'default' : 'high-performance',
     });
-    this.renderer.setPixelRatio(this.baseDpr);
-    this.renderer.shadowMap.enabled = true;
+    this.renderer.setPixelRatio(this.effectivePixelRatio());
+    this.renderer.shadowMap.enabled = this.gfx.shadows;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.shadowMap.needsUpdate = true;
+    this.unsubscribeGfx = onGraphicsSettingsChange((next) => this.applyGraphicsSettings(next));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.15;
@@ -174,10 +206,16 @@ export class BilliardsScene {
     this.setupLights();
     this.setupAimGuides();
 
-    this.scene.add(this.skyGroup);
     this.scene.add(this.sofaGroup);
     this.scene.add(this.tableGroup);
     this.scene.add(this.ballsGroup);
+    this.contacts.count = 0;
+    this.contacts.frustumCulled = false;
+    this.ballsGroup.add(this.contacts);
+    this.cueShadow.matrixAutoUpdate = false;
+    this.cueShadow.castShadow = true;
+    this.cueShadow.visible = false;
+    this.scene.add(this.cueShadow);
     this.scene.add(this.chalkPropsGroup);
     this.scene.add(this.aimCueGroup);
     this.scene.add(this.guideGroup);
@@ -188,7 +226,7 @@ export class BilliardsScene {
     this.hemiLight = new THREE.HemisphereLight('#dce7ff', '#3a2419', 1.15);
     this.scene.add(this.hemiLight);
 
-    // Dual overhead billiard table lights (1 primary shadow caster to keep 60fps smooth!)
+    // Ultra uses both lights for shadows. Other tiers use at most one.
     this.spotLights = [];
     for (const lx of [-0.68, 0.68]) {
       const spot = new THREE.SpotLight('#fff3d6', 14.5, 9, Math.PI / 3.1, 0.48, 1.4);
@@ -225,7 +263,7 @@ export class BilliardsScene {
       roughness: 0.22,
       metalness: 0.88,
     });
-    const bulbMat = new THREE.MeshBasicMaterial({ color: '#fff7d6' });
+    const bulbMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(6, 5.4, 4.2) });
 
     const rodBar = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 1.6, 12), brassMat);
     rodBar.rotation.z = Math.PI / 2;
@@ -347,6 +385,10 @@ export class BilliardsScene {
     return this.activeMapId;
   }
 
+  getMapRevision(): number {
+    return this.mapRevision;
+  }
+
   getActiveClothId(): ClothId {
     return this.activeClothId;
   }
@@ -358,94 +400,6 @@ export class BilliardsScene {
     applyTableCloth(this.assets.poolTable, nextId);
     applyTableCloth(this.assets.caromTable, nextId);
     this.renderer.shadowMap.needsUpdate = true;
-  }
-
-  private rebuildSkyAtmosphere(style: MapDefinition['skyStyle']) {
-    while (this.skyGroup.children.length > 0) {
-      const ch = this.skyGroup.children[0];
-      this.skyGroup.remove(ch);
-      disposeObject3D(ch);
-    }
-    if (style === 'none') return;
-
-    const topCol = style === 'daylight' ? new THREE.Color('#2d6db3') : new THREE.Color('#0c1730');
-    const midCol = style === 'daylight' ? new THREE.Color('#8ec5ea') : new THREE.Color('#1f3459');
-    const horCol = style === 'daylight' ? new THREE.Color('#f6dfc1') : new THREE.Color('#5a4869');
-
-    const domeGeo = new THREE.SphereGeometry(125, 20, 14);
-    const domeMat = new THREE.ShaderMaterial({
-      side: THREE.BackSide,
-      depthWrite: false,
-      fog: false,
-      uniforms: {
-        uTop: { value: topCol },
-        uMid: { value: midCol },
-        uHor: { value: horCol },
-      },
-      vertexShader: `
-        varying vec3 vDir;
-        void main() {
-          vDir = normalize(position);
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        }
-      `,
-      fragmentShader: `
-        uniform vec3 uTop;
-        uniform vec3 uMid;
-        uniform vec3 uHor;
-        varying vec3 vDir;
-        void main() {
-          float h = clamp(vDir.y, 0.0, 1.0);
-          vec3 col = mix(uHor, uMid, smoothstep(0.0, 0.24, h));
-          col = mix(col, uTop, smoothstep(0.24, 0.85, h));
-          gl_FragColor = vec4(col, 1.0);
-        }
-      `,
-    });
-    const dome = new THREE.Mesh(domeGeo, domeMat);
-    dome.frustumCulled = false;
-    this.skyGroup.add(dome);
-
-    if (style === 'daylight') {
-      // Soft distant ground skirt outside stadium fence so horizon never shows an empty void
-      const groundGeo = new THREE.CircleGeometry(120, 24);
-      const groundMat = new THREE.MeshBasicMaterial({ color: '#395e3a' });
-      const ground = new THREE.Mesh(groundGeo, groundMat);
-      ground.rotation.x = -Math.PI / 2;
-      ground.position.y = -0.06;
-      this.skyGroup.add(ground);
-
-      // Lightweight instanced cloud puffs (1 draw call, zero textures)
-      const cloudGeo = new THREE.SphereGeometry(1, 8, 6);
-      const cloudMat = new THREE.MeshBasicMaterial({
-        color: '#fff8ef',
-        transparent: true,
-        opacity: 0.72,
-        depthWrite: false,
-      });
-      const count = 24;
-      const clouds = new THREE.InstancedMesh(cloudGeo, cloudMat, count);
-      const dummy = new THREE.Object3D();
-      for (let i = 0; i < count; i++) {
-        const ang = (i / count) * Math.PI * 2 + (i % 3) * 0.22;
-        const rad = 42 + (i % 5) * 14;
-        dummy.position.set(
-          Math.cos(ang) * rad,
-          20 + (i % 4) * 5.5,
-          Math.sin(ang) * rad
-        );
-        const sx = 5.5 + (i % 4) * 2.4;
-        const sy = 1.6 + (i % 3) * 0.7;
-        const sz = 3.2 + (i % 3) * 1.4;
-        dummy.scale.set(sx, sy, sz);
-        dummy.rotation.y = ang;
-        dummy.updateMatrix();
-        clouds.setMatrixAt(i, dummy.matrix);
-      }
-      clouds.instanceMatrix.needsUpdate = true;
-      clouds.frustumCulled = false;
-      this.skyGroup.add(clouds);
-    }
   }
 
   private async ensureSofaMounted() {
@@ -469,7 +423,7 @@ export class BilliardsScene {
     const { sofa } = this.activeMapDef;
     this.sofaGroup.position.set(sofa.x, 0, sofa.z);
     this.sofaGroup.rotation.y = sofa.yaw;
-    this.sofaGroup.visible = true;
+    this.sofaGroup.visible = !this.activeMapDef.isOutdoor;
   }
 
   private applyMapMetadata(mapId: MapId) {
@@ -506,25 +460,26 @@ export class BilliardsScene {
     }
 
     this.overheadLampGroup.visible = def.showOverheadLamp;
-    this.rebuildSkyAtmosphere(def.skyStyle);
 
-    // Refresh lightweight PMREM reflection map for phenolic balls & dispose previous dynamic RT
-    if (this.activeEnvTarget) {
-      this.activeEnvTarget.dispose();
-      this.activeEnvTarget = null;
-    }
+    // Reuse cached lightweight PMREM reflection map for phenolic balls per map
     if (def.id === 'club' && this.assets?.envTexture) {
       this.scene.environment = this.assets.envTexture;
     } else {
-      this.activeEnvTarget = makeProceduralMapEnv(this.renderer, L);
-      this.scene.environment = this.activeEnvTarget.texture;
+      let rt = this.mapEnvCache.get(def.id);
+      if (!rt) {
+        rt = makeProceduralMapEnv(this.renderer, L);
+        this.mapEnvCache.set(def.id, rt);
+      }
+      this.scene.environment = rt.texture;
     }
+    this.configureTableLighting();
     this.renderer.shadowMap.needsUpdate = true;
   }
 
   /**
-   * Switches the active 3D map cleanly: lazy-loads the compressed GLB on demand,
-   * disposes the previous dynamic map's GPU resources, and updates bounds + sky + sofa.
+   * Switches the active 3D map cleanly: lazy-loads outdoor assets on demand,
+   * caches built groups/PMREM targets for instant lag-free repeat switching,
+   * and swaps scene visibility & lighting atomically.
    */
   async setMap(rawMapId?: MapId | null): Promise<void> {
     const nextId = normalizeMapId(rawMapId);
@@ -532,56 +487,82 @@ export class BilliardsScene {
       this.activeMapId = nextId;
       return;
     }
-    if (nextId === this.activeMapId && (nextId === 'club' || this.activeMapGroup)) {
-      this.applyMapMetadata(nextId);
-      void this.ensureSofaMounted();
+    if (
+      nextId === this.activeMapId &&
+      (nextId === 'club'
+        ? this.assets.room.visible
+        : this.activeMapGroup?.name === 'map_env_' + nextId && this.activeMapGroup.visible)
+    ) {
       return;
     }
-
     const nonce = ++this.mapLoadNonce;
-    this.applyMapMetadata(nextId);
-    void this.ensureSofaMounted();
 
     if (nextId === 'club') {
       if (this.activeMapGroup) {
-        this.scene.remove(this.activeMapGroup);
-        disposeObject3D(this.activeMapGroup);
+        this.activeMapGroup.visible = false;
         this.activeMapGroup = null;
       }
       this.assets.room.visible = true;
+      this.applyMapMetadata('club');
+      void this.ensureSofaMounted();
+      this.mapRevision++;
       this.renderer.shadowMap.needsUpdate = true;
       return;
     }
 
+    const low = this.gfx.preset === 'low';
+    if (this.cachedMapsLowQuality !== null && this.cachedMapsLowQuality !== low) {
+      for (const grp of this.mapGroupCache.values()) {
+        this.scene.remove(grp);
+        disposeObject3D(grp);
+      }
+      this.mapGroupCache.clear();
+      this.activeMapGroup = null;
+    }
+    this.cachedMapsLowQuality = low;
+
     try {
-      const loadedGroup = await this.loader.loadMapEnvironment(nextId);
-      if (nonce !== this.mapLoadNonce) {
-        if (loadedGroup) disposeObject3D(loadedGroup);
-        return;
+      let targetGroup = this.mapGroupCache.get(nextId) ?? null;
+      if (!targetGroup) {
+        const loadedGroup = await this.loader.loadMapEnvironment(nextId, low);
+        if (loadedGroup) {
+          loadedGroup.visible = false;
+          this.scene.add(loadedGroup);
+          this.mapGroupCache.set(nextId, loadedGroup);
+        }
+        if (nonce !== this.mapLoadNonce) {
+          return;
+        }
+        targetGroup = loadedGroup;
       }
-      if (this.activeMapGroup) {
-        this.scene.remove(this.activeMapGroup);
-        disposeObject3D(this.activeMapGroup);
-        this.activeMapGroup = null;
+
+      if (this.activeMapGroup && this.activeMapGroup !== targetGroup) {
+        this.activeMapGroup.visible = false;
       }
-      if (loadedGroup) {
+      if (targetGroup) {
         this.assets.room.visible = false;
-        this.activeMapGroup = loadedGroup;
-        this.scene.add(loadedGroup);
+        targetGroup.visible = true;
+        this.activeMapGroup = targetGroup;
       } else {
         this.assets.room.visible = true;
+        this.activeMapGroup = null;
       }
+      this.applyMapMetadata(nextId);
+      void this.ensureSofaMounted();
+      this.mapRevision++;
       this.renderer.shadowMap.needsUpdate = true;
-    } catch {
+    } catch (error) {
       if (nonce === this.mapLoadNonce) {
-        this.assets.room.visible = true;
+        console.warn('Map load failed', nextId, error);
+        await this.setMap('club');
       }
     }
   }
 
   private matchRigs: ChampionRig[] = [];
   private localSpectatorRig: ChampionRig | null = null;
-  private remoteSpectatorRigs = new Map<string, { champion: ChampionId; name: string; isAdmin?: boolean; rig: ChampionRig }>();
+  private localSpectatorShowCue = true;
+  private remoteSpectatorRigs = new Map<string, { showCue: boolean; champion: ChampionId; name: string; isAdmin?: boolean; rig: ChampionRig }>();
   private spectatorSyncSeq = 0;
 
   private removeRigNameplate(rig: ChampionRig) {
@@ -597,7 +578,9 @@ export class BilliardsScene {
   private buildNameplateTexture(
     displayName: string,
     isAdmin: boolean,
-    rankPoints?: number
+    rankPoints?: number,
+    isCoAdmin = false,
+    isVerified = false
   ): { texture: THREE.CanvasTexture; aspect: number } | null {
     if (typeof document === 'undefined') return null;
     const canvas = document.createElement('canvas');
@@ -611,11 +594,14 @@ export class BilliardsScene {
     const tier = typeof rankPoints === 'number' && Number.isFinite(rankPoints) ? getRankTier(rankPoints) : null;
     const gemW = tier ? 18 : 0;
     const gemGap = tier ? 10 : 0;
-    const crownW = isAdmin ? 28 : 0;
-    const crownGap = isAdmin ? 10 : 0;
+    const badgeRole = isAdmin ? 'admin' : isCoAdmin ? 'coadmin' : 'none';
+    const crownW = badgeRole !== 'none' ? 28 : 0;
+    const crownGap = badgeRole !== 'none' ? 10 : 0;
+    const verifiedW = isVerified ? 22 : 0;
+    const verifiedGap = isVerified ? 8 : 0;
     const padX = 24;
     const height = 66;
-    const width = Math.max(96, textW + gemW + gemGap + crownW + crownGap + padX * 2);
+    const width = Math.max(96, textW + gemW + gemGap + crownW + crownGap + verifiedW + verifiedGap + padX * 2);
 
     canvas.width = width;
     canvas.height = height;
@@ -700,6 +686,27 @@ export class BilliardsScene {
       ctx.restore();
 
       cursorX += crownW + crownGap;
+    } else if (isCoAdmin) {
+      // Crisp geometric shield badge in Co-Admin blue (#60a5fa)
+      const cx = cursorX + 12;
+      const cy = centerY - 10;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(cx + 10, cy + 4);
+      ctx.lineTo(cx + 9, cy + 12);
+      ctx.quadraticCurveTo(cx + 5, cy + 19, cx, cy + 21);
+      ctx.quadraticCurveTo(cx - 5, cy + 19, cx - 9, cy + 12);
+      ctx.lineTo(cx - 10, cy + 4);
+      ctx.closePath();
+      ctx.fillStyle = '#60a5fa';
+      ctx.fill();
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = 'rgba(224, 242, 254, 0.92)';
+      ctx.stroke();
+      ctx.restore();
+
+      cursorX += crownW + crownGap;
     }
 
     ctx.font = font;
@@ -708,8 +715,31 @@ export class BilliardsScene {
     ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
     ctx.shadowBlur = 4;
     ctx.shadowOffsetY = 1;
-    ctx.fillStyle = isAdmin || tier ? 'rgba(255, 249, 237, 0.96)' : 'rgba(238, 245, 243, 0.84)';
+    ctx.fillStyle = isAdmin || isCoAdmin || tier ? 'rgba(255, 249, 237, 0.96)' : 'rgba(238, 245, 243, 0.84)';
     ctx.fillText(label, cursorX, centerY + 0.5);
+    cursorX += textW;
+
+    if (isVerified) {
+      const vx = cursorX + verifiedGap + verifiedW * 0.5;
+      const vy = centerY;
+      ctx.save();
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+      ctx.beginPath();
+      ctx.arc(vx, vy, 9.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(vx - 4.2, vy + 0.2);
+      ctx.lineTo(vx - 1.1, vy + 3.4);
+      ctx.lineTo(vx + 4.5, vy - 3.0);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.4;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+      ctx.restore();
+    }
 
     const texture = new THREE.CanvasTexture(canvas);
     texture.colorSpace = THREE.SRGBColorSpace;
@@ -724,7 +754,9 @@ export class BilliardsScene {
     rawName: string | undefined,
     visible: boolean,
     rankPoints?: number,
-    isAdminFlag?: boolean
+    isAdminFlag?: boolean,
+    isCoAdminFlag?: boolean,
+    isVerifiedFlag?: boolean
   ) {
     if (!rig) return;
     const cleanName = (rawName || '').trim();
@@ -735,14 +767,16 @@ export class BilliardsScene {
     }
 
     const isAdmin = isAdminFlag === true;
+    const isCoAdmin = !isAdmin && isCoAdminFlag === true;
+    const isVerified = isVerifiedFlag === true;
     const tierId = typeof rankPoints === 'number' && Number.isFinite(rankPoints) ? getRankTier(rankPoints).id : 'none';
-    const key = `${tierId}:${isAdmin ? '1' : '0'}:${cleanName}`;
+    const key = `${tierId}:${isAdmin ? '1' : '0'}:${isCoAdmin ? '1' : '0'}:${isVerified ? '1' : '0'}:${cleanName}`;
     let entry = this.rigNameplates.get(rig);
 
     if (!entry || entry.key !== key) {
-      const built = this.buildNameplateTexture(cleanName, isAdmin, rankPoints);
+      const built = this.buildNameplateTexture(cleanName, isAdmin, rankPoints, isCoAdmin, isVerified);
       if (!built) return;
-      const targetOpacity = tierId !== 'none' || isAdmin ? 0.92 : 0.72;
+      const targetOpacity = tierId !== 'none' || isAdmin || isCoAdmin ? 0.92 : 0.72;
       if (!entry) {
         const mat = new THREE.SpriteMaterial({
           map: built.texture,
@@ -809,7 +843,8 @@ export class BilliardsScene {
     ids: ChampionId[],
     local: number,
     localSpectatorChampion?: ChampionId,
-    cues?: CueId[]
+    cues?: CueId[],
+    spectator?: { cue?: CueId; showCue?: boolean }
   ) {
     const toLoad =
       local < 0 && localSpectatorChampion ? [...ids, localSpectatorChampion] : ids;
@@ -856,6 +891,8 @@ export class BilliardsScene {
         a.mixamoData,
         a.nativeMixamoChampions
       );
+      this.localSpectatorShowCue = spectator?.showCue !== false;
+      setChampionRigCue(this.localSpectatorRig, spectator?.cue, this.assets.cueTemplates);
       this.localSpectatorRig.root.visible = false;
       this.scene.add(this.localSpectatorRig.root);
     }
@@ -883,6 +920,8 @@ export class BilliardsScene {
     for (const s of remoteList) {
       const existing = this.remoteSpectatorRigs.get(s.id);
       if (existing && existing.champion === s.champion) {
+        existing.showCue = s.showCue !== false;
+        setChampionRigCue(existing.rig, s.cue, a.cueTemplates);
         existing.name = s.name;
         existing.isAdmin = s.isAdmin === true;
         continue;
@@ -898,9 +937,10 @@ export class BilliardsScene {
         a.mixamoData,
         a.nativeMixamoChampions
       );
+      setChampionRigCue(rig, s.cue, a.cueTemplates);
       rig.root.position.set(0, 0, 2.05);
       this.scene.add(rig.root);
-      this.remoteSpectatorRigs.set(s.id, { champion: s.champion, name: s.name, isAdmin: s.isAdmin === true, rig });
+      this.remoteSpectatorRigs.set(s.id, { showCue: s.showCue !== false, champion: s.champion, name: s.name, isAdmin: s.isAdmin === true, rig });
     }
     this.renderer.shadowMap.needsUpdate = true;
   }
@@ -930,14 +970,10 @@ export class BilliardsScene {
     return this.assets;
   }
 
-  setTableMode(mode: GameMode, chalkSpot: ChalkSpot | null = null) {
+  setTableMode(mode: GameMode, chalkSpots: ChalkSpot | ChalkSpot[] | null = null) {
     this.tableGroup.clear();
     this.chalkPropsGroup.clear();
-    this.activeChalkMesh = null;
-    this.activeChalkSpot = null;
-    this.pendingChalkSpot = null;
-    this.chalkSpinDuration = 0;
-    this.chalkSpinElapsed = 0;
+    this.chalkSlots = [];
 
     const isCarom = mode === 'carom3c' || mode === 'libre';
     const tableObj = isCarom ? this.assets.caromTable : this.assets.poolTable;
@@ -945,52 +981,87 @@ export class BilliardsScene {
     this.tableGroup.add(tableObj);
 
     this.chalkRailY = railTopY(isCarom);
-    this.setChalkSpot(mode, chalkSpot);
+    const list = Array.isArray(chalkSpots) ? chalkSpots : chalkSpots ? [chalkSpots] : null;
+    this.setChalkSpots(mode, list);
     this.renderer.shadowMap.needsUpdate = true;
   }
 
   setChalkSpot(mode: GameMode, spot: ChalkSpot | null) {
+    this.setChalkSpots(mode, spot ? [spot] : null);
+  }
+
+  setChalkSpots(mode: GameMode, spots: ChalkSpot[] | null) {
     const isCarom = mode === 'carom3c' || mode === 'libre';
     this.chalkRailY = railTopY(isCarom);
-    if (!spot) {
+    if (!spots || spots.length === 0) {
       this.chalkPropsGroup.clear();
-      this.activeChalkMesh = null;
-      this.activeChalkSpot = null;
-      this.pendingChalkSpot = null;
-      this.chalkSpinDuration = 0;
+      this.chalkSlots = [];
       return;
     }
-    this.activeChalkSpot = { ...spot };
-    this.pendingChalkSpot = null;
-    if (!this.activeChalkMesh) {
+    if (this.chalkSlots.length !== spots.length) {
       this.chalkPropsGroup.clear();
-      const ch = this.assets.chalkTemplate.clone();
-      ch.scale.setScalar(1.22);
-      this.chalkPropsGroup.add(ch);
-      this.activeChalkMesh = ch;
+      this.chalkSlots = spots.map((spot) => {
+        const ch = this.assets.chalkTemplate.clone();
+        ch.scale.setScalar(1.22);
+        ch.position.set(spot.x, this.chalkRailY, spot.z);
+        ch.rotation.set(0, spot.yaw, 0);
+        this.chalkPropsGroup.add(ch);
+        return {
+          mesh: ch,
+          spot: { ...spot },
+          pendingSpot: null,
+          spinElapsed: 0,
+          spinDuration: 0,
+        };
+      });
+      return;
     }
-    if (this.chalkSpinDuration <= 0) {
-      this.activeChalkMesh.position.set(spot.x, this.chalkRailY, spot.z);
-      this.activeChalkMesh.rotation.set(0, spot.yaw, 0);
+    for (let i = 0; i < spots.length; i++) {
+      const slot = this.chalkSlots[i];
+      const spot = spots[i];
+      slot.spot = { ...spot };
+      slot.pendingSpot = null;
+      if (slot.spinDuration <= 0) {
+        slot.mesh.position.set(spot.x, this.chalkRailY, spot.z);
+        slot.mesh.rotation.set(0, spot.yaw, 0);
+      }
     }
   }
 
-  playChalkSpinVisual(mode: GameMode, fromSpot: ChalkSpot | null | undefined, nextSpot: ChalkSpot | null) {
+  playChalkSpinVisual(
+    mode: GameMode,
+    fromSpot: ChalkSpot | null | undefined,
+    nextSpot: ChalkSpot | null,
+    cubeIndex = 0
+  ) {
     const isCarom = mode === 'carom3c' || mode === 'libre';
     this.chalkRailY = railTopY(isCarom);
-    const start = fromSpot ?? this.activeChalkSpot ?? nextSpot;
+    const idx = Math.max(0, cubeIndex);
+    while (this.chalkSlots.length <= idx) {
+      const seed = fromSpot ?? nextSpot;
+      if (!seed) return;
+      const ch = this.assets.chalkTemplate.clone();
+      ch.scale.setScalar(1.22);
+      ch.position.set(seed.x, this.chalkRailY, seed.z);
+      ch.rotation.set(0, seed.yaw, 0);
+      this.chalkPropsGroup.add(ch);
+      this.chalkSlots.push({
+        mesh: ch,
+        spot: { ...seed },
+        pendingSpot: null,
+        spinElapsed: 0,
+        spinDuration: 0,
+      });
+    }
+    const slot = this.chalkSlots[idx];
+    const start = fromSpot ?? slot.spot ?? nextSpot;
     if (!start) return;
-    if (!this.activeChalkMesh) {
-      this.setChalkSpot(mode, start);
-    }
-    if (this.activeChalkMesh) {
-      this.activeChalkMesh.position.set(start.x, this.chalkRailY, start.z);
-      this.activeChalkMesh.rotation.set(0, start.yaw, 0);
-    }
-    this.activeChalkSpot = { ...start };
-    this.pendingChalkSpot = nextSpot ? { ...nextSpot } : null;
-    this.chalkSpinElapsed = 0;
-    this.chalkSpinDuration = 0.82;
+    slot.mesh.position.set(start.x, this.chalkRailY, start.z);
+    slot.mesh.rotation.set(0, start.yaw, 0);
+    slot.spot = { ...start };
+    slot.pendingSpot = nextSpot ? { ...nextSpot } : null;
+    slot.spinElapsed = 0;
+    slot.spinDuration = 0.82;
     this.spawnChalkPuff(start.x, this.chalkRailY + 0.06, start.z, '#38bdf8', 16);
   }
 
@@ -1047,6 +1118,7 @@ export class BilliardsScene {
     allowFallingDrop = false
   ) {
     const aliveIds = new Set(balls.map((b) => b.id));
+    this.contacts.count = 0;
     let shadowDirty = false;
     for (const [id, mesh] of this.ballMeshes.entries()) {
       if (!aliveIds.has(id)) {
@@ -1109,7 +1181,13 @@ export class BilliardsScene {
       }
       mesh.visible = nextVisible;
       mesh.position.set(px, py, pz);
+      if (nextVisible && !b.pocketed && py < spec.bedY + b.radius * 1.4 && this.contacts.count < 16) {
+        const size = b.radius * 2.48;
+        this.contacts.setMatrixAt(this.contacts.count++, this.contactMatrix.makeScale(size, 1, size)
+          .setPosition(px, spec.bedY + .00045, pz));
+      }
     }
+    this.contacts.instanceMatrix.needsUpdate = true;
 
     if (shadowDirty) {
       this.renderer.shadowMap.needsUpdate = true;
@@ -1117,6 +1195,7 @@ export class BilliardsScene {
   }
 
   spawnChalkPuff(x: number, y: number, z: number, colorHex = '#38bdf8', count = 14) {
+    if (!this.gfx.particles) return;
     for (let i = 0; i < count; i++) {
       const mat = new THREE.MeshBasicMaterial({
         color: colorHex,
@@ -1140,27 +1219,28 @@ export class BilliardsScene {
   }
 
   updateParticles(dt: number) {
-    if (this.chalkSpinDuration > 0 && this.activeChalkMesh && this.activeChalkSpot) {
-      this.chalkSpinElapsed += dt;
-      if (this.chalkSpinElapsed >= this.chalkSpinDuration) {
-        this.chalkSpinDuration = 0;
-        this.chalkSpinElapsed = 0;
-        const dest = this.pendingChalkSpot ?? this.activeChalkSpot;
-        this.pendingChalkSpot = null;
-        this.activeChalkSpot = dest;
-        this.activeChalkMesh.position.set(dest.x, this.chalkRailY, dest.z);
-        this.activeChalkMesh.rotation.set(0, dest.yaw, 0);
+    for (const slot of this.chalkSlots) {
+      if (slot.spinDuration <= 0) continue;
+      slot.spinElapsed += dt;
+      if (slot.spinElapsed >= slot.spinDuration) {
+        slot.spinDuration = 0;
+        slot.spinElapsed = 0;
+        const dest = slot.pendingSpot ?? slot.spot;
+        slot.pendingSpot = null;
+        slot.spot = dest;
+        slot.mesh.position.set(dest.x, this.chalkRailY, dest.z);
+        slot.mesh.rotation.set(0, dest.yaw, 0);
       } else {
-        const u = this.chalkSpinElapsed / this.chalkSpinDuration;
+        const u = slot.spinElapsed / slot.spinDuration;
         const lift = Math.sin(u * Math.PI) * 0.095;
-        this.activeChalkMesh.position.set(
-          this.activeChalkSpot.x,
+        slot.mesh.position.set(
+          slot.spot.x,
           this.chalkRailY + lift,
-          this.activeChalkSpot.z
+          slot.spot.z
         );
-        this.activeChalkMesh.rotation.set(
+        slot.mesh.rotation.set(
           Math.sin(u * Math.PI) * 0.36,
-          this.activeChalkSpot.yaw + u * Math.PI * 5,
+          slot.spot.yaw + u * Math.PI * 5,
           Math.sin(u * Math.PI * 2) * 0.14
         );
       }
@@ -1283,7 +1363,8 @@ export class BilliardsScene {
     this.aimLine = this.aimCueGroup.visible && cueBall ? cueLine(cueBall, params, pullbackDistance) : null;
     if (!this.aimLine) return;
     this.aimCueGroup.position.copy(this.aimLine.tipWorld);
-    this.aimCueGroup.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), this.aimLine.buttDirWorld);
+    if (this.currentAimCueId === 'angler' || this.currentAimCueId === 'phonglon') orientCue(this.aimCueGroup.quaternion, this.aimLine.buttDirWorld, this.currentAimCueId);
+    else this.aimCueGroup.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), this.aimLine.buttDirWorld);
 
     (this.aimTipGlow.material as THREE.MeshBasicMaterial).color.set('#38bdf8');
   }
@@ -1293,7 +1374,7 @@ export class BilliardsScene {
     // while the mixer fades out the shot pose instead of jumping sideways.
     const aim = rig.nativeMixamoAnim?.actions.aim;
     const leaving = aim?.enabled && aim.isScheduled() && aim.getEffectiveWeight() > 0;
-    const t = leaving || remote ? 1 - Math.exp(-(remote ? 14 : 22) * dt) : 1;
+    const t = leaving || remote ? 1 - Math.exp(-(remote ? 45 : 22) * dt) : 1;
     rig.root.position.x += (position.x - rig.root.position.x) * t;
     rig.root.position.z += (position.z - rig.root.position.z) * t;
     const delta = yaw - rig.root.rotation.y;
@@ -1310,6 +1391,7 @@ export class BilliardsScene {
 
   updateChampions(opts: {
     serverNowMs?: number;
+    onIdleSound?: (kind:'recon'|'angler')=>void;
     localIdleSinceMs?: number;
     activeIndex: number;
     remotePoses: Map<number,RemoteAvatarState>;
@@ -1319,9 +1401,13 @@ export class BilliardsScene {
     playerNames?: string[];
     playerRankPoints?: Array<number | undefined>;
     playerIsAdmins?: boolean[];
+    playerIsCoAdmins?: boolean[];
+    playerIsVerified?: boolean[];
     localSpectatorName?: string;
     localSpectatorRankPoints?: number;
     localSpectatorIsAdmin?: boolean;
+    localSpectatorIsCoAdmin?: boolean;
+    localSpectatorIsVerified?: boolean;
     localPlayerIndex: number;
     cameraMode: CameraMode;
     thirdPerson: boolean;
@@ -1390,9 +1476,11 @@ export class BilliardsScene {
       const yaw=pose?.yaw ?? Math.atan2(-safe.x,-safe.z);
       this.leaveStance(rig,safe,yaw,dt,true,pose?.mode==='idle');
       poseChampionAvatar(rig,{
+        matchCarry: true,
         lookYaw:pose?.lookYaw ?? yaw,
         lookPitch:pose?.pitch,
         syncedIdleAge:age(pose?.idleSinceMs),
+        onIdleSound: opts.onIdleSound,
         idleClock: pose?.mode === 'idle' ? idleClock : undefined,
         mode: isSit ? 'sit' : pose?.mode==='walk' ? 'walk' : 'idle',
         walkSpeed: isSit ? 0 : (pose?.speed??0),
@@ -1422,6 +1510,7 @@ export class BilliardsScene {
           const rigCue = localRig.isNativeMixamo && !!this.aimLine;
           if (this.aimCueMesh) this.aimCueMesh.visible = !rigCue;
           poseChampionAvatar(localRig, {
+            matchCarry: true,
             mode: 'aim',
             walkSpeed: 0,
             time,
@@ -1447,9 +1536,11 @@ export class BilliardsScene {
             this.leaveStance(localRig, safe, localWalkPos.yaw, dt,false,!opts.localApproaching && localWalkPos.speed<=.08);
           }
           poseChampionAvatar(localRig, {
+            matchCarry: true,
             lookYaw: localWalkPos.lookYaw,
             lookPitch: localWalkPos.pitch,
             syncedIdleAge: age(opts.localIdleSinceMs),
+            onIdleSound: opts.onIdleSound,
             idleClock: localAim.isAiming || opts.localApproaching ? undefined : idleClock,
             mode: isSeated ? 'sit' : localWalkPos.speed > 0.08 ? 'walk' : 'idle',
             walkSpeed: isSeated ? 0 : localWalkPos.speed,
@@ -1458,7 +1549,8 @@ export class BilliardsScene {
             pullback: 0,
             strikeThrust: 0,
             elevationDeg: 5,
-            showCue: !isLocalSpectator && !isSeated,
+            wardrobe: isLocalSpectator && this.localSpectatorShowCue && !isSeated,
+            showCue: !isSeated && (!isLocalSpectator || this.localSpectatorShowCue),
             emote: isSeated ? null : localEmote,
           });
         }
@@ -1485,8 +1577,10 @@ export class BilliardsScene {
       this.leaveStance(rig, safe, yaw, dt, true,pose?.mode==='idle');
       const spd = pose?.mode === 'walk' ? (pose.speed ?? 1.6) : 0;
       poseChampionAvatar(rig, {
+        matchCarry: true,
         lookYaw:pose?.lookYaw ?? yaw,
         lookPitch:pose?.pitch,
+        onIdleSound: opts.onIdleSound,
         idleClock:pose?.mode === 'idle' ? idleClock : undefined,
         syncedIdleAge:age(pose?.idleSinceMs),
         mode: isSit ? 'sit' : spd > 0.08 ? 'walk' : 'idle',
@@ -1496,7 +1590,8 @@ export class BilliardsScene {
         pullback: 0,
         strikeThrust: 0,
         elevationDeg: 5,
-        showCue: false,
+        wardrobe: !isSit && entry.showCue,
+        showCue: !isSit && entry.showCue,
         emote: isSit ? null : (opts.spectatorEmotes?.get(specId) ?? null),
       });
       specIdx += 1;
@@ -1521,9 +1616,11 @@ export class BilliardsScene {
           this.leaveStance(oppRig, safe, opponentState.yaw, dt,false,opponentState.mode==='idle');
         }
         poseChampionAvatar(oppRig, {
+          matchCarry: true,
           lookYaw: focusedPose?.lookYaw ?? focusedPose?.yaw ?? opponentState.yaw,
           lookPitch: focusedPose?.pitch,
           syncedIdleAge: age(focusedPose?.idleSinceMs),
+          onIdleSound: opts.onIdleSound,
           idleClock: opponentState.approaching ? undefined : idleClock,
           mode: opponentState.mode,
           worldCue: isOppSit ? null : opponentState.worldCue,
@@ -1543,9 +1640,19 @@ export class BilliardsScene {
     const names = opts.playerNames ?? [];
     const rps = opts.playerRankPoints ?? [];
     const admins = opts.playerIsAdmins ?? [];
+    const coadmins = opts.playerIsCoAdmins ?? [];
+    const verifieds = opts.playerIsVerified ?? [];
     for (let i = 0; i < this.matchRigs.length; i++) {
       const rig = this.matchRigs[i];
-      this.syncRigNameplate(rig, names[i], rig.root.visible, rps[i], Boolean(admins[i]));
+      this.syncRigNameplate(
+        rig,
+        names[i],
+        rig.root.visible,
+        rps[i],
+        Boolean(admins[i]),
+        Boolean(coadmins[i]),
+        Boolean(verifieds[i])
+      );
     }
     if (this.localSpectatorRig) {
       this.syncRigNameplate(
@@ -1553,7 +1660,9 @@ export class BilliardsScene {
         opts.localSpectatorName,
         this.localSpectatorRig.root.visible,
         opts.localSpectatorRankPoints,
-        Boolean(opts.localSpectatorIsAdmin)
+        Boolean(opts.localSpectatorIsAdmin),
+        Boolean(opts.localSpectatorIsCoAdmin),
+        Boolean(opts.localSpectatorIsVerified)
       );
     }
     for (const entry of this.remoteSpectatorRigs.values()) {
@@ -1883,8 +1992,129 @@ export class BilliardsScene {
 
   private effectivePixelRatio(): number {
     const rawDpr = window.devicePixelRatio || 1;
-    const floorDpr = rawDpr >= 1.5 ? 1.25 : 1.0;
-    return Math.max(floorDpr, this.baseDpr * this.qualityScale);
+    const floorDpr = this.gfx.preset === 'auto' ? .5
+      : !this.gfx.antialias ? .55 : rawDpr >= 1.5 ? 1.25 : .8;
+    const appliedFloor = Math.min(this.baseDpr, floorDpr);
+    const target = Math.max(appliedFloor, this.baseDpr * this.qualityScale);
+    if (this.gfx.preset !== 'auto') return target;
+    const pixels = Math.max(1, this.lastViewportW * this.lastViewportH);
+    const budget = this.gfx.bloom ? 2304000 : this.gfx.shadows ? 1600000 : 921600;
+    return Math.min(target, Math.sqrt(budget / pixels));
+  }
+
+  private applyRendererQuality() {
+    const rawDpr = window.devicePixelRatio || 1;
+    this.baseDpr = graphicsPixelRatio(this.gfx, rawDpr);
+    this.renderer.setPixelRatio(this.effectivePixelRatio());
+    if (this.lastViewportW > 0 && this.lastViewportH > 0) {
+      this.renderer.setSize(this.lastViewportW, this.lastViewportH, false);
+    }
+    this.renderer.shadowMap.needsUpdate = true;
+  }
+
+  private configureTableLighting() {
+    const { shadows, bloom, preset, neon, antialias } = this.gfx;
+    const ultra = preset === 'ultra';
+    const detailed = bloom || preset === 'high' || ultra;
+    const L = this.activeMapDef.lighting;
+    this.renderer.toneMappingExposure = L.exposure * .9;
+    this.hemiLight.intensity = L.hemiIntensity * .82;
+    this.fill1Light.intensity = L.fill1Intensity * .84;
+    this.fill2Light.intensity = L.fill2Intensity * .83;
+    this.spotLights.forEach((spot, i) => {
+      spot.intensity = L.spotIntensity * .94;
+      spot.angle = .87;
+      spot.penumbra = .48;
+      spot.castShadow = shadows && (i === 0 || ultra);
+      const size = ultra ? 2048 : detailed ? 1024 : 512;
+      const shadow = spot.shadow;
+      if (shadow.map && (!spot.castShadow || shadow.mapSize.x !== size)) {
+        shadow.map.dispose();
+        shadow.map = null;
+      }
+      shadow.mapSize.set(size, size);
+      shadow.camera.near = .35;
+      shadow.normalBias = .00065;
+      shadow.bias = -.00016;
+      shadow.radius = ultra ? 3.2 : detailed ? 1.8 : 1.05;
+    });
+    this.renderer.shadowMap.needsUpdate = true;
+    if (this.assets) {
+      for (const mat of this.assets.ballMaterials.values()) {
+        const ball = mat as THREE.MeshPhysicalMaterial;
+        ball.envMap = this.scene.environment;
+        ball.envMapIntensity = detailed ? 1.28 : 1.05;
+        ball.reflectivity = .53;
+        ball.roughness = detailed ? .155 : .2;
+        ball.clearcoat = detailed ? .94 : .65;
+        ball.clearcoatRoughness = ultra ? .058 : .093;
+      }
+      for (const table of [this.assets.poolTable, this.assets.caromTable]) {
+        const inlay = table.getObjectByName('rail-inlay') as THREE.Mesh | undefined;
+        if (inlay?.material instanceof THREE.MeshStandardMaterial) {
+          inlay.material.emissive.set(neon ? '#45dfff' : '#000000');
+          inlay.material.emissiveIntensity = neon ? 4.4 : 0;
+        }
+      }
+    }
+    this.bloom?.dispose();
+    this.bloom = TableBloom.create(this.renderer, ultra, antialias, bloom);
+  }
+
+  // A single tapered caster follows the visible cue, including remote shots.
+  // Translucent particles and ribbons must never cast shadows on the cloth.
+  private updateCueShadow() {
+    const caster = this.cueShadow;
+    let source: THREE.Object3D | undefined;
+    if (this.gfx.shadows) {
+      if (this.aimLine && this.aimCueGroup.visible) source = this.aimCueGroup;
+      else {
+        const rigs = this.matchRigs.length ? this.matchRigs : [this.p1Rig, this.p2Rig];
+        for (const rig of rigs) {
+          if (!rig?.root.visible || !rig.cueAnchor.visible) continue;
+          rig.cueAnchor.updateWorldMatrix(true, false);
+          const m = rig.cueAnchor.matrixWorld.elements;
+          if (Math.abs(m[13] - .85) < .24 && Math.abs(m[12]) < 1.8 && Math.abs(m[14]) < 1.1) {
+            source = rig.cueAnchor;
+            break;
+          }
+        }
+      }
+    }
+    if (source) {
+      source.updateWorldMatrix(true, false);
+      if (!caster.visible || !caster.matrix.equals(source.matrixWorld)) {
+        caster.matrix.copy(source.matrixWorld);
+        caster.matrixWorldNeedsUpdate = true;
+        this.renderer.shadowMap.needsUpdate = true;
+      }
+    } else if (caster.visible) this.renderer.shadowMap.needsUpdate = true;
+    caster.visible = !!source;
+  }
+
+  private applyGraphicsSettings(next: GraphicsSettings) {
+    const shadowsChanged = this.gfx.shadows !== next.shadows;
+    this.gfx = next;
+    this.renderer.shadowMap.enabled = next.shadows;
+    this.configureTableLighting();
+    if (shadowsChanged) {
+      // Three.js bakes shadow sampling into each material's shader program,
+      // so existing materials must recompile when shadows are toggled live.
+      this.scene.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        const mats = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
+        for (const mat of mats) mat.needsUpdate = true;
+      });
+    }
+    this.qualityScale = 1.0;
+    if (!next.particles) {
+      for (const p of this.particles) {
+        this.scene.remove(p.mesh);
+        (p.mesh.material as THREE.Material).dispose();
+      }
+      this.particles = [];
+    }
+    this.applyRendererQuality();
   }
 
   resize() {
@@ -1895,17 +2125,14 @@ export class BilliardsScene {
     this.lastViewportW = w;
     this.lastViewportH = h;
 
-    const rawDpr = window.devicePixelRatio || 1;
-    const maxDpr = w > 1280 ? 1.5 : 1.75;
-    this.baseDpr = Math.min(rawDpr, maxDpr);
-    this.renderer.setPixelRatio(this.effectivePixelRatio());
+    this.applyRendererQuality();
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
     this.renderer.shadowMap.needsUpdate = true;
   }
 
-  recordFrameDelta(rawDtSec: number) {
+  recordFrameDelta(rawDtSec: number, playing = true) {
     if (rawDtSec <= 0 || rawDtSec > 0.25) return;
     this.qualityCooldownSec = Math.max(0, this.qualityCooldownSec - rawDtSec);
     this.frameDtAccum += rawDtSec;
@@ -1917,11 +2144,19 @@ export class BilliardsScene {
     this.frameDtAccum = 0;
     this.frameSampleCount = 0;
 
-    if (this.qualityCooldownSec > 0) return;
+    if (!this.gfx.adaptiveQuality || this.qualityCooldownSec > 0) return;
 
+    const next = this.autoGraphics.sample(this.gfx, this.rollingFps, avgDt * 36, playing);
+    if (next) {
+      this.qualityScale = 1;
+      this.qualityCooldownSec = 3;
+      this.applyGraphicsSettings(next);
+      return;
+    }
     // Mobile browsers often lock refresh rate at 30 FPS; only scale down if genuinely dropping below ~24 FPS.
-    if (avgDt > 1 / 24 && this.qualityScale > 0.8) {
-      this.qualityScale = Math.max(0.8, Number((this.qualityScale - 0.1).toFixed(2)));
+    const minScale = !this.gfx.antialias ? 0.65 : 0.8;
+    if (avgDt > 1 / 24 && this.qualityScale > minScale) {
+      this.qualityScale = Math.max(minScale, Number((this.qualityScale - 0.1).toFixed(2)));
       this.renderer.setPixelRatio(this.effectivePixelRatio());
       if (this.lastViewportW > 0 && this.lastViewportH > 0) {
         this.renderer.setSize(this.lastViewportW, this.lastViewportH, false);
@@ -1946,17 +2181,37 @@ export class BilliardsScene {
   }
 
   render() {
+    this.activeMapGroup?.userData.animate?.(performance.now() / 1000);
     const parent = this.renderer.domElement.parentElement;
     if (parent && (parent.clientWidth !== this.lastViewportW || parent.clientHeight !== this.lastViewportH)) {
       this.resize();
     }
-    this.renderer.render(this.scene, this.camera);
+    this.updateCueShadow();
+    if (this.bloom) this.bloom.render(this.renderer, this.scene, this.camera);
+    else this.renderer.render(this.scene, this.camera);
   }
 
   dispose() {
+    this.unsubscribeGfx?.();
     this.resizeObserver?.disconnect();
     window.visualViewport?.removeEventListener('resize', this.onViewportChange);
     window.removeEventListener('orientationchange', this.onOrientationChange);
+    this.bloom?.dispose();
+    this.cueShadow.geometry.dispose();
+    this.cueShadow.material.dispose();
+    this.contacts.geometry.dispose();
+    this.contacts.material.dispose();
+    this.contacts.dispose();
+    this.spotLights.forEach(light => light.dispose());
+    for (const grp of this.mapGroupCache.values()) {
+      this.scene.remove(grp);
+      disposeObject3D(grp);
+    }
+    this.mapGroupCache.clear();
+    for (const rt of this.mapEnvCache.values()) {
+      rt.dispose();
+    }
+    this.mapEnvCache.clear();
     this.renderer.dispose();
   }
 }

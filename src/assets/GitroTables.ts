@@ -56,7 +56,7 @@ class Parts {
     for (const [mat, list] of this.batches) {
       const mesh = new T.Mesh(list.length === 1 ? list[0] : mergeGeometries(list), mat);
       mesh.name = mat.name;
-      mesh.receiveShadow = mat.name === 'cloth' || mat.name === 'cushions';
+      mesh.receiveShadow = ['cloth', 'cushions', 'rails'].includes(mat.name);
       root.add(mesh);
     }
   }
@@ -348,7 +348,9 @@ function chassis(
     );
   };
   // Recessed seams and a projecting metal reveal, flush with the rail footprint.
-  band(metal, 0.002, y - 0.014, 0.006);
+  // An independent inlay leaves the rest of the metal trim unlit.
+  const inlay = finish('rail-inlay', '#afb7bd', .23, .77);
+  band(inlay, 0.002, y - 0.014, 0.006);
   band(dark, 0.009, y - 0.02, 0.012);
   band(body, 0.014, y - 0.032, 0.161, 0.026);
   band(metal, 0.015, y - 0.188, 0.006);
@@ -642,18 +644,20 @@ export function buildGitroTable(s: TableSpec, initialClothId: ClothId = DEFAULT_
   body.bumpScale = 0.00028;
   const rail = body.clone();
   rail.name = 'rails';
-  rail.roughness = 0.32;
+  rail.roughness = 0.235;
+  rail.envMapIntensity = 1.18;
+  rail.bumpScale = .00016;
   const metal = finish('trim', '#afb7bd', 0.28, 0.77);
   const pearl = finish('mother-of-pearl', '#fff3d4', 0.2, 0.22);
   const dark = finish('recesses', '#101419', 0.5, 0.22);
   const rubber = finish('rubber', '#151315', 0.88);
   const leather = finish('leather', '#18161a', 0.59);
   leather.side = T.DoubleSide;
-  const felt = finish('cloth', '#12639b', 0.96);
+  const felt = finish('cloth', '#12639b', 0.89);
   felt.map = surface('cloth');
   felt.bumpMap = felt.map;
   felt.bumpScale = 0.00018;
-  felt.envMapIntensity = 0.28;
+  felt.envMapIntensity = 0.36;
   const cushions = felt.clone();
   cushions.name = 'cushions';
   cushions.side = T.DoubleSide;

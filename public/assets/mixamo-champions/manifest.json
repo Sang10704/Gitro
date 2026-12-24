@@ -1,13 +1,9 @@
 {
   "champions": {
-    "braum": "./assets/mixamo-champions/braum.fbx",
-    "ekko": "./assets/mixamo-champions/ekko.fbx",
-    "masteryi": "./assets/mixamo-champions/masteryi.fbx",
-    "nasus": "./assets/mixamo-champions/nasus.fbx",
-    "spiderman": "./assets/mixamo-champions/spiderman.glb",
-    "banhkha": "./assets/mixamo-champions/banhkha.glb?v=3",
+    "male": "./assets/mixamo-champions/base_male.glb",
+    "female": "./assets/mixamo-champions/base_female.glb",
     "gentleman": "./assets/mixamo-champions/gentleman.glb?v=3",
-    "naruto": "./assets/mixamo-champions/naruto.glb"
+    "banhkha": "./assets/mixamo-champions/banhkha.glb?v=3"
   },
   "anims": {
     "idle": "./assets/mixamo-anims/idle.fbx",

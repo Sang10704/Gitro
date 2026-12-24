@@ -53,8 +53,8 @@ function match(gameMode, count) {
   const spec = createTableSpec(gameMode);
   const balls = createInitialBalls(gameMode, spec);
   const state = createInitialMatchState({
-    gameMode, matchMode: 'online', p1Champion: 'braum', p2Champion: 'ekko', targetScore: 12,
-    seats: Array.from({ length: count }, (_, i) => ({ name: String(i), champion: 'braum' })),
+    gameMode, matchMode: 'online', p1Champion: 'male', p2Champion: 'female', targetScore: 12,
+    seats: Array.from({ length: count }, (_, i) => ({ name: String(i), champion: 'male' })),
   });
   function shoot(firstHitBallId, pottedBallIds = [], hitOrder = []) {
     const before = cloneBalls(balls);
@@ -118,12 +118,12 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
   const state = createInitialMatchState({
     gameMode: mode,
     matchMode: 'online',
-    p1Champion: 'braum',
-    p2Champion: 'ekko',
+    p1Champion: 'male',
+    p2Champion: 'female',
     targetScore: 12,
     seats: [
-      { name: 'P1', champion: 'braum', ready: true },
-      { name: 'P2', champion: 'ekko', ready: true },
+      { name: 'P1', champion: 'male', ready: true },
+      { name: 'P2', champion: 'female', ready: true },
     ],
   });
   const cue = balls.find(b => b.id === 0);
@@ -202,7 +202,7 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
     code: 'TEST01',
     hostClientId: 'h1',
     hostName: 'Host',
-    hostChampion: 'braum',
+    hostChampion: 'male',
     hostCue: 'bamboo',
     gameMode: 'carom3c',
     maxPlayers: 2,
@@ -219,7 +219,7 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
     'h1',
     JSON.stringify({
       type: 'start_match',
-      config: { gameMode: 'carom3c', matchMode: 'online', p1Champion: 'braum', p2Champion: 'gentleman', targetScore: 12 },
+      config: { gameMode: 'carom3c', matchMode: 'online', p1Champion: 'male', p2Champion: 'gentleman', targetScore: 12 },
       balls: initBalls,
     }),
     peers
@@ -377,13 +377,13 @@ for (const mode of ['pool8', 'pool9', 'carom3c']) {
       goldpearl: { basePrice: 999, discountPct: 50 },
       mastercrimson: { basePrice: 2000, discountPct: 0 },
     },
-    champions: { naruto: { basePrice: 1000, discountPct: 25 } },
+    champions: { banhkha: { basePrice: 1000, discountPct: 25 } },
   });
   assert.equal(customCatalog.cues.pvc.finalPrice, 240);
   assert.equal(customCatalog.cues.silverbolt.finalPrice, 0);
   assert.equal(customCatalog.cues.goldpearl.finalPrice, 0, 'Rank reward cue price must remain 0');
   assert.equal(customCatalog.cues.mastercrimson.finalPrice, 0);
-  assert.equal(customCatalog.champions.naruto.finalPrice, 750);
+  assert.equal(customCatalog.champions.banhkha.finalPrice, 750);
   assert.equal(getCueRankRequirement('silverbolt')?.minRankPoints, 100);
   assert.equal(getCueRankRequirement('goldpearl')?.minRankPoints, 250);
   assert.equal(getCueRankRequirement('platcrystal')?.minRankPoints, 450);
@@ -799,8 +799,8 @@ assert.equal(isAdminAccount('Người Chơi Thường', 'player01'), false);
     gameMode: 'pool8',
     matchMode: 'online',
     isRanked: true,
-    p1Champion: 'braum',
-    p2Champion: 'ekko',
+    p1Champion: 'male',
+    p2Champion: 'female',
     p1Name: 'A',
     p2Name: 'B',
     assistLevel: 'short',
@@ -918,8 +918,8 @@ assert.equal(isAdminAccount('Người Chơi Thường', 'player01'), false);
     path.join(tmpDir, 'users.json'),
     JSON.stringify({
       users: [
-        { id: 'u_qa_a', username: 'qa_a', displayName: 'QA A', authProvider: 'local', coins: 100, rankPoints: 0, matchesPlayed: 0, wins: 0, highRun: 0, unlockedChampions: ['braum', 'ekko'] },
-        { id: 'u_qa_b', username: 'qa_b', displayName: 'QA B', authProvider: 'local', coins: 100, rankPoints: 0, matchesPlayed: 0, wins: 0, highRun: 0, unlockedChampions: ['braum', 'ekko'] },
+        { id: 'u_qa_a', username: 'qa_a', displayName: 'QA A', authProvider: 'local', coins: 100, rankPoints: 0, matchesPlayed: 0, wins: 0, highRun: 0, unlockedChampions: ['male', 'female'] },
+        { id: 'u_qa_b', username: 'qa_b', displayName: 'QA B', authProvider: 'local', coins: 100, rankPoints: 0, matchesPlayed: 0, wins: 0, highRun: 0, unlockedChampions: ['male', 'female'] },
       ],
     }),
     'utf8'

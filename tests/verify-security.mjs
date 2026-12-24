@@ -281,8 +281,8 @@ async function runHttpSecuritySuite() {
       (m) => m.type === 'table_state' && m.seats?.[0]?.ready && m.seats?.[1]?.ready,
       3000
     );
-    rHost.ws.send(JSON.stringify({ type: 'guest_pick', champion: 'braum', ready: true }));
-    rGuest.ws.send(JSON.stringify({ type: 'guest_pick', champion: 'braum', ready: true }));
+    rHost.ws.send(JSON.stringify({ type: 'guest_pick', champion: 'male', ready: true }));
+    rGuest.ws.send(JSON.stringify({ type: 'guest_pick', champion: 'male', ready: true }));
     await bothReady;
 
     const baseBalls = Array.from({ length: 16 }, (_, idx) => ({
@@ -300,8 +300,8 @@ async function runHttpSecuritySuite() {
         config: {
           gameMode: 'pool8',
           matchMode: 'online',
-          p1Champion: 'braum',
-          p2Champion: 'braum',
+          p1Champion: 'male',
+          p2Champion: 'male',
           p1Name: 'rb0_clone1',
           p2Name: 'rk0_external',
           assistLevel: 'short',
@@ -334,8 +334,8 @@ async function runHttpSecuritySuite() {
           gameOver: true,
           winnerIndex: 0,
           players: [
-            { index: 0, name: 'rb0_clone1', champion: 'braum', score: 8, highRun: 99, fouls: 0 },
-            { index: 1, name: 'rk0_external', champion: 'braum', score: 0, highRun: 0, fouls: 0 },
+            { index: 0, name: 'rb0_clone1', champion: 'male', score: 8, highRun: 99, fouls: 0 },
+            { index: 1, name: 'rk0_external', champion: 'male', score: 0, highRun: 0, fouls: 0 },
           ],
         },
       })
@@ -379,8 +379,8 @@ async function runHttpSecuritySuite() {
           gameOver: true,
           winnerIndex: 0,
           players: [
-            { index: 0, name: 'rb0_clone1', champion: 'braum', score: 1, highRun: 1, fouls: 0 },
-            { index: 1, name: 'rk0_external', champion: 'braum', score: 0, highRun: 0, fouls: 0 },
+            { index: 0, name: 'rb0_clone1', champion: 'male', score: 1, highRun: 1, fouls: 0 },
+            { index: 1, name: 'rk0_external', champion: 'male', score: 0, highRun: 0, fouls: 0 },
           ],
         },
       })
@@ -402,7 +402,7 @@ async function runHttpSecuritySuite() {
       username: 'sang_107',
       displayName: 'Cần Thơ',
       password: 'adminPassword107',
-      selectedChampion: 'spiderman',
+      selectedChampion: 'gentleman',
     });
     assert.equal(adminReg.res.status, 200);
     const adminToken = adminReg.json.sessionToken;
@@ -524,7 +524,7 @@ async function runFeederUnitChecks() {
       passwordHash: 'x',
       email: '',
       displayName: 'Target',
-      selectedChampion: 'braum',
+      selectedChampion: 'male',
       authProvider: 'local',
       matchesPlayed: 10,
       wins: 10,
@@ -533,7 +533,7 @@ async function runFeederUnitChecks() {
       rankPoints: 100,
       rankWins: 10,
       rankLosses: 0,
-      unlockedChampions: ['braum', 'ekko'],
+      unlockedChampions: ['male', 'female'],
       lastNetTag: 'n_target',
       lastRankedAt: now - 60_000,
       createdAt: now - 72 * 3600_000,
@@ -545,7 +545,7 @@ async function runFeederUnitChecks() {
       passwordHash: 'x',
       email: '',
       displayName: 'Ip2Winner',
-      selectedChampion: 'braum',
+      selectedChampion: 'male',
       authProvider: 'local',
       matchesPlayed: 10,
       wins: 5,
@@ -554,7 +554,7 @@ async function runFeederUnitChecks() {
       rankPoints: 100,
       rankWins: 5,
       rankLosses: 5,
-      unlockedChampions: ['braum', 'ekko'],
+      unlockedChampions: ['male', 'female'],
       lastNetTag: 'n_shared_ip',
       lastRankedAt: now - 60_000,
       createdAt: now - 72 * 3600_000,
@@ -566,7 +566,7 @@ async function runFeederUnitChecks() {
       passwordHash: 'x',
       email: '',
       displayName: 'LShared',
-      selectedChampion: 'braum',
+      selectedChampion: 'male',
       authProvider: 'local',
       matchesPlayed: 10,
       wins: 5,
@@ -575,7 +575,7 @@ async function runFeederUnitChecks() {
       rankPoints: 100,
       rankWins: 5,
       rankLosses: 5,
-      unlockedChampions: ['braum', 'ekko'],
+      unlockedChampions: ['male', 'female'],
       lastNetTag: 'n_shared_ip',
       lastRankedAt: now - 60_000,
       createdAt: now - 72 * 3600_000,
@@ -587,7 +587,7 @@ async function runFeederUnitChecks() {
       passwordHash: 'x',
       email: '',
       displayName: `Bot ${id}`,
-      selectedChampion: 'braum',
+      selectedChampion: 'male',
       authProvider: 'local',
       matchesPlayed: 0,
       wins: 0,
@@ -596,7 +596,7 @@ async function runFeederUnitChecks() {
       rankPoints: 0,
       rankWins: 0,
       rankLosses: 0,
-      unlockedChampions: ['braum', 'ekko'],
+      unlockedChampions: ['male', 'female'],
       lastNetTag: `n_${id}`,
       createdAt: now - 60_000,
       updatedAt: now,

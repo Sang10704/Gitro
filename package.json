@@ -10,9 +10,7 @@
     "test": "node tests/verify-realtime.mjs",
     "preview": "vite preview",
     "start": "node server/index.mjs",
-    "deploy": "npm run build && wrangler deploy",
-    "sync-mixamo": "node scripts/sync-mixamo.mjs",
-    "export-mixamo-meshes": "node scripts/export-mixamo-meshes.mjs"
+    "deploy": "npm run build && wrangler deploy"
   },
   "dependencies": {
     "@fontsource-variable/noto-sans": "^5.3.1",

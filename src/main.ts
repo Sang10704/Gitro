@@ -359,7 +359,7 @@ class BilliardsGameApp {
 
     const sessionInitPromise = this.profileMgr.initSession();
 
-    let initialChamp: ChampionId = this.profileMgr.getProfile().selectedChampion || 'braum';
+    let initialChamp: ChampionId = this.profileMgr.getProfile().selectedChampion || 'male';
     try {
       const saved = localStorage.getItem('bida3d_champ') as ChampionId | null;
       if (saved && saved in CHAMPIONS) initialChamp = saved;
@@ -985,8 +985,8 @@ class BilliardsGameApp {
     // Optional visual verification hook (?showcase=1 or programmatic debug)
     const params = new URLSearchParams(window.location.search);
     if (params.get('showcase') === '1') {
-      const champ = (params.get('champ') || 'braum') as ChampionId;
-      const validChamp = champ in CHAMPIONS ? champ : 'braum';
+      const champ = (params.get('champ') || 'male') as ChampionId;
+      const validChamp = champ in CHAMPIONS ? champ : 'male';
       const isFourPlayers = params.get('players') === '4';
       await this.startMatchFromConfig({
         ...this.menu.config,
@@ -997,9 +997,9 @@ class BilliardsGameApp {
         seats: isFourPlayers
           ? [
               { name: 'Cần Thơ', champion: validChamp, ready: true, rankPoints: 2100 },
-              { name: 'Nguyễn Trần Hoàng Bảo Khang 2026', champion: 'ekko', ready: true, rankPoints: 1850 },
-              { name: 'Taonemay_SieuDaiTenKhoDoc', champion: 'masteryi', ready: true, rankPoints: 1620 },
-              { name: 'ajmanas', champion: 'nasus', ready: true, rankPoints: 1450 },
+              { name: 'Nguyễn Trần Hoàng Bảo Khang 2026', champion: 'female', ready: true, rankPoints: 1850 },
+              { name: 'Taonemay_SieuDaiTenKhoDoc', champion: 'gentleman', ready: true, rankPoints: 1620 },
+              { name: 'ajmanas', champion: 'banhkha', ready: true, rankPoints: 1450 },
             ]
           : undefined,
       });
@@ -4279,7 +4279,7 @@ class BilliardsGameApp {
         this.localPlayerIndex >= 0
           ? this.matchState.players[this.localPlayerIndex]?.champion ?? this.menu.profile.champion
           : this.menu.profile.champion;
-      const localChamp = CHAMPIONS[localChampId] ?? CHAMPIONS.braum;
+      const localChamp = CHAMPIONS[localChampId] ?? CHAMPIONS.male;
       const localBackswingOrThrust = localCueAnimating && !this.strikeAnim!.applied;
       const localFollowOrSim =
         this.matchState.phase === 'simulating' ||

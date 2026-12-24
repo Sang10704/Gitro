@@ -13,17 +13,13 @@ export interface RankTierDef {
   glow: string;
 }
 
-export const FREE_CHAMPIONS: readonly ChampionId[] = ['braum', 'ekko', 'gentleman'];
+export const FREE_CHAMPIONS: readonly ChampionId[] = ['male', 'female', 'gentleman'];
 
 export const CHAMPION_SALE_DISCOUNT_PCT = 0;
 
 export const CHAMPION_ORIGINAL_PRICES: Record<ChampionId, number> = {
-  braum: 0,
-  ekko: 0,
-  nasus: 300,
-  masteryi: 500,
-  naruto: 800,
-  spiderman: 1000,
+  male: 0,
+  female: 0,
   gentleman: 0,
   banhkha: 1599,
 };

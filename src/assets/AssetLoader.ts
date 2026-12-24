@@ -68,62 +68,6 @@ export interface LoadedGameAssets {
   envTexture: THREE.Texture;
 }
 
-/**
- * Strips the Poro pet mesh/material group (`Material #37` / `Braum_Base_Poro_TX_CM`)
- * from Braum's mesh so only Braum himself remains.
- */
-function stripBraumPoro(obj: THREE.Object3D) {
-  obj.traverse((ch) => {
-    if (!(ch instanceof THREE.Mesh)) return;
-    const srcGeo = ch.geometry as THREE.BufferGeometry;
-    const mats = Array.isArray(ch.material) ? ch.material : [ch.material];
-    const groups = srcGeo.groups as Array<{ start: number; count: number; materialIndex?: number }>;
-    if (!groups || groups.length <= 1) return;
-
-    const isPoroMat = (m: THREE.Material | undefined): boolean => {
-      if (!m) return false;
-      const name = (m.name || '').toLowerCase();
-      if (name.includes('poro') || name.includes('37')) return true;
-      if ('map' in m && m.map instanceof THREE.Texture) {
-        const img = m.map.image as { src?: string } | undefined;
-        if (img?.src && img.src.toLowerCase().includes('poro')) return true;
-      }
-      return false;
-    };
-
-    const nonIdx = srcGeo.index ? srcGeo.toNonIndexed() : srcGeo;
-    const nonIdxGroups = nonIdx.groups as Array<{ start: number; count: number; materialIndex?: number }>;
-    const keepGroups = nonIdxGroups.filter((g) => !isPoroMat(mats[g.materialIndex ?? 0]));
-    if (keepGroups.length === 0 || keepGroups.length === nonIdxGroups.length) return;
-
-    const keepCount = keepGroups.reduce((sum: number, g) => sum + g.count, 0);
-    const nextGeo = new THREE.BufferGeometry();
-
-    for (const [attrName, attr] of Object.entries(nonIdx.attributes)) {
-      if (!(attr instanceof THREE.BufferAttribute)) continue;
-      const itemSize = attr.itemSize;
-      const SrcArray = attr.array.constructor as new (len: number) => THREE.TypedArray;
-      const dst = new SrcArray(keepCount * itemSize);
-      let writeOffset = 0;
-      for (const g of keepGroups) {
-        const start = g.start * itemSize;
-        const end = (g.start + g.count) * itemSize;
-        const slice = (attr.array as Float32Array).subarray(start, end);
-        (dst as Float32Array).set(slice, writeOffset);
-        writeOffset += slice.length;
-      }
-      nextGeo.setAttribute(attrName, new THREE.BufferAttribute(dst, itemSize, attr.normalized));
-    }
-
-    nextGeo.computeBoundingBox();
-    nextGeo.computeBoundingSphere();
-    ch.geometry = nextGeo;
-
-    const firstKeptMatIdx = keepGroups[0].materialIndex ?? 0;
-    ch.material = mats[firstKeptMatIdx] || mats[0];
-  });
-}
-
 function enhanceTextures(obj: THREE.Object3D, maxAnisotropy = 4, forceOpaque = false) {
   obj.traverse((ch) => {
     if (!(ch instanceof THREE.Mesh)) return;
@@ -403,7 +347,7 @@ export class AssetLoader {
   async loadAll(
     renderer: THREE.WebGLRenderer,
     onProgress?: (pct: number, label: string) => void,
-    initialChampion: ChampionId = 'ekko'
+    initialChampion: ChampionId = 'male'
   ): Promise<LoadedGameAssets> {
     const step = (pct: number, label: string) => onProgress?.(pct, label);
 
@@ -448,8 +392,8 @@ export class AssetLoader {
       envTexture,
     };
 
-    const startId: ChampionId = initialChampion in CHAMPIONS ? initialChampion : 'ekko';
-    const partnerId: ChampionId = startId === 'braum' ? 'ekko' : 'braum';
+    const startId: ChampionId = initialChampion in CHAMPIONS ? initialChampion : 'male';
+    const partnerId: ChampionId = startId === 'male' ? 'female' : 'male';
     await Promise.all([
       this.ensureChampionLoaded(startId, assets),
       this.ensureChampionLoaded(partnerId, assets),
@@ -473,43 +417,6 @@ export class AssetLoader {
       if (customMixamoUrl) {
         try {
           const raw = await this.loadMixamoModel(customMixamoUrl);
-          if (id === 'braum') {
-            stripBraumPoro(raw);
-          }
-          // Auto-apply Riot diffuse texture if FBX/GLB from Mixamo arrived untextured
-          let hasDiffuseMap = false;
-          raw.traverse((ch) => {
-            if (!(ch instanceof THREE.Mesh)) return;
-            const mats = Array.isArray(ch.material) ? ch.material : [ch.material];
-            if (mats.some((m) => m && 'map' in m && Boolean((m as THREE.MeshStandardMaterial).map))) {
-              hasDiffuseMap = true;
-            }
-          });
-          if (!hasDiffuseMap) {
-            const fallbackTexMap: Partial<Record<ChampionId, string>> = {
-              braum: './assets/champions/Braum/Braum_Base_TX_CM.png',
-              ekko: './assets/champions/Ekko/Ekko_Base_TX_CM.png',
-              masteryi: './assets/champions/Master Yi/MasterYi_2013_TX_CM.png',
-              nasus: './assets/champions/Nasus/Nasus.png',
-            };
-            const texUrl = fallbackTexMap[id];
-            if (texUrl) {
-              try {
-                const tex = await this.loadTex(texUrl, true);
-                raw.traverse((ch) => {
-                  if (!(ch instanceof THREE.Mesh)) return;
-                  ch.material = new THREE.MeshStandardMaterial({
-                    map: tex,
-                    roughness: 0.72,
-                    metalness: 0.08,
-                    side: THREE.DoubleSide,
-                  });
-                });
-              } catch {
-                // Keep Mixamo default material if texture fallback fails
-              }
-            }
-          }
           enhanceTextures(raw, 4, true);
           const wrapper = this.normalizeCharacterWrapper(raw, info.heightMeters, Math.PI, true);
           wrapper.userData.tposeClip = raw.animations?.[0] || null;
@@ -523,9 +430,6 @@ export class AssetLoader {
       }
 
       const raw = await this.loadMixamoModel(info.modelPath);
-      if (id === 'braum') {
-        stripBraumPoro(raw);
-      }
       enhanceTextures(raw, 4, true);
       const wrapper = this.normalizeCharacterWrapper(raw, info.heightMeters, Math.PI, true);
       wrapper.userData.tposeClip = raw.animations?.[0] || null;

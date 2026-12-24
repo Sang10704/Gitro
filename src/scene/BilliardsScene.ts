@@ -96,8 +96,8 @@ export class BilliardsScene {
   // Player & Opponent LoL Champion Avatars
   private p1Rig: ChampionRig | null = null;
   private p2Rig: ChampionRig | null = null;
-  private p1Id: ChampionId = 'ekko';
-  private p2Id: ChampionId = 'braum';
+  private p1Id: ChampionId = 'male';
+  private p2Id: ChampionId = 'female';
 
   // Table lamp prop & dynamic map environments
   private overheadLampGroup = new THREE.Group();
@@ -356,7 +356,7 @@ export class BilliardsScene {
 
   async init(
     onProgress?: (pct: number, label: string) => void,
-    initialChampion: ChampionId = 'ekko'
+    initialChampion: ChampionId = 'male'
   ): Promise<LoadedGameAssets> {
     this.assets = await this.loader.loadAll(this.renderer, onProgress, initialChampion);
     this.scene.environment = this.assets.envTexture;
@@ -373,7 +373,7 @@ export class BilliardsScene {
     this.aimCueGroup.add(this.aimTipGlow);
 
     this.setTableMode('pool8');
-    const partnerChamp: ChampionId = initialChampion === 'braum' ? 'ekko' : 'braum';
+    const partnerChamp: ChampionId = initialChampion === 'male' ? 'female' : 'male';
     this.setChampions(initialChampion, partnerChamp);
     this.applyMapMetadata('club');
     void this.ensureSofaMounted();
@@ -814,7 +814,7 @@ export class BilliardsScene {
         rig.root.position.z
       );
     }
-    const extraTop = rig.info.id === 'naruto' || rig.info.id === 'nasus' ? 0.34 : 0.28;
+    const extraTop = 0.28;
     entry.sprite.position.set(
       this.tmpHeadWorldPos.x,
       Math.max(0.95, this.tmpHeadWorldPos.y + extraTop),

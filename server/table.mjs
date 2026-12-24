@@ -14,7 +14,7 @@ const clean = (value, fallback = 'Cơ thủ', allowAdmin = false) => {
   if (!allowAdmin && isReservedAdminDisplayName(sanitized)) return fallback;
   return sanitized;
 };
-const champion = id => ['braum','ekko','masteryi','nasus','spiderman','naruto', 'gentleman', 'banhkha'].includes(id) ? id : 'braum';
+const champion = id => ['male', 'female', 'gentleman', 'banhkha'].includes(id) ? id : 'male';
 const cue = id => ['classic','carbon','pvc','bamboo','mop','tube','ruler','katana','phonglon','pointer', 'angler','dongson','recon','flux','silverbolt','goldpearl','platcrystal','diamondice','mastercrimson'].includes(id) ? id : 'classic';
 export const VALID_MAPS = ['club', 'football', 'square', 'modern', 'intersection'];
 export const validMap = id => VALID_MAPS.includes(id) ? id : 'club';
@@ -303,7 +303,7 @@ export function arrive(room, id, asSpectator = false, authUser = null) {
       const seedName = verifiedUid
         ? clean(authUser.displayName, 'Khán giả', verifiedAdmin)
         : 'Khán giả';
-      room.spectators.push({ id, publicId, name: seedName, champion: 'braum', isAdmin: verifiedAdmin, userId: verifiedUid });
+      room.spectators.push({ id, publicId, name: seedName, champion: 'male', isAdmin: verifiedAdmin, userId: verifiedUid });
     } else if (verifiedUid) {
       existingSpec.userId = verifiedUid;
       existingSpec.isAdmin = verifiedAdmin;
@@ -333,7 +333,7 @@ export function arrive(room, id, asSpectator = false, authUser = null) {
       isAdmin: verifiedAdmin,
       rankPoints: verifiedRp,
       name: seedName,
-      champion: 'braum',
+      champion: 'male',
       cue: 'classic',
       ready: false,
     });

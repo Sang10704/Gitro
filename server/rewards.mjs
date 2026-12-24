@@ -8,7 +8,7 @@ import {
 } from './rankRules.mjs';
 
 const kinds = {
-  champion: [CHAMPION_PRICES, 'Champion', 'braum', sanitizeUnlockedChampions],
+  champion: [CHAMPION_PRICES, 'Champion', 'male', sanitizeUnlockedChampions],
   cue: [CUE_PRICES, 'Cue', 'classic', sanitizeUnlockedCues],
   cloth: [CLOTH_PRICES, 'Cloth', 'navy', sanitizeUnlockedCloths],
 };

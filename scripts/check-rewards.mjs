@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { inventory, permanent, encodeReward, grantItems } from '../server/rewards.mjs';
 
-const rewardItems = ['cue:dongson', 'champion:nasus', 'cloth:emerald'];
+const rewardItems = ['cue:dongson', 'champion:banhkha', 'cloth:emerald'];
 const start = 100000000,
   day = 86400000;
 for (const rewardDays of [1, 3, 7]) {
@@ -14,11 +14,11 @@ for (const rewardDays of [1, 3, 7]) {
   const until = start + day * rewardDays;
   for (const key of rewardItems) assert.equal(patch.itemExpiries[key], until);
   const users = [
-    { ...patch, selectedCue: 'dongson', selectedChampion: 'nasus', selectedCloth: 'emerald' },
+    { ...patch, selectedCue: 'dongson', selectedChampion: 'banhkha', selectedCloth: 'emerald' },
     {
       item_expiries: JSON.stringify(patch.itemExpiries),
       selected_cue: 'dongson',
-      selected_champion: 'nasus',
+      selected_champion: 'banhkha',
       selected_cloth: 'emerald',
       unlocked_cues: JSON.stringify(patch.unlockedCues),
       unlocked_champions: JSON.stringify(patch.unlockedChampions),
@@ -30,7 +30,7 @@ for (const rewardDays of [1, 3, 7]) {
     assert.ok(!permanent(user, 'cue', 900).includes('dongson'));
     const expired = inventory(user, until);
     assert.equal(expired.selectedCue, 'classic');
-    assert.equal(expired.selectedChampion, 'braum');
+    assert.equal(expired.selectedChampion, 'male');
     assert.equal(expired.selectedCloth, 'navy');
     assert.deepEqual(expired.itemExpiries, {});
     const extended = grantItems(user, rewardType, rewardItemId, start + 1).patch;

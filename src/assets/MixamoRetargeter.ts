@@ -215,8 +215,8 @@ function restoreTransforms(snap: Map<THREE.Object3D, { p: THREE.Vector3; q: THRE
  * Bakes any Mixamo/glTF/FBX animation clip from its source skeleton onto ANY target
  * Mixamo-compatible skeleton using exact T-Pose World-Space Rotation Deltas.
  *
- * This completely eliminates cross-character bind-pose twist differences (e.g., Nasus FBX
- * vs Ekko FBX vs Braum FBX vs xbot GLB) at load time, producing a clean native AnimationClip.
+ * This completely eliminates cross-character bind-pose twist differences
+ * across Mixamo-compatible GLB rigs at load time, producing a clean native AnimationClip.
  */
 export function bakeWorldRetargetedClip(opts: {
   sourceGroup: THREE.Group;
@@ -509,8 +509,7 @@ export function solveTwoBoneXbotArmIK(
  * Generates realistic pro billiards stance (`aim`: frame 0 address -> frame 1 full pullback)
  * and cue stroke (`shoot`: rapid forward punch & follow-through) directly on xbotScene.
  *
- * All champions (Braum, Ekko, Master Yi, Nasus, and future champions) share these exact
- * Mixamo-baked clips via bakeWorldRetargetedClip!
+ * All champions share these exact Mixamo-baked clips via bakeWorldRetargetedClip!
  */
 export function buildBilliardsClipsOnXbot(xbotScene: THREE.Group): {
   aim: LoadedSourceClip;
@@ -1266,7 +1265,7 @@ function applySittingPose(
   root.updateWorldMatrix(true, true);
   root.getWorldQuaternion(_sitRootQ);
 
-  // Measure actual standing pelvis height so every champion (Ekko..Nasus/Braum) sits flush ON TOP of the 0.44m cushion
+  // Measure actual standing pelvis height so every champion sits flush ON TOP of the 0.44m cushion
   let targetDropY = -0.22;
   const pelvis = bones.pelvis ?? bones.root;
   if (pelvis) {
@@ -1409,7 +1408,7 @@ export function updateNativeMixamoRig(opts: {
       aimPoses.delete(root);
     }
     if (mode === 'sit') {
-      applySittingPose(root, modelHolder, bones,anim.championId==='gentleman'||anim.championId==='banhkha');
+      applySittingPose(root, modelHolder, bones, anim.championId === 'gentleman' || anim.championId === 'banhkha' || anim.championId === 'male' || anim.championId === 'female');
       return null;
     }
     if (mode !== 'aim') {

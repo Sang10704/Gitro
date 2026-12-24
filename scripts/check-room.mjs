@@ -30,10 +30,10 @@ async function connect(i,spectate=false) {
     if(p.type==='table_state') ws.state=p;
   };
   await until(()=>ws.state?.seat===(spectate?-1:i));
-  if(i && !spectate) send(i,{type:'guest_join',name:'Guest '+i,champion:'ekko'});
+  if(i && !spectate) send(i,{type:'guest_join',name:'Guest '+i,champion:'female'});
 }
 try {
-  const {room}=await post(rooms,{code,name:'Test',hostName:'Host',hostChampion:'braum',
+  const {room}=await post(rooms,{code,name:'Test',hostName:'Host',hostChampion:'male',
     clientId:code+'client0',gameMode:'pool8',maxPlayers:4,isPublic:false,password:'test'});
   assert.equal(room.maxPlayers,4);
   assert.equal((await post(url+'/verify',{clientId:'test1',password:'invalid'})).ok,false);
@@ -49,7 +49,7 @@ try {
   const start={type:'start_match',config:{gameMode:'pool8'},balls};
   send(0,start);
   await until(()=>peers[0].packets.some(p=>p.type==='room_rejected'));
-  for(let i=1;i<4;i++) send(i,{type:'guest_pick',champion:'ekko',name:'Guest '+i,ready:true});
+  for(let i=1;i<4;i++) send(i,{type:'guest_pick',champion:'female',name:'Guest '+i,ready:true});
   await until(()=>peers.every(ws=>ws.state.seats.every(s=>s.ready)));
   const gestures=['laugh','clap','jump','wave','flex','shrug'];
   for (const emoteId of gestures) {

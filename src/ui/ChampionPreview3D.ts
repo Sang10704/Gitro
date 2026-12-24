@@ -126,7 +126,7 @@ export class ChampionPreview3D {
       const size = this.lowEnd ? 256 : 384;
       const target = new THREE.WebGLRenderTarget(size,size);
       target.texture.colorSpace = THREE.SRGBColorSpace;
-      const half = id === 'ekko' ? .31 : .36;
+      const half = id === 'female' ? .33 : .36;
       const camera = new THREE.OrthographicCamera(-half,half,half,-half,.01,10);
       camera.position.set(0, CHAMPIONS[id].heightMeters - half + .025, 4);
       rig.root.rotation.y = Math.PI + .18;

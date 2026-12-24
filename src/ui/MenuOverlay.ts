@@ -213,7 +213,7 @@ export class MenuOverlay {
   private busy = false;
   private voiceSnap: VoiceSnapshot | null = null;
   private lastVoiceErr = '';
-  private equipped = champions.find(c=>c===get('champ')) ?? 'braum';
+  private equipped = champions.find(c=>c===get('champ')) ?? 'male';
   private selected = this.equipped;
   private showLobbyCue = get('showLobbyCue') !== '0';
   private cueToggle() {
@@ -332,7 +332,7 @@ export class MenuOverlay {
   spectator = false;
   config:MatchConfig = {
     gameMode:'pool8',mapId:pickRandomMapId(),matchMode:'online',aiDifficulty:'medium',assistLevel:'short',
-    strokeStyle:'pullRelease',autoChalk:false,p1Champion:this.equipped,p2Champion:'ekko',
+    strokeStyle:'pullRelease',autoChalk:false,p1Champion:this.equipped,p2Champion:'female',
     p1Cue:this.equippedCue,p2Cue:'classic',
     p1Name:this.nick,p2Name:'AI',targetScore:12,
   };
@@ -4049,7 +4049,7 @@ export class MenuOverlay {
     const caromRate = caromSt.matches > 0 ? `${Math.round((caromSt.wins / caromSt.matches) * 100)}%` : '—';
     const cueId = normalizeCueId(p.selectedCue);
     const cueThumb = getCueCardThumbnailDataUrl(cueId);
-    const champInfo = CHAMPIONS[p.selectedChampion] ?? CHAMPIONS.braum;
+    const champInfo = CHAMPIONS[p.selectedChampion] ?? CHAMPIONS.male;
     const liveInfo = this.formatLiveStatusBadge(p.live, p.lastSeenAt);
 
     let relationActions = '';
@@ -6945,7 +6945,7 @@ export class MenuOverlay {
       p1Name:seats[0]?.name || room.hostName,p1Champion:seats[0]?.champion || room.hostChampion,
       p1Cue:normalizeCueId(seats[0]?.cue),
       p1RankPoints:seats[0]?.rankPoints,
-      p2Name:seats[1]?.name || 'AI',p2Champion:seats[1]?.champion || 'ekko',
+      p2Name:seats[1]?.name || 'AI',p2Champion:seats[1]?.champion || 'female',
       p2Cue:normalizeCueId(seats[1]?.cue)});
     this.cb.onPreviewMap?.(normalizeMapId(room.mapId));
     if(!this.visible) return;

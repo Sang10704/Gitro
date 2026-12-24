@@ -469,7 +469,7 @@ function writeStorage(key: string, val: string) {
   }
 }
 
-function validChampion(raw: unknown, fallback: ChampionId = 'braum'): ChampionId {
+function validChampion(raw: unknown, fallback: ChampionId = 'male'): ChampionId {
   const s = String(raw ?? '').trim().toLowerCase() as ChampionId;
   return s in CHAMPIONS ? s : fallback;
 }
@@ -601,7 +601,7 @@ function buildInitialCachedProfile(): { user: UserProfile; authenticated: boolea
       email: '',
       displayName: (readStorage(NICK_KEY) || 'Cơ thủ').slice(0, 22),
       avatarUrl: '',
-      selectedChampion: validChampion(readStorage(CHAMP_KEY), 'braum'),
+      selectedChampion: validChampion(readStorage(CHAMP_KEY), 'male'),
       selectedCue: validCue(readStorage(CUE_KEY), 'classic'),
       selectedCloth: DEFAULT_CLOTH_ID,
       authProvider: 'guest',
@@ -739,7 +739,7 @@ export class ProfileManager {
         if(u.selectedCue===id)u.selectedCue='classic';
       }else if(kind==='champion'){
         u.unlockedChampions=u.unlockedChampions.filter(v=>v!==id);
-        if(u.selectedChampion===id)u.selectedChampion='braum';
+        if(u.selectedChampion===id)u.selectedChampion='male';
       }else if(kind==='cloth'){
         u.unlockedCloths=u.unlockedCloths.filter(v=>v!==id);
         if(u.selectedCloth===id)u.selectedCloth='navy';
@@ -868,7 +868,7 @@ export class ProfileManager {
       email: '',
       displayName: (readStorage(NICK_KEY) || 'Cơ thủ').slice(0, 22),
       avatarUrl: '',
-      selectedChampion: validChampion(readStorage(CHAMP_KEY), 'braum'),
+      selectedChampion: validChampion(readStorage(CHAMP_KEY), 'male'),
       selectedCue: validCue(readStorage(CUE_KEY), 'classic'),
       selectedCloth: DEFAULT_CLOTH_ID,
       authProvider: 'guest',
@@ -1107,7 +1107,7 @@ export class ProfileManager {
           username: params.username.trim().toLowerCase(),
           displayName: params.displayName.trim(),
           password: params.password,
-          selectedChampion: params.selectedChampion || this.user.selectedChampion || 'braum',
+          selectedChampion: params.selectedChampion || this.user.selectedChampion || 'male',
           challengeToken: chData.challengeToken,
           challengeNonce,
           ...(pendingRef ? { referredBy: pendingRef } : {}),

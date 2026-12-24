@@ -1,8 +1,0 @@
-# Clean material for Mixamo Auto-Rig (masteryi)
-newmtl masteryi_mat
-Ka 0.0000 0.0000 0.0000
-Kd 1.0000 1.0000 1.0000
-Ks 0.0500 0.0500 0.0500
-d 1.0
-illum 2
-map_Kd MasterYi_2013_TX_CM.png

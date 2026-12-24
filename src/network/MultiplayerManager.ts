@@ -2131,7 +2131,7 @@ export class MultiplayerManager {
       code,
       name: payload.teamSize === 2 ? `Rank 2v2 #${code}` : `Rank 1v1 #${code}`,
       hostName: payload.players[0]?.name || 'Cơ thủ',
-      hostChampion: payload.players[0]?.champion || 'braum',
+      hostChampion: payload.players[0]?.champion || 'male',
       gameMode: 'pool8',
       assistLevel: 'short',
       targetScore: 12,

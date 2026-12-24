@@ -2191,7 +2191,7 @@ function handleApi(req, res, urlObj) {
         code,
         name: sanitizeStr(body.name, 42, `Bàn #${code}`),
         hostName: safeHostName,
-        hostChampion: sanitizeStr(body.hostChampion, 16, 'ekko'),
+        hostChampion: sanitizeStr(body.hostChampion, 16, 'female'),
         hostCue: sanitizeStr(body.hostCue, 16, verifiedHost?.selectedCue || existing?.hostCue || 'classic'),
         hostUserId: verifiedHost ? verifiedHost.id : '',
         hostIsAdmin,

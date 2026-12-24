@@ -320,7 +320,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
       body: JSON.stringify({
         name: 'Ban Thi Dau Pro',
         hostName: 'SangHost',
-        hostChampion: 'ekko',
+        hostChampion: 'female',
         clientId: 'cidHost001',
         gameMode: 'pool8',
         assistLevel: 'short',
@@ -387,7 +387,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
       (m) => m.type === 'table_state' && m.seats?.length === 2 && m.seats[1].ready === true
     );
     const readyTableOnGuest = waitForWsMessage(guestConn.ws,m=>m.type==='table_state' && m.seats[1]?.ready);
-    guestConn.ws.send(JSON.stringify({ type: 'guest_pick', name: 'MinhGuest', champion: 'nasus', ready: true }));
+    guestConn.ws.send(JSON.stringify({ type: 'guest_pick', name: 'MinhGuest', champion: 'banhkha', ready: true }));
     const [hostView,guestView] = await Promise.all([readyTableOnHost,readyTableOnGuest]);
     assert.ok(hostView.seats.every(s=>Number.isFinite(s.idleSinceMs)));
     assert.deepEqual(hostView.seats.map(s=>s.idleSinceMs),guestView.seats.map(s=>s.idleSinceMs));
@@ -407,8 +407,8 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
       assistLevel: 'short',
       strokeStyle: 'pullRelease',
       autoChalk: true,
-      p1Champion: 'ekko',
-      p2Champion: 'nasus',
+      p1Champion: 'female',
+      p2Champion: 'banhkha',
       p1Name: 'SangHost',
       p2Name: 'MinhGuest',
       targetScore: 12,
@@ -480,8 +480,8 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
       shotCount: 1,
       phase: 'aiming',
       players: [
-        { index: 0, name: 'SangHost', champion: 'ekko', score: 1, fouls: 0 },
-        { index: 1, name: 'MinhGuest', champion: 'nasus', score: 0, fouls: 0 },
+        { index: 0, name: 'SangHost', champion: 'female', score: 1, fouls: 0 },
+        { index: 1, name: 'MinhGuest', champion: 'banhkha', score: 0, fouls: 0 },
       ],
     };
     const syncOnGuest = waitForWsMessage(guestConn.ws, (m) => m.type === 'sync_after_shot');
@@ -532,9 +532,9 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
 
     const specNamedOnHost = waitForWsMessage(
       hostConn.ws,
-      (m) => m.type === 'table_state' && m.spectators?.[0]?.name === 'AnKhanGia' && m.spectators?.[0]?.champion === 'spiderman'
+      (m) => m.type === 'table_state' && m.spectators?.[0]?.name === 'AnKhanGia' && m.spectators?.[0]?.champion === 'gentleman'
     );
-    specConn.ws.send(JSON.stringify({ type: 'guest_join', name: 'AnKhanGia', champion: 'spiderman' }));
+    specConn.ws.send(JSON.stringify({ type: 'guest_join', name: 'AnKhanGia', champion: 'gentleman' }));
     await specNamedOnHost;
     const viewers = [hostConn,specConn].map(c=>waitForWsMessage(c.ws,
       m=>m.type==='avatar_state' && m.senderSeat===1));
@@ -707,7 +707,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
         body: JSON.stringify({ ...payload, ...pow }),
       });
     }
-    async function ensureTestUser(username, displayName, champion = 'braum') {
+    async function ensureTestUser(username, displayName, champion = 'male') {
       const reg = await registerWithPow({ username, displayName, password: 'password123', selectedChampion: champion });
       const rj = await reg.json().catch(() => ({}));
       if (reg.status === 200 && rj.sessionToken) return rj;
@@ -730,8 +730,8 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
       return j.wsTicket;
     }
 
-    const alphaAuth = await ensureTestUser('sec_alpha', 'Alpha Player', 'braum');
-    const betaAuth = await ensureTestUser('sec_beta', 'Beta Player', 'ekko');
+    const alphaAuth = await ensureTestUser('sec_alpha', 'Alpha Player', 'male');
+    const betaAuth = await ensureTestUser('sec_beta', 'Beta Player', 'female');
     assert.ok(alphaAuth.wsTicket && betaAuth.wsTicket, 'login/register must embed initial wsTicket');
     const sessCheckRes = await fetch(`${BASE_HTTP}/api/auth/session`, {
       headers: { Authorization: `Bearer ${alphaAuth.sessionToken}` },
@@ -942,7 +942,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
       username: `imp_${suffix}`,
       displayName: 'Cần Thơ',
       password: 'password123',
-      selectedChampion: 'braum',
+      selectedChampion: 'male',
     });
     assert.equal(imposterReg.status, 409, 'Non-sang_107 account attempting to claim Cần Thơ must be rejected with 409');
 
@@ -952,7 +952,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
       username: playerUsername,
       displayName: `Player ${suffix}`,
       password: 'password123',
-      selectedChampion: 'ekko',
+      selectedChampion: 'female',
     });
     assert.equal(playerRegRes.status, 200);
     const playerRegJson = await playerRegRes.json();
@@ -981,7 +981,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
       username: 'sang_107',
       displayName: 'Cần Thơ',
       password: 'adminPassword107',
-      selectedChampion: 'spiderman',
+      selectedChampion: 'gentleman',
     });
     if (soleReg.status === 200) {
       const j = await soleReg.json();
@@ -1094,7 +1094,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
       body: JSON.stringify({
         name: 'Solo Waiting Drop Test',
         hostName: 'SoloHost',
-        hostChampion: 'ekko',
+        hostChampion: 'female',
         clientId: 'cidZombie1',
         gameMode: 'pool8',
         assistLevel: 'short',
@@ -1130,7 +1130,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
       body: JSON.stringify({
         name: 'Admin Kill Switch Test',
         hostName: 'KillHost',
-        hostChampion: 'nasus',
+        hostChampion: 'banhkha',
         clientId: 'cidZombie2',
         gameMode: 'pool8',
         assistLevel: 'short',
@@ -1373,10 +1373,10 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
       body: JSON.stringify({
         name: 'Spoofed Ranked Room',
         hostName: 'Cần Thơ',
-        hostChampion: 'braum',
+        hostChampion: 'male',
         hostRankPoints: 9999,
         isRanked: true,
-        preSeats: [{ name: 'A', champion: 'braum' }],
+        preSeats: [{ name: 'A', champion: 'male' }],
         clientId: 'cidSecHost',
         gameMode: 'pool8',
         assistLevel: 'short',
@@ -1400,7 +1400,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     secGuest.ws.send(JSON.stringify({
       type: 'guest_pick',
       name: 'Cần Thơ',
-      champion: 'ekko',
+      champion: 'female',
       ready: true,
       rankPoints: 9999,
     }));
@@ -1412,7 +1412,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     const startedOnGuest = waitForWsMessage(secGuest.ws, (m) => m.type === 'start_match', 3000);
     secHost.ws.send(JSON.stringify({
       type: 'start_match',
-      config: { gameMode: 'pool8', matchMode: 'online', p1Champion: 'braum', p2Champion: 'ekko', p1Name: 'Beta', p2Name: 'Guest', assistLevel: 'short', targetScore: 12, aiDifficulty: 'medium', strokeStyle: 'pullRelease', autoChalk: false },
+      config: { gameMode: 'pool8', matchMode: 'online', p1Champion: 'male', p2Champion: 'female', p1Name: 'Beta', p2Name: 'Guest', assistLevel: 'short', targetScore: 12, aiDifficulty: 'medium', strokeStyle: 'pullRelease', autoChalk: false },
       balls: initialBalls,
     }));
     await startedOnGuest;
@@ -1453,8 +1453,8 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
         ballInHand: false,
         phase: 'aiming',
         players: [
-          { index: 0, name: 'Beta', champion: 'braum', score: 0, fouls: 0 },
-          { index: 1, name: 'Guest', champion: 'ekko', score: 0, fouls: 0 },
+          { index: 0, name: 'Beta', champion: 'male', score: 0, fouls: 0 },
+          { index: 1, name: 'Guest', champion: 'female', score: 0, fouls: 0 },
         ],
       },
     }));
@@ -1493,7 +1493,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     const rematchTableOnHost = waitForWsMessage(secHost.ws, (m) => m.type === 'table_state', 3000);
     secHost.ws.send(JSON.stringify({
       type: 'rematch',
-      config: { gameMode: 'pool8', matchMode: 'online', p1Champion: 'braum', p2Champion: 'ekko', p1Name: 'Beta', p2Name: 'Guest', assistLevel: 'short', targetScore: 12, aiDifficulty: 'medium', strokeStyle: 'pullRelease', autoChalk: false },
+      config: { gameMode: 'pool8', matchMode: 'online', p1Champion: 'male', p2Champion: 'female', p1Name: 'Beta', p2Name: 'Guest', assistLevel: 'short', targetScore: 12, aiDifficulty: 'medium', strokeStyle: 'pullRelease', autoChalk: false },
       balls: initialBalls,
     }));
     await Promise.all([rematchOnGuest, rematchTableOnHost]);
@@ -1546,7 +1546,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
     assert.equal(unauthDiscordRes.status, 401, 'Unauthenticated Discord reward claim must return 401');
 
     const discordUserName = `dc_${Date.now().toString(36).slice(-6)}`;
-    const dcAuth = await ensureTestUser(discordUserName, 'Discord Tester', 'braum');
+    const dcAuth = await ensureTestUser(discordUserName, 'Discord Tester', 'male');
     const initialDcCoins = dcAuth.user.coins;
     assert.equal(Boolean(dcAuth.user.discordRewardClaimed), false);
 
@@ -1592,8 +1592,8 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
 
     // 13. Public Player Card (Zero-PII), Mode Stats, Friends Graph & 1-Click Direct Invite (Password-Bypass Grant)
     const socSuffix = Date.now().toString(36).slice(-5);
-    const socA = await ensureTestUser(`soca_${socSuffix}`, 'Cơ Thủ A', 'braum');
-    const socB = await ensureTestUser(`socb_${socSuffix}`, 'Cơ Thủ B', 'ekko');
+    const socA = await ensureTestUser(`soca_${socSuffix}`, 'Cơ Thủ A', 'male');
+    const socB = await ensureTestUser(`socb_${socSuffix}`, 'Cơ Thủ B', 'female');
 
     // Bio sanitization (strips URLs & clamps to 60 chars) + modeStats recording
     const bioSaveRes = await fetch(`${BASE_HTTP}/api/profile`, {
@@ -1623,7 +1623,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
         gameMode: 'carom3c',
         won: true,
         highRun: 7,
-        oppName: 'Braum (AI)',
+        oppName: 'Cơ Thủ Nam (AI)',
       }),
     });
     assert.equal(mrCaromRes.status, 200);
@@ -1728,7 +1728,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
           body: JSON.stringify({
             name: 'Ban Ban Be Kin',
             hostName: 'Cơ Thủ A',
-            hostChampion: 'braum',
+            hostChampion: 'male',
             clientId: 'cidSocHostA',
             gameMode: 'pool9',
             assistLevel: 'short',
@@ -1855,7 +1855,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
       body: JSON.stringify({
         name: 'Bàn Nỉ Gitro',
         hostName: 'Discord Tester',
-        hostChampion: 'braum',
+        hostChampion: 'male',
         hostCloth: 'gitro_obsidian', // unowned spoof attempt -> must fall back to equipped 'gitro_navy'
         gameMode: 'pool8',
         maxPlayers: 2,
@@ -1887,7 +1887,7 @@ async function verifyDurableObjectsSecurityAndResync(initialBalls) {
       displayName: 'Hoàng Lân Test',
       email: 'coadmin.test@example.com',
       password: 'coPassword123',
-      selectedChampion: 'braum',
+      selectedChampion: 'male',
     });
     assert.equal(coUserReg.status, 200, 'Register co-admin test account should succeed');
     const coUserJson = await coUserReg.json();

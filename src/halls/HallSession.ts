@@ -1808,7 +1808,7 @@ export class HallSession {
           bubbleUntil: 0,
         };
         remotes.set(info.cid, rem);
-        const champId = info.champion in CHAMPIONS ? info.champion : 'braum';
+        const champId = info.champion in CHAMPIONS ? info.champion : 'male';
         const cueId = normalizeCueId(info.cue);
         const loadTask = assets.championTemplates.has(champId)
           ? Promise.resolve()

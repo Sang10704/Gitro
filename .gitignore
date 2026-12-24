@@ -7,3 +7,10 @@ data/
 .env.*
 /.local-assets/table_hitman/
 /.local-assets/Billiards Room/
+assets_pipeline/
+dist/
+artifacts/
+trailer/
+gitro_trailer.mp4
+outdoor-screenshots/
+scripts/__pycache__/

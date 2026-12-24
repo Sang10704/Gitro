@@ -12,9 +12,8 @@ const wait = 10, duration = 6.4;
 export const CUE_FLEX_DURATION = duration;
 // Height and forward distance from the head joint in metres, including masks.
 const lips: Record<ChampionRig['info']['id'], [number, number]> = {
-  braum: [-.028, .12], ekko: [-.024, .108], masteryi: [-.031, .14],
+  male: [-.019, .096], female: [-.019, .092],
   gentleman: [-.019, .096], banhkha: [-.019, .096],
-  nasus: [-.03, .235], spiderman: [-.031, .117], naruto: [-.022, .096],
 };
 
 // One draw for all the wisps. Each billboard retains its own emission point
@@ -181,8 +180,7 @@ function scratchBelly(rig: ChampionRig, t: number, save: (bone:T.Object3D)=>T.Qu
   root.updateMatrixWorld(true);
   const rootQ = root.getWorldQuaternion(new Q());
   const local = (b:T.Object3D)=>root.worldToLocal(b.getWorldPosition(new V()));
-  const depth = {braum:.225,nasus:.21,masteryi:.155,ekko:.148,spiderman:.138,
-    naruto:.158,gentleman:.166,banhkha:.152}[rig.info.id];
+  const depth = { male: .152, female: .142, gentleman: .166, banhkha: .152 }[rig.info.id];
   const target = local(spine1).add(new V(.025+.057*wave,-.045+.036*wave,-depth));
   const axis = new V(.85,.12-.28*wave,-.53).normalize();
   const grip = 1.313;

@@ -179,17 +179,13 @@ export function isAllowedHttpOrigin(originHeader, requestOrigin, extraAllowedEnv
   return false;
 }
 
-export const FREE_CHAMPIONS = ['braum', 'ekko', 'gentleman'];
+export const FREE_CHAMPIONS = ['male', 'female', 'gentleman'];
 
 export const CHAMPION_SALE_DISCOUNT_PCT = 0;
 
 export const CHAMPION_ORIGINAL_PRICES = {
-  braum: 0,
-  ekko: 0,
-  nasus: 300,
-  masteryi: 500,
-  naruto: 800,
-  spiderman: 1000,
+  male: 0,
+  female: 0,
   gentleman: 0,
   banhkha: 1599,
 };
@@ -491,7 +487,7 @@ export function calcRankDelta(points, won) {
   return drop > 0 ? -drop : 0;
 }
 
-export function sanitizeUnlockedChampions(raw, selectedChampion = 'braum') {
+export function sanitizeUnlockedChampions(raw, selectedChampion = 'male') {
   const out = new Set(FREE_CHAMPIONS);
   const validAll = Object.keys(CHAMPION_PRICES);
   if (Array.isArray(raw)) {
@@ -659,7 +655,7 @@ export function normalizeRecentMatches(raw) {
   for (const item of list) {
     if (!item || typeof item !== 'object') continue;
     const mode = validModes.has(item.mode) ? item.mode : 'pool8';
-    const oppChampion = validChamps.has(item.oppChampion) ? item.oppChampion : 'braum';
+    const oppChampion = validChamps.has(item.oppChampion) ? item.oppChampion : 'male';
     out.push({
       mode,
       isRanked: Boolean(item.isRanked),

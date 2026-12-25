@@ -1,4 +1,4 @@
-const ASSET_CACHE = 'bida3d-assets-v7';
+const ASSET_CACHE = 'bida3d-assets-v8';
 const IMMUTABLE_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 const ASSET_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 

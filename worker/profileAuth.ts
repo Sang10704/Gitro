@@ -76,7 +76,7 @@ import {
 } from '../server/rankRules.mjs';
 import { buildSecurityHeaders } from '../server/securityHeaders.mjs';
 
-export type ValidChampionId = 'redflame' | 'streetman';
+export type ValidChampionId = 'redflame' | 'streetman' | 'stallion' | 'mandan' | 'nguuma' | 'mactuoc';
 export type ValidClothId =
   | 'navy'
   | 'emerald'
@@ -302,7 +302,7 @@ const SESSION_COOKIE_NAME = 'bida3d_session';
 const SESSION_TTL_SEC = 30 * 24 * 3600; // 30 days
 const WS_TICKET_TTL_SEC = 120;
 const PBKDF2_ITERATIONS = 100_000;
-const VALID_CHAMPIONS: ReadonlySet<string> = new Set(['redflame', 'streetman']);
+const VALID_CHAMPIONS: ReadonlySet<string> = new Set(['redflame', 'streetman', 'stallion', 'mandan', 'nguuma', 'mactuoc']);
 const VALID_CUES: ReadonlySet<string> = new Set([
   'classic', 'carbon', 'pvc', 'bamboo', 'mop', 'tube', 'ruler', 'katana', 'phonglon', 'pointer', 'angler', 'dongson', 'recon', 'flux',
   'silverbolt', 'goldpearl', 'platcrystal', 'diamondice', 'mastercrimson',

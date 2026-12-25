@@ -186,6 +186,10 @@ export const CHAMPION_SALE_DISCOUNT_PCT = 0;
 export const CHAMPION_ORIGINAL_PRICES = {
   redflame: 0,
   streetman: 1599,
+  stallion: 1999,
+  nguuma: 1999,
+  mandan: 1999,
+  mactuoc: 1999,
 };
 
 const mapLegacyChampionId = (raw) => {
@@ -287,10 +291,11 @@ export function normalizeShopCatalog(raw) {
       continue;
     }
     const entry = rawChamps[id] ?? (id === 'streetman' ? rawChamps.banhkha : undefined);
-    const base =
+    const parsedBase =
       entry && Number.isFinite(Number(entry.basePrice))
         ? Math.max(0, Math.min(500_000, Math.round(Number(entry.basePrice))))
-        : orig;
+        : 0;
+    const base = parsedBase > 0 ? parsedBase : orig;
     const discountPct =
       entry && Number.isFinite(Number(entry.discountPct))
         ? Math.max(0, Math.min(100, Math.round(Number(entry.discountPct))))
@@ -308,10 +313,11 @@ export function normalizeShopCatalog(raw) {
       continue;
     }
     const entry = rawCues[id];
-    const base =
+    const parsedBase =
       entry && Number.isFinite(Number(entry.basePrice))
         ? Math.max(0, Math.min(500_000, Math.round(Number(entry.basePrice))))
-        : orig;
+        : 0;
+    const base = parsedBase > 0 ? parsedBase : orig;
     const discountPct =
       entry && Number.isFinite(Number(entry.discountPct))
         ? Math.max(0, Math.min(100, Math.round(Number(entry.discountPct))))
@@ -329,10 +335,11 @@ export function normalizeShopCatalog(raw) {
       continue;
     }
     const entry = rawCloths[id];
-    const base =
+    const parsedBase =
       entry && Number.isFinite(Number(entry.basePrice))
         ? Math.max(0, Math.min(500_000, Math.round(Number(entry.basePrice))))
-        : orig;
+        : 0;
+    const base = parsedBase > 0 ? parsedBase : orig;
     const discountPct =
       entry && Number.isFinite(Number(entry.discountPct))
         ? Math.max(0, Math.min(100, Math.round(Number(entry.discountPct))))

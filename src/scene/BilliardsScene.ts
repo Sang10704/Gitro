@@ -3,7 +3,7 @@ import { getDeviceTier } from '../perf/DeviceTier';
 import { disposeStroke } from '../assets/StrokeInk';
 import { applyTableCloth } from '../assets/GitroTables';
 import { railTopY } from '../physics/TableDimensions';
-import { orientCue, cueLine, type WorldCueLine } from './CueStroke';
+import { orientCue, cueLine, poseTable, type WorldCueLine } from './CueStroke';
 import * as THREE from 'three';
 import {
   AssetLoader,
@@ -1485,6 +1485,8 @@ export class BilliardsScene {
       dt,
     } = opts;
 
+    if (this.aimLine) this.aimLine.table = poseTable(spec);
+    if (opponentState.worldCue) opponentState.worldCue.table = poseTable(spec);
     const idleClock = performance.now() / 1000;
     const age = (since?:number) => opts.serverNowMs === undefined ? undefined :
       since && Number.isFinite(since) ? (opts.serverNowMs-since)/1000 : 0;

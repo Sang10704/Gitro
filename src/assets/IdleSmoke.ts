@@ -4,7 +4,7 @@ import {pipePose,retractPipe} from './DongSon';
 import * as T from 'three';
 import type { ChampionRig } from './AssetLoader';
 import { POINTER_RETRACTED_SHIFTS, setPointerExtension } from './PointerCue';
-import { wardrobeTip, palmOffset, solveTwoBoneXbotArmIK } from './MixamoRetargeter';
+import { restDigits, wardrobeTip, palmOffset, solveTwoBoneXbotArmIK } from './MixamoRetargeter';
 
 const smooth = T.MathUtils.smoothstep;
 const V = T.Vector3, Q = T.Quaternion;
@@ -12,7 +12,8 @@ const wait = 10, duration = 6.4;
 export const CUE_FLEX_DURATION = duration;
 // Height and forward distance from the head joint in metres, including masks.
 const lips: Record<ChampionRig['info']['id'], [number, number]> = {
-  redflame: [-.019, .096], streetman: [-.019, .096],
+  redflame: [-.007, .051], streetman: [-.009, .085],
+  stallion: [-.017, .214], nguuma: [-.014, .195], mandan: [-.007, .075], mactuoc: [-.007, .075],
 };
 
 // One draw for all the wisps. Each billboard retains its own emission point
@@ -179,7 +180,7 @@ function scratchBelly(rig: ChampionRig, t: number, save: (bone:T.Object3D)=>T.Qu
   root.updateMatrixWorld(true);
   const rootQ = root.getWorldQuaternion(new Q());
   const local = (b:T.Object3D)=>root.worldToLocal(b.getWorldPosition(new V()));
-  const depth = { redflame: .152, streetman: .152 }[rig.info.id];
+  const depth = { redflame: .152, streetman: .152, stallion: .24, nguuma: .22, mandan: .152, mactuoc: .152 }[rig.info.id];
   const target = local(spine1).add(new V(.025+.057*wave,-.045+.036*wave,-depth));
   const axis = new V(.85,.12-.28*wave,-.53).normalize();
   const grip = 1.313;
@@ -215,12 +216,13 @@ export function updateIdleSmoke(
   syncedAge?:number,
   wardrobe=false,
   sound?:IdleSound,
-  forcedTime?:number
+  forcedTime?:number,
+  seated=false
 ) {
   const {head,lShoulder:upper,lElbow:elbow,lHand:hand} = rig.bones;
   const {root} = rig;
-  const pointer=rig.cueId==='pointer' && rig.cueSlot.children[0];
-  const pipe=rig.cueId==='dongson' && rig.cueSlot.children[0]?.getObjectByName('PipeBowl') && rig.bones.rHand;
+  const pointer=!seated && rig.cueId==='pointer' && rig.cueSlot.children[0];
+  const pipe=!seated && rig.cueId==='dongson' && rig.cueSlot.children[0]?.getObjectByName('PipeBowl') && rig.bones.rHand;
   if(pipe && states.get(rig)?.effect?.group.visible) retractPipe(rig.cueSlot.children[0],0);
   clearCut(rig);
   let state=states.get(rig);
@@ -290,7 +292,7 @@ export function updateIdleSmoke(
     return;
   }
   const blade=rig.cueId==='katana'||rig.cueId==='phonglon';
-  if ((blade||rig.cueId==='angler'||rig.cueId==='recon') && rig.bones.rHand) {
+  if (!seated && (blade||rig.cueId==='angler'||rig.cueId==='recon') && rig.bones.rHand) {
     if(state.effect) state.effect.group.visible=false;
     if(blade)bladeAction(rig,t,save,wardrobe);
     else playCueAction(rig,t,save,sound);
@@ -318,7 +320,7 @@ export function updateIdleSmoke(
   const headQ=rootQ.clone().invert().multiply(head.getWorldQuaternion(new Q()));
   const [height,depth]=lips[rig.info.id];
   const mouth=root.worldToLocal(head.getWorldPosition(new V()))
-    .add(new V(.012,height,depth).applyQuaternion(headQ));
+    .add(new V(.004,height,depth).applyQuaternion(headQ));
   const forward=new V(0,0,1).applyQuaternion(headQ);
   fx.stick.visible=!pipe;
   if(pipe) {
@@ -334,34 +336,37 @@ export function updateIdleSmoke(
     rememberPose();
     return;
   }
-  const axis=new V(-.39,-.17+.10*draw,-1).normalize();
+  const axis=new V(-.39,-.27+.10*draw,-1).normalize();
   const wristQ=new Q().setFromAxisAngle(new V(0,0,1),-.85);
   const index=hand.children.find(c=>/Index1$/i.test(c.name));
   const middle=hand.children.find(c=>/Middle1$/i.test(c.name));
-  const grip=index ? index.position.clone().multiplyScalar(hand.getWorldScale(new V()).x) : new V(0,.1,0);
-  if (middle) grip.lerp(middle.position.clone().multiplyScalar(hand.getWorldScale(new V()).x),.5);
-  // Gloved rigs only expose one index marker and have much longer fingers.
-  grip.y=middle ? T.MathUtils.clamp(grip.y+.048,.12,.17) : grip.y+.034;
+  // Pinch the paper between the proximal phalanges, not an estimated
+  // distance above the wrist. Pose the fingers before solving the wrist.
+  restDigits(hand,save,lift,true);
+  const section = (digit:T.Object3D) => {
+    const next = digit.children[0];
+    const p = digit.getWorldPosition(new V());
+    return next ? p.lerp(next.getWorldPosition(new V()),.76) : p;
+  };
+  const between = () => section(index!).lerp(section(middle!),.5);
+  const grip=index && middle ? between().sub(hand.getWorldPosition(new V()))
+    .applyQuaternion(hand.getWorldQuaternion(new Q()).invert()) : new V(0,.13,0);
   const target=mouth.clone().addScaledVector(axis,.035).sub(grip.clone().applyQuaternion(wristQ));
   const a=save(upper), b=save(elbow), c=save(hand);
   solveTwoBoneXbotArmIK(upper,elbow,hand,root.localToWorld(target),new V(-.6,-1,-.55).applyQuaternion(rootQ));
   hand.quaternion.copy(elbow.getWorldQuaternion(new Q()).invert()).multiply(rootQ).multiply(wristQ);
   for (const [bone,base] of [[upper,a],[elbow,b],[hand,c]] as const)
     bone.quaternion.slerp(base,1-lift);
-  for (const digit of hand.children) {
-    if (!/(Index|Middle|Ring|Pinky)1$/i.test(digit.name)) continue;
-    const curl=/(Ring|Pinky)/i.test(digit.name) ? .75 : .18;
-    save(digit);
-    digit.rotateX(curl*lift);
-  }
   upper.updateMatrixWorld(true);
   rememberPose();
   const liveQ=rootQ.clone().invert().multiply(hand.getWorldQuaternion(new Q()));
-  const pinch=root.worldToLocal(hand.getWorldPosition(new V())).add(grip.applyQuaternion(liveQ));
+  const pinch=index && middle ? root.worldToLocal(between()) :
+    root.worldToLocal(hand.getWorldPosition(new V())).add(grip.applyQuaternion(liveQ));
   axis.applyQuaternion(wristQ.invert()).applyQuaternion(liveQ);
-  fx.stick.position.copy(pinch).addScaledVector(axis,-.035);
+  const scale=smooth(t,.02,.3)*(1-smooth(t,3.87,4.45));
+  fx.stick.position.copy(pinch).addScaledVector(axis,-.035*scale);
   fx.stick.quaternion.setFromUnitVectors(new V(0,1,0),axis);
-  fx.stick.scale.setScalar(smooth(t,.02,.3)*(1-smooth(t,3.87,4.45)));
+  fx.stick.scale.setScalar(scale);
   fx.ember.scale.set(.0047+.001*draw,.005+.006*draw,.0047+.001*draw);
   plume(fx,t,mouth,forward,fx.stick.position.clone().addScaledVector(axis,.093));
 }

@@ -421,18 +421,8 @@ class BilliardsGameApp {
       },
       onAutoStandUp: () => this.standUpFromSofa(true),
       onConfirmBallPlacement: () => this.confirmBallPlacement(true),
-      onAimInput: () => this.finishLocalApproachImmediate(),
+      isApproaching: () => this.localApproach !== null,
       onHudDirty: () => this.refreshHUD(),
-    });
-
-    this.hudRoot.addEventListener('pointerdown', (e) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        this.localApproach &&
-        target?.closest('#cue-ball-face, #hud-power-slider, #hud-elev, #hud-crouch, #hud-fine, #hud-shoot-btn')
-      ) {
-        this.finishLocalApproachImmediate();
-      }
     });
 
     this.hud = new GameHUD(this.hudRoot, this.ctrl, {
@@ -2629,8 +2619,7 @@ class BilliardsGameApp {
   }
 
   private triggerLocalShot(power: number) {
-    if (!this.canLocalAct()) return;
-    this.finishLocalApproachImmediate();
+    if (!this.canLocalAct() || this.localApproach !== null) return;
     try {
       this.sound.unlock();
     } catch {
@@ -4020,7 +4009,7 @@ class BilliardsGameApp {
         : 'idle';
       const avatarSpeed = avatarMode === 'walk' ? this.ctrl.walkSpeed : 0;
       const oldIdle = this.idleSinceMs;
-      const eligible = avatarMode === 'idle' && !this.localEmote && !isApproaching;
+      const eligible = (avatarMode === 'idle' || avatarMode === 'sit') && !this.localEmote && !isApproaching;
       this.idleSinceMs = eligible ? oldIdle || Math.round(this.net.getServerNow()) : 0;
       const cue = this.balls.find((b) => b.id === getActiveCueBallId(this.matchState));
       const aimStand =

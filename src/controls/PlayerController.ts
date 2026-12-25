@@ -53,6 +53,7 @@ export interface PlayerControllerCallbacks {
   onWalkInteract?: () => void;
   onAutoStandUp?: () => void;
   onAimInput?: () => void;
+  isApproaching?: () => boolean;
   onHudDirty: () => void;
 }
 
@@ -306,7 +307,7 @@ export class PlayerController {
   }
 
   startPowerCharge() {
-    if (this.cameraMode === 'walk' || !this.cb.canLocalAct()) return;
+    if (this.cameraMode === 'walk' || !this.cb.canLocalAct() || this.cb.isApproaching?.()) return;
     this.sound.unlock();
     this.cb.onAimInput?.();
     this.isChargingPower = true;
@@ -603,6 +604,7 @@ export class PlayerController {
         document.pointerLockElement === this.canvas &&
         this.cameraMode !== 'walk' &&
         this.cb.canLocalAct() &&
+        !this.cb.isApproaching?.() &&
         !this.isChargingPower
       ) {
         this.lockedMouseCharging = true;

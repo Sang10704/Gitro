@@ -1027,7 +1027,7 @@ export function palmOffset(hand: THREE.Object3D, bridge: boolean) {
   const scale = hand.getWorldScale(new THREE.Vector3()).y;
   const length = THREE.MathUtils.clamp((knuckle?.position.length() ?? 0) * scale, 0.065, 0.125);
   return bridge
-    ? new THREE.Vector3(-0.028, length * 0.74, -0.024)
+    ? new THREE.Vector3(-0.044, length * 0.78, -0.017)
     : new THREE.Vector3(0, length * 0.78, 0.026);
 }
 
@@ -1037,9 +1037,89 @@ interface AimPose {
   base: Map<THREE.Object3D, THREE.Quaternion>;
   solved: Map<THREE.Object3D, THREE.Quaternion>;
   offset: THREE.Vector3;
+  steps?: AimSteps;
+}
+
+interface AimSteps {
+  centre: THREE.Vector3;
+  yaw: number;
+  feet: THREE.Vector3[];
+  velocity: THREE.Vector3;
+  moving: number;
+  progress: number;
+  start: THREE.Vector3;
+}
+
+// The viewer has no pointer events. Measure the same orbit in world space
+// on both clients and keep the supporting shoe planted between steps.
+function aimFootwork(state: AimPose, root: THREE.Group, dt: number, weight: number) {
+  const centre = root.getWorldPosition(new THREE.Vector3());
+  const facing = root.getWorldQuaternion(new THREE.Quaternion());
+  const yaw = new THREE.Euler().setFromQuaternion(facing,'YXZ').y;
+  const homes = [new THREE.Vector3(-.145,0,-.055),new THREE.Vector3(.155,0,.205)];
+  for (const home of homes) home.applyQuaternion(facing).add(centre);
+  let steps = state.steps;
+  if (!steps || dt <= 0 || dt > .25 || weight < .95 ||
+      steps.centre.distanceTo(centre) > Math.max(.55,dt*9)) {
+    state.steps = {centre,yaw,feet:homes,velocity:new THREE.Vector3(),
+      moving:-1,progress:0,start:new THREE.Vector3()};
+    return homes;
+  }
+  const turn = Math.atan2(Math.sin(yaw-steps.yaw), Math.cos(yaw-steps.yaw));
+  const delta = centre.clone().sub(steps.centre).setY(0);
+  steps.velocity.lerp(delta.multiplyScalar(1/dt),1-Math.exp(-20*dt));
+  steps.centre.copy(centre);
+  steps.yaw = yaw;
+  const speed = Math.max(steps.velocity.length(),.28*Math.abs(turn)/dt);
+  if (steps.moving < 0) {
+    const left = homes[0].distanceTo(steps.feet[0]);
+    const right = homes[1].distanceTo(steps.feet[1]);
+    if (Math.max(left,right) < (speed < .03 ? .009 : .035)) return steps.feet;
+    const lateral = steps.velocity.dot(new THREE.Vector3(1,0,0).applyQuaternion(facing));
+    steps.moving = Math.abs(left-right)<.02 && speed>.03 ? Number(lateral>0) : Number(right>left);
+    steps.start.copy(steps.feet[steps.moving]);
+    steps.progress = 0;
+  }
+  const i = steps.moving;
+  const cadence = THREE.MathUtils.clamp(1.95+speed*3.4,2,9);
+  steps.progress = Math.min(1,steps.progress+dt*cadence);
+  const landing = homes[i].clone().add(steps.velocity.clone().multiplyScalar(.65/cadence).clampLength(0,.105));
+  steps.feet[i].lerpVectors(steps.start,landing,THREE.MathUtils.smoothstep(steps.progress,0,1));
+  const lift = Math.sin(Math.PI*steps.progress)*Math.min(.063,.027+speed*.014);
+  // Bound the separation on fast mouse flicks and network corrections.
+  for (let k=0;k<2;k++) {
+    steps.feet[k].sub(homes[k]).clampLength(0,.095).add(homes[k]);
+    steps.feet[k].y = centre.y + (i===k ? lift : 0);
+  }
+  if (steps.progress === 1) steps.moving = -1;
+  return steps.feet;
 }
 const carryPoses = new WeakMap<THREE.Object3D, Map<THREE.Object3D, THREE.Quaternion>>();
 const aimPoses = new WeakMap<THREE.Object3D, AimPose>();
+
+// These rigs have curvature baked into each phalanx's translation.
+// Apply small joint angles and mirror the thumb at the first knuckle.
+export function restDigits(hand: THREE.Object3D, remember: (bone: THREE.Object3D) => void,
+  weight=1, pinch=false) {
+  const side = /left/i.test(hand.name) ? 1 : -1;
+  for (const digit of hand.children) {
+    if (!/(Thumb|Index|Middle|Ring|Pinky)1$/i.test(digit.name)) continue;
+    const thumb = /Thumb/i.test(digit.name);
+    const folded = /(Ring|Pinky)/i.test(digit.name);
+    const spread = thumb ? side*.24 : pinch ? /Index/i.test(digit.name) ? .045 :
+      /Middle/i.test(digit.name) ? -.045 : 0 : 0;
+    const bends = thumb ? [-.39,-.08,.07] :
+      pinch ? folded ? [.43,.38,.08] : [-.17,-.21,-.16] :
+      [folded ? .035 : -.07,-.075,-.12];
+    let joint: THREE.Object3D | undefined = digit;
+    for (let k=0; joint && k<3; k++) {
+      remember(joint);
+      const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(bends[k],0,k===0 ? spread : 0));
+      joint.quaternion.slerp(q,weight);
+      joint = joint.children[0];
+    }
+  }
+}
 
 function curlFingers(
   hand: THREE.Object3D, bridge: boolean, remember: (bone: THREE.Object3D) => void, weight=1
@@ -1047,7 +1127,10 @@ function curlFingers(
   const isLeft = /left/i.test(hand.name);
   for (const finger of hand.children) {
     if (/Thumb1$/i.test(finger.name)) {
-      if (!bridge) {
+      if (bridge) {
+        remember(finger);
+        finger.quaternion.setFromEuler(new THREE.Euler(-.76,0,.38));
+      } else {
         remember(finger);
         const t1Q = new THREE.Quaternion().setFromEuler(
           new THREE.Euler(0.55, 0, isLeft ? -0.42 : 0.42, 'XYZ')
@@ -1068,7 +1151,7 @@ function curlFingers(
     }
     if (!/(Index|Middle|Ring|Pinky)1$/i.test(finger.name)) continue;
     let joint: THREE.Object3D | undefined = finger;
-    for (const angle of !bridge ? [0.95, 1.18, 0.62] : [0.22, 0.23, 0.1]) {
+    for (const angle of !bridge ? [1.24, 1.42, 0.8] : [0.22, 0.23, 0.1]) {
       if (!joint) break;
       remember(joint);
       if(weight===1)joint.rotation.set(angle, 0, 0);
@@ -1173,7 +1256,7 @@ function holdWardrobeCue(root: THREE.Group, bones: HumanoidBones, metrics: ArmMe
 
 function alignHands(
   root: THREE.Group, holder: THREE.Group, bones: HumanoidBones, metrics: ArmMetrics,
-  line: WorldCueLine, weight: number
+  line: WorldCueLine, weight: number, dt: number
 ) {
   const { lShoulder, lElbow, lHand, rShoulder, rElbow, rHand } = bones;
   if (!lShoulder || !lElbow || !lHand || !rShoulder || !rElbow || !rHand) return;
@@ -1189,42 +1272,127 @@ function alignHands(
   for (const bone of [lShoulder, lElbow, lHand, rShoulder, rElbow, rHand]) remember(bone);
 
   root.updateMatrixWorld(true);
-  const { contact, tipWorld, buttDirWorld: axis } = line;
+  const { table, contact, tipWorld, buttDirWorld: axis } = line;
   const right = new THREE.Vector3(axis.z, 0, -axis.x).normalize();
   const up = new THREE.Vector3().crossVectors(axis, right);
   // Step into a long reach and straighten the back for a raised butt.
   const distance = root.worldToLocal(contact.clone()).z * -1;
   const shortReach = 1 - THREE.MathUtils.smoothstep(metrics.rUpperLen, 0.15, 0.24);
   const raised = THREE.MathUtils.smoothstep(axis.y * distance + shortReach * 0.18, 0.14, 0.46);
+  const jump = THREE.MathUtils.smoothstep(axis.y,.24,.72);
+  const steep = THREE.MathUtils.smoothstep(axis.y,.58,.91);
   if (bones.spine1 && bones.neck) {
     remember(bones.spine1);
     remember(bones.neck);
-    bones.spine1.rotateX(-raised * 0.52);
-    bones.neck.rotateX(raised * 0.38);
+    // Hinge forward over the cushion from the waist, with a counter
+    // rotation at the neck so the eyes stay on the ball.
+    bones.spine1.rotateX(-raised * .52 + jump*.2 + steep*.085);
+    bones.neck.rotateX(raised * .38 - jump*.24);
   }
   holder.position.z = -weight * Math.min(0.15, Math.max(0, distance - 1.35) + raised * 0.1);
   const left = lShoulder.getWorldPosition(new THREE.Vector3());
   const rear = rShoulder.getWorldPosition(new THREE.Vector3());
   // Centre the stance by shoulder width while leaving room for the shaft.
   const centre = left.clone().lerp(rear, 0.5);
-  const offset = THREE.MathUtils.clamp(contact.clone().sub(centre).dot(right) - 0.155, -0.16, 0.16);
+  holder.position.z -= weight*(jump*.035 + steep*.187);
+  if (steep) {
+    const q = root.getWorldQuaternion(new THREE.Quaternion());
+    rotateBoneAroundRigAxis(q,bones.spine2,0,1,0,.49*steep,remember);
+    // The pitch pass already saved the original neck rotation. Saving
+    // again here would accumulate pitch on every paused mixer frame.
+    rotateBoneAroundRigAxis(q,bones.neck,0,1,0,-.4*steep,() => {});
+    rotateBoneAroundRigAxis(q,bones.rClavicle,0,1,0,.57*steep,remember);
+  }
+  const offset = THREE.MathUtils.clamp(contact.clone().sub(centre).dot(right) -
+    (.105 + .12*THREE.MathUtils.smoothstep(axis.y,.12,.34) + .13*Math.sin(Math.PI*THREE.MathUtils.smoothstep(axis.y,.12,.49))), -.16, .21);
   holder.position.x = offset * weight;
+  // Keep the pelvis outside the wooden rail even when aiming diagonally.
+  // Project only the part of the step that would consume body clearance.
+  if (table) {
+    const position = root.localToWorld(holder.position.clone());
+    const dx = position.x-table.x, dz = position.z-table.z;
+    const gapX = Math.abs(dx)-table.rx, gapZ = Math.abs(dz)-table.rz;
+    const clearance = .20;
+    if (Math.max(gapX,gapZ)<clearance) {
+      if (gapX>gapZ) position.x = table.x+Math.sign(dx)*(table.rx+clearance);
+      else position.z = table.z+Math.sign(dz)*(table.rz+clearance);
+      holder.position.copy(root.worldToLocal(position));
+    }
+  }
   holder.updateMatrixWorld(true);
+  if (table || jump) {
+    const rigQ = root.getWorldQuaternion(new THREE.Quaternion());
+    const steps = aimFootwork(state,root,dt,weight);
+    // Move the front foot back under the knee instead of through the rail.
+    for (const [hip,knee,foot,side] of [
+      [bones.lHip,bones.lKnee,bones.lFoot,-1],[bones.rHip,bones.rKnee,bones.rFoot,1],
+    ] as const) {
+      if (!hip || !knee || !foot) continue;
+      for (const joint of [hip,knee,foot]) remember(joint);
+      const shoe = foot.getWorldQuaternion(new THREE.Quaternion());
+      const target = root.worldToLocal(foot.getWorldPosition(new THREE.Vector3()));
+      const footTarget = root.worldToLocal(steps[side===-1 ? 0 : 1].clone());
+      footTarget.y += .092;
+      target.lerp(footTarget,table ? 1 : jump);
+      solveTwoBoneXbotArmIK(hip,knee,foot,root.localToWorld(target),
+        new THREE.Vector3(side*.34,0,-.94).applyQuaternion(rigQ));
+      foot.quaternion.copy(knee.getWorldQuaternion(new THREE.Quaternion()).invert()).multiply(shoe);
+    }
+  }
   lShoulder.getWorldPosition(left);
   rShoulder.getWorldPosition(rear);
 
   const gripQ = new THREE.Quaternion().setFromRotationMatrix(
     new THREE.Matrix4().makeBasis(axis.clone().negate(), up.clone().negate(), right.clone().negate())
   );
+  const vertical = new THREE.Vector3(0,1,0);
+  const forward = axis.clone().setY(0).normalize().negate();
   const bridgeQ = new THREE.Quaternion().setFromRotationMatrix(
-    new THREE.Matrix4().makeBasis(right.clone().negate(), axis.clone().negate(), up.clone().negate())
+    new THREE.Matrix4().makeBasis(right.clone().negate(), forward, vertical.clone().negate())
   );
   // Roll the wrist under the cue as it rises above the shoulder.
   const rise = contact.y + axis.y * distance - rear.y;
   gripQ.premultiply(new THREE.Quaternion().setFromAxisAngle(axis,
-    -Math.PI * THREE.MathUtils.smoothstep(rise, 0.045, 0.31)));
+    -Math.PI * THREE.MathUtils.smoothstep(rise, -.26, .50)));
   const grip = palmOffset(rHand, false).applyQuaternion(gripQ);
-  const bridge = palmOffset(lHand, true).applyQuaternion(bridgeQ);
+  // Keep the fingertips just above the cloth independently of shaft elevation.
+  // A steep jump shot passes above the support hand during the draw.
+  const bed = table?.bed ?? line.ballCenter.y - line.ballCenter.distanceTo(contact);
+  const pitch = THREE.MathUtils.lerp(-.035,-.38,THREE.MathUtils.smoothstep(axis.y,0,.14));
+  bridgeQ.premultiply(new THREE.Quaternion().setFromAxisAngle(right,pitch))
+    .premultiply(new THREE.Quaternion().setFromAxisAngle(vertical,-.48));
+  const bridge = palmOffset(lHand,true).applyQuaternion(bridgeQ);
+  curlFingers(lHand,true,remember);
+  const inverseHand = lHand.getWorldQuaternion(new THREE.Quaternion()).invert();
+  const origin = lHand.getWorldPosition(new THREE.Vector3());
+  let bottom = 0;
+  for (const digit of lHand.children) {
+    if (!/(Index|Middle|Ring|Pinky)1$/i.test(digit.name)) continue;
+    const end = digit.children[0]?.children[0]?.children[0];
+    if (!end) continue;
+    const v = end.getWorldPosition(new THREE.Vector3()).sub(origin).applyQuaternion(inverseHand);
+    bottom = Math.min(bottom,v.applyQuaternion(bridgeQ).y);
+  }
+  // Allow a small game-style hover, lifting over the cushion if the
+  // finger span straddles the boundary of the cloth.
+  function supportAt(height: number) {
+    const wristY = height + .019 - bottom;
+    const armReach = (metrics.lUpperLen+metrics.lForeLen)*.974;
+    const horizontal = Math.sqrt(Math.max(0,armReach**2-(wristY-left.y)**2));
+    // Leave room beside the index finger when the shaft is below the thumb.
+    const clearance = .048*(1-THREE.MathUtils.smoothstep(axis.y,.08,.20));
+    const across = THREE.MathUtils.clamp(contact.clone().sub(bridge).sub(left).dot(right)-clearance,
+      -horizontal*.77,horizontal*.77);
+    const toward = Math.min(Math.sqrt(Math.max(0,horizontal**2-across**2)),
+      Math.max(0,contact.clone().sub(bridge).sub(left).dot(forward)-.24));
+    return left.clone().addScaledVector(right,across).addScaledVector(forward,toward).setY(wristY);
+  }
+  let support = supportAt(bed);
+  if (table) {
+    const inset = Math.min(table.clothX-Math.abs(support.x-table.x),
+      table.clothZ-Math.abs(support.z-table.z));
+    support = supportAt(THREE.MathUtils.lerp(table.rail,bed,THREE.MathUtils.smoothstep(inset,.02,.13)));
+  }
 
   // Intersect each wrist's reach sphere with its line parallel to the cue.
   // Reserve space for the entire stroke before choosing a fixed wrap point.
@@ -1234,11 +1402,10 @@ function alignHands(
     const half = Math.sqrt(Math.max(0, (length * 0.97) ** 2 - delta.lengthSq() + centre ** 2));
     return { centre, half, perpendicular: Math.sqrt(Math.max(0, delta.lengthSq() - centre ** 2)) };
   }
-  const l = reach(left, bridge, metrics.lUpperLen + metrics.lForeLen);
   const r = reach(rear, grip, metrics.rUpperLen + metrics.rForeLen);
-  const bridgeAt = Math.max(0.255, l.centre - l.half * 0.94);
+  const bridgeAt = support.clone().add(bridge).sub(contact).dot(axis);
   const reserved = cueTravel(1, 0);
-  const bias = THREE.MathUtils.lerp(0.055, 0.18, THREE.MathUtils.smoothstep(r.half, 0.36, 0.5));
+  const bias = THREE.MathUtils.lerp(.055, -.062, THREE.MathUtils.smoothstep(axis.y,.04,.26));
   const preferred = r.centre + THREE.MathUtils.clamp(r.half - reserved, -0.065, bias);
   // Avoid folding the elbow through itself when the shaft passes near the shoulder.
   const inner = Math.abs(metrics.rUpperLen - metrics.rForeLen) + 0.01;
@@ -1255,12 +1422,36 @@ function alignHands(
     solveTwoBoneXbotArmIK(upper, elbow, hand, target, pole);
     hand.quaternion.copy(elbow.getWorldQuaternion(new THREE.Quaternion()).invert()).multiply(orientation);
   }
-  place(lShoulder, lElbow, lHand, contact.clone().addScaledVector(axis, bridgeAt).sub(bridge),
+  place(lShoulder, lElbow, lHand, support,
     right.clone().negate().addScaledVector(up, -0.35), bridgeQ);
-  place(rShoulder, rElbow, rHand, tipWorld.clone().addScaledVector(axis, gripAt).sub(grip),
-    axis.clone().addScaledVector(up, 0.68).addScaledVector(right, 0.65), gripQ);
+  const handle = tipWorld.clone().addScaledVector(axis,gripAt);
+  // The elbow bends outwards on the shooting side. The wrist rolls
+  // around the cue independently so it cannot drag the elbow behind the head.
+  const high = THREE.MathUtils.smoothstep(rise,-.25,.025);
+  const swing = Math.sin(Math.PI*high);
+  const pole = right.clone().multiplyScalar(1.35*(1-.82*swing)).addScaledVector(axis,.5+.72*swing)
+    .addScaledVector(up,1.15-2.25*high);
+  // Solve to the palm first, including the length from wrist to grip.
+  // Starting directly at the wrist can flip the bend plane on a short reach.
+  const direction = handle.clone().sub(rear);
+  const reachToGrip = Math.max(.001,direction.length());
+  direction.divideScalar(reachToGrip);
+  const upper = metrics.rUpperLen;
+  const lower = metrics.rForeLen + grip.length();
+  const centreAlong = THREE.MathUtils.clamp(
+    (upper*upper + reachToGrip*reachToGrip - lower*lower)/(2*reachToGrip),-upper,upper);
+  const bend = pole.clone().projectOnPlane(direction).normalize();
+  const elbow = rear.clone().addScaledVector(direction,centreAlong)
+    .addScaledVector(bend,Math.sqrt(Math.max(0,upper*upper-centreAlong*centreAlong)));
+  const fingers = handle.clone().sub(elbow).projectOnPlane(axis);
+  if (fingers.lengthSq()>.0001) {
+    fingers.normalize();
+    const shaftX = axis.clone().negate();
+    gripQ.setFromRotationMatrix(new THREE.Matrix4().makeBasis(shaftX,fingers,shaftX.clone().cross(fingers)));
+    grip.copy(palmOffset(rHand,false)).applyQuaternion(gripQ);
+  }
+  place(rShoulder,rElbow,rHand,handle.sub(grip),elbow.sub(rear),gripQ);
 
-  curlFingers(lHand, true, remember);
   curlFingers(rHand, false, remember);
   state.offset.copy(holder.position);
   for (const [bone, original] of pose) {
@@ -1271,11 +1462,86 @@ function alignHands(
   return gripAt;
 }
 
-const sitPoses = new WeakMap<THREE.Group, Map<THREE.Object3D, THREE.Quaternion>>();
+// Keep stride phase from the authored walk. Redirect ankle travel in the
+// avatar frame, independently of camera yaw and the upper-body cue pose.
+interface Gait {
+  last: THREE.Vector3;
+  lateral: number;
+  forward: number;
+  seated: number;
+  carryWeight: number;
+  saved: Map<THREE.Object3D, THREE.Quaternion>;
+}
+const gaits = new WeakMap<THREE.Group, Gait>();
 const _sitRootQ = new THREE.Quaternion();
 const _sitParentInvQ = new THREE.Quaternion();
 const _sitAxis = new THREE.Vector3();
 const _sitDeltaQ = new THREE.Quaternion();
+
+function updateGait(root: THREE.Group, walk: boolean, sitting: boolean, carry: boolean, dt: number) {
+  let state = gaits.get(root);
+  if (!state) {
+    state = { last: root.position.clone(), lateral: 0, forward: 1,
+      seated: sitting ? 1 : 0, carryWeight: carry ? 1 : 0, saved: new Map() };
+    gaits.set(root, state);
+  }
+  state.saved.forEach((q, bone) => bone.quaternion.copy(q));
+  state.saved.clear();
+  state.carryWeight = THREE.MathUtils.damp(state.carryWeight, carry ? 1 : 0, 14, dt);
+  const dx = root.position.x - state.last.x, dz = root.position.z - state.last.z;
+  state.last.copy(root.position);
+  const len = Math.hypot(dx, dz);
+  if (walk && len > .0001 && len < Math.max(.15, 5 * dt)) {
+    const c = Math.cos(root.rotation.y), s = Math.sin(root.rotation.y);
+    state.lateral = THREE.MathUtils.damp(state.lateral, (dx*c-dz*s)/len, 15, dt);
+    state.forward = THREE.MathUtils.damp(state.forward, -(dz*c+dx*s)/len, 15, dt);
+  } else {
+    state.lateral = THREE.MathUtils.damp(state.lateral, 0, 12, dt);
+    state.forward = THREE.MathUtils.damp(state.forward, 1, 12, dt);
+  }
+  state.seated = THREE.MathUtils.clamp(state.seated + dt * (sitting ? 2.6 : -3.4), 0, 1);
+  return state;
+}
+
+function steerSteps(root: THREE.Group, bones: HumanoidBones, gait: Gait, weight: number) {
+  const { lateral, forward, saved } = gait;
+  if (weight <= 0) return;
+  const q = root.getWorldQuaternion(new THREE.Quaternion());
+  const dirSign = forward < -.25 ? -1 : 1;
+  const turnAngle = -dirSign * THREE.MathUtils.clamp(
+    Math.atan2(lateral, Math.max(.26, Math.abs(forward))) * .78,
+    -.82,
+    .82
+  ) * weight;
+  const rememberBone = (bone: THREE.Object3D) => {
+    if (!saved.has(bone)) saved.set(bone, bone.quaternion.clone());
+  };
+  rotateBoneAroundRigAxis(q, bones.pelvis, 0, 1, 0, turnAngle, rememberBone);
+  rotateBoneAroundRigAxis(q, bones.spine1, 0, 1, 0, -turnAngle * .42, rememberBone);
+  rotateBoneAroundRigAxis(q, bones.neck, 0, 1, 0, -turnAngle * .24, rememberBone);
+  const qTurn = q.clone().multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), turnAngle));
+  const inverse = qTurn.clone().invert();
+  const strideDrive = Math.hypot(forward, lateral * .75) * (forward < -.25 ? -.82 : 1);
+  for (const [hip,knee,foot,sign] of [
+    [bones.lHip,bones.lKnee,bones.lFoot,-1], [bones.rHip,bones.rKnee,bones.rFoot,1],
+  ] as const) {
+    if (!hip || !knee || !foot) continue;
+    for (const bone of [hip,knee,foot]) rememberBone(bone);
+    const start = hip.getWorldPosition(new THREE.Vector3());
+    const stride = foot.getWorldPosition(new THREE.Vector3()).sub(start).applyQuaternion(inverse);
+    const footQ = foot.getWorldQuaternion(new THREE.Quaternion());
+    // Keep feet cleanly separated in the turned hip frame so legs never cross or crab-shuffle.
+    const hipX = start.clone().sub(root.getWorldPosition(new THREE.Vector3())).applyQuaternion(inverse).x;
+    const minSep = .085;
+    stride.x = sign * Math.max(minSep, sign * (hipX + stride.x)) - hipX;
+    stride.z *= strideDrive;
+    const target = stride.applyQuaternion(qTurn).add(start);
+    solveTwoBoneXbotArmIK(hip,knee,foot,target,
+      new THREE.Vector3(sign*.22,0,-1).applyQuaternion(qTurn));
+    foot.quaternion.copy(knee.getWorldQuaternion(new THREE.Quaternion()).invert()).multiply(footQ);
+    for (const bone of [hip,knee,foot]) bone.quaternion.slerp(saved.get(bone)!,1-weight);
+  }
+}
 
 function rotateBoneAroundRigAxis(
   rootWorldQ: THREE.Quaternion,
@@ -1296,61 +1562,102 @@ function rotateBoneAroundRigAxis(
   bone.updateMatrixWorld(false);
 }
 
-const _sitPelvisPos = new THREE.Vector3();
-
-function applySittingPose(
-  root: THREE.Group,
-  modelHolder: THREE.Group,
-  bones: HumanoidBones,
-  isGentleman: boolean
-) {
-  const saved = new Map<THREE.Object3D, THREE.Quaternion>();
-  const remember = (b: THREE.Object3D) => {
-    if (!saved.has(b)) saved.set(b, b.quaternion.clone());
-  };
-  modelHolder.position.set(0, 0, 0);
-  root.updateWorldMatrix(true, true);
-  root.getWorldQuaternion(_sitRootQ);
-
-  // Measure actual hip-joint height (lHip/rHip) so thighs/glutes rest flush on the 0.44m cushion
-  // regardless of each character's Hips-to-UpLeg vertical offset.
-  let targetDropY = -0.22;
-  if (bones.lHip && bones.rHip) {
-    const pL = new THREE.Vector3();
-    const pR = new THREE.Vector3();
-    bones.lHip.getWorldPosition(pL);
-    bones.rHip.getWorldPosition(pR);
-    const standingHipY = 0.5 * (pL.y + pR.y) - root.position.y;
-    if (standingHipY > 0.45 && standingHipY < 1.25) {
-      const targetHipY = isGentleman ? 0.474 : 0.495;
-      targetDropY = Math.min(-0.08, Math.max(-0.55, targetHipY - standingHipY));
-    }
-  } else {
-    const pelvis = bones.pelvis ?? bones.root;
-    if (pelvis) {
-      pelvis.getWorldPosition(_sitPelvisPos);
-      const standingPelvisY = _sitPelvisPos.y - root.position.y;
-      if (standingPelvisY > 0.45 && standingPelvisY < 1.25) {
-        targetDropY = Math.min(-0.08, Math.max(-0.55, (isGentleman ? 0.54 : 0.575) - standingPelvisY));
+// Linear skinning loses volume where thigh and pelvis weights mix at a
+// right angle. Build one relative corrective per source mesh (both LODs).
+// Only the influence belongs to an individual avatar.
+const lapShapes = new WeakMap<THREE.BufferGeometry,THREE.BufferGeometry>();
+const lapMeshes = new WeakMap<THREE.Group,THREE.SkinnedMesh[]>();
+export function prepareLapShape(holder: THREE.Group,bones: HumanoidBones) {
+  if (!bones.lHip || !bones.rHip) return;
+  const centre = bones.lHip.getWorldPosition(new THREE.Vector3())
+    .lerp(bones.rHip.getWorldPosition(new THREE.Vector3()),.5);
+  const meshes: THREE.SkinnedMesh[] = [];
+  holder.traverse(mesh => {
+    if (!(mesh instanceof THREE.SkinnedMesh) || mesh.geometry.morphAttributes.position) return;
+    const original: THREE.BufferGeometry = mesh.geometry;
+    let shape = lapShapes.get(original);
+    if (!shape) {
+      const {position,skinIndex,skinWeight} = original.attributes;
+      const left = mesh.skeleton.bones.indexOf(bones.lHip as THREE.Bone);
+      const right = mesh.skeleton.bones.indexOf(bones.rHip as THREE.Bone);
+      if (left < 0 || right < 0 || !skinWeight) return;
+      const delta = new THREE.BufferAttribute(new Float32Array(position.count*3),3);
+      const v = new THREE.Vector3(), offset = new THREE.Vector3();
+      const inverse = new THREE.Matrix3().setFromMatrix4(mesh.matrixWorld).invert();
+      const smooth = THREE.MathUtils.smoothstep;
+      for (let i=0; i<position.count; i++) {
+        v.fromBufferAttribute(position,i).applyMatrix4(mesh.matrixWorld).sub(centre);
+        if (Math.abs(v.y)>.21 || Math.abs(v.x)>.235 || Math.abs(v.z)>.21) continue;
+        let thigh = 0;
+        for (let k=0; k<4; k++) {
+          const joint = skinIndex.getComponent(i,k);
+          if (joint===left || joint===right) thigh += skinWeight.getComponent(i,k);
+        }
+        const falloff = (1-smooth(Math.abs(v.y),.065,.21))*(1-smooth(Math.abs(v.x),.14,.235));
+        const radial = .24 * 4*thigh*(1-thigh)*falloff;
+        const front = smooth(-v.z,.01,.085)*(1-smooth(Math.abs(v.x),.02,.125))*falloff;
+        offset.set(0,v.y*radial,v.z*radial-.028*front).applyMatrix3(inverse);
+        delta.setXYZ(i,offset.x,offset.y,offset.z);
       }
+      shape = original.clone();
+      shape.morphTargetsRelative = true;
+      delta.name = 'Seated';
+      shape.morphAttributes.position = [delta];
+      lapShapes.set(original,shape);
     }
+    mesh.geometry = shape;
+    mesh.updateMorphTargets();
+    meshes.push(mesh);
+  });
+  lapMeshes.set(holder,meshes);
+}
+
+function applySittingPose(root: THREE.Group, holder: THREE.Group, bones: HumanoidBones, gait: Gait) {
+  const {lHip, rHip} = bones;
+  if (!lHip || !rHip) return;
+  const weight = THREE.MathUtils.smoothstep(gait.seated,0,1);
+  const saved = new Map<THREE.Object3D, THREE.Quaternion>();
+  const remember = (bone: THREE.Object3D) => {
+    if (!saved.has(bone)) saved.set(bone,bone.quaternion.clone());
+    if (!gait.saved.has(bone)) gait.saved.set(bone,bone.quaternion.clone());
+  };
+  root.updateWorldMatrix(true,true);
+  const rotation = root.getWorldQuaternion(_sitRootQ);
+  const local = (bone: THREE.Object3D) => root.worldToLocal(bone.getWorldPosition(new THREE.Vector3()));
+  const drop = .53 - (local(lHip).y + local(rHip).y)*.5;
+  holder.position.y = drop;
+  holder.updateMatrixWorld(true);
+  // Share hip flexion with the pelvis instead of folding the entire
+  // trouser seam around a stationary hip joint.
+  rotateBoneAroundRigAxis(rotation,bones.pelvis,1,0,0,.24,remember);
+  rotateBoneAroundRigAxis(rotation,bones.spine1,1,0,0,-.13,remember);
+  for (const [hip,knee,foot,upper,elbow,hand,sign] of [
+    [lHip,bones.lKnee,bones.lFoot,bones.lShoulder,bones.lElbow,bones.lHand,-1],
+    [rHip,bones.rKnee,bones.rFoot,bones.rShoulder,bones.rElbow,bones.rHand,1],
+  ] as const) {
+    if (!knee || !foot || !upper || !elbow || !hand) continue;
+    for (const bone of [hip,knee,foot,upper,elbow,hand]) remember(bone);
+    const origin = local(hip);
+    const thigh = origin.distanceTo(local(knee));
+    const shoe = foot.getWorldQuaternion(new THREE.Quaternion());
+    const ankle = new THREE.Vector3(sign*.235,.105,origin.z-thigh-.045);
+    solveTwoBoneXbotArmIK(hip,knee,foot,root.localToWorld(ankle),
+      new THREE.Vector3(sign*.22,0,-1).applyQuaternion(rotation));
+    foot.quaternion.copy(knee.getWorldQuaternion(new THREE.Quaternion()).invert()).multiply(shoe);
+    // Separate lap targets follow the solved thigh, including short and long rigs.
+    const wrist = origin.lerp(local(knee),.63);
+    wrist.y += .116;
+    wrist.x += sign*.024;
+    solveTwoBoneXbotArmIK(upper,elbow,hand,root.localToWorld(wrist),
+      new THREE.Vector3(sign*.64,-.68,1).applyQuaternion(rotation));
+    hand.quaternion.copy(elbow.getWorldQuaternion(new THREE.Quaternion()).invert())
+      .multiply(rotation).multiply(new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(-1.67,sign*.12,0,'YXZ')));
+    hand.rotateY(Math.PI);
+    restDigits(hand,remember);
   }
-
-  // Relaxed seated posture: thighs forward (+84 deg around rig +X), shins slightly forward (-72 deg) to clear sofa front lip cleanly
-  rotateBoneAroundRigAxis(_sitRootQ, bones.lHip, 1, 0, 0, 1.47, remember);
-  rotateBoneAroundRigAxis(_sitRootQ, bones.lHip, 0, 1, 0, 0.11, remember);
-  rotateBoneAroundRigAxis(_sitRootQ, bones.rHip, 1, 0, 0, 1.47, remember);
-  rotateBoneAroundRigAxis(_sitRootQ, bones.rHip, 0, 1, 0, -0.11, remember);
-  rotateBoneAroundRigAxis(_sitRootQ, bones.lKnee, 1, 0, 0, -1.26, remember);
-  rotateBoneAroundRigAxis(_sitRootQ, bones.rKnee, 1, 0, 0, -1.26, remember);
-  rotateBoneAroundRigAxis(_sitRootQ, bones.spine1, 1, 0, 0, -0.10, remember);
-  rotateBoneAroundRigAxis(_sitRootQ, bones.lShoulder, 1, 0, 0, 0.24, remember);
-  rotateBoneAroundRigAxis(_sitRootQ, bones.rShoulder, 1, 0, 0, 0.24, remember);
-  rotateBoneAroundRigAxis(_sitRootQ, bones.lElbow, 1, 0, 0, 0.42, remember);
-  rotateBoneAroundRigAxis(_sitRootQ, bones.rElbow, 1, 0, 0, 0.42, remember);
-
-  modelHolder.position.set(0, targetDropY, 0);
-  sitPoses.set(root, saved);
+  holder.position.y *= weight;
+  for (const [bone,base] of saved) bone.quaternion.slerp(base,1-weight);
 }
 
 /**
@@ -1442,15 +1749,20 @@ export function updateNativeMixamoRig(opts: {
     worldCue = null,
   } = opts;
 
-  const prevSit = sitPoses.get(root);
-  if (prevSit) {
-    prevSit.forEach((q, bone) => bone.quaternion.copy(q));
-    sitPoses.delete(root);
+  const gait = updateGait(
+    root,
+    mode === 'walk',
+    mode === 'sit',
+    mode !== 'aim' && mode !== 'sit' && !emote,
+    Math.max(0, dt)
+  );
+  for (const mesh of lapMeshes.get(modelHolder) ?? []) {
+    mesh.morphTargetInfluences![0] = THREE.MathUtils.smoothstep(gait.seated,0,1);
   }
   const carry = carryPoses.get(root);
   carry?.forEach((q, bone) => bone.quaternion.copy(q));
   carry?.clear();
-  if (carry && (mode === 'aim' || mode === 'sit' || emote)) carryPoses.delete(root);
+  if (carry && gait.carryWeight <= 0.005) carryPoses.delete(root);
   const previous = aimPoses.get(root);
   previous?.base.forEach((q, bone) => bone.quaternion.copy(q));
   const animBaseMode: SharedAnimKey = mode === 'sit' ? 'idle' : mode;
@@ -1509,21 +1821,27 @@ export function updateNativeMixamoRig(opts: {
 
   if (mode !== 'aim' || !worldCue) {
     const fade = anim.actions.aim.getEffectiveWeight();
-    if (previous && fade > 0 && anim.actions.aim.enabled) {
-      modelHolder.position.copy(previous.offset).multiplyScalar(fade);
-      for (const [bone, solved] of previous.solved) {
-        previous.base.get(bone)!.copy(bone.quaternion);
+    const aimActive = Boolean(previous && fade > 0 && anim.actions.aim.enabled);
+    if (aimActive) {
+      modelHolder.position.copy(previous!.offset).multiplyScalar(fade);
+      for (const [bone, solved] of previous!.solved) {
+        previous!.base.get(bone)!.copy(bone.quaternion);
         bone.quaternion.slerp(solved, fade);
       }
     } else {
       aimPoses.delete(root);
     }
+    const aimFade = aimActive ? fade : 0;
+    if (!emote && anim.actions.walk.isScheduled() && anim.actions.walk.enabled) {
+      steerSteps(root, bones, gait, anim.actions.walk.getEffectiveWeight() * (1 - aimFade));
+    }
     if (mode === 'sit') {
-      applySittingPose(root, modelHolder, bones, true);
+      applySittingPose(root, modelHolder, bones, gait);
       return null;
     }
     if (mode !== 'aim') {
-      if (!emote && !aimPoses.has(root)) {
+      const effectiveCarry = gait.carryWeight * (1 - aimFade);
+      if (effectiveCarry > 0.005) {
         const base = carry ?? new Map<THREE.Object3D, THREE.Quaternion>();
         carryPoses.set(root, base);
         const remember = (bone: THREE.Object3D) => {
@@ -1543,17 +1861,37 @@ export function updateNativeMixamoRig(opts: {
         if (!rightBusy) {
           flareIdleArmOutward(root, bones.rClavicle, bones.rShoulder, bones.rHand, flareDeg, remember);
         }
+        if (effectiveCarry < 0.999) {
+          const solved = new THREE.Quaternion();
+          for (const [bone, orig] of base) {
+            solved.copy(bone.quaternion);
+            bone.quaternion.copy(orig).slerp(solved, effectiveCarry);
+          }
+        }
       }
+      if (gait.seated > 0) applySittingPose(root,modelHolder,bones,gait);
       return null;
     }
   }
 
   if (worldCue) {
-    const gripAt = alignHands(root, modelHolder, bones, opts.armMetrics, worldCue, activeAct.getEffectiveWeight());
+    // A steep shaft can pass above the entire avatar on a long shot.
+    // Limit only the third-person mesh, preserving the contact, azimuth
+    // and stroke travel. The simulation still uses the original shot.
+    const {contact, buttDirWorld, tipWorld} = worldCue;
+    const distance = -root.worldToLocal(contact.clone()).z;
+    const maxTilt = Math.atan2(.63, Math.max(.01,distance-.52));
+    let visual = worldCue;
+    if (buttDirWorld.y > Math.sin(maxTilt)) {
+      const travel = tipWorld.clone().sub(contact).dot(buttDirWorld);
+      const direction = buttDirWorld.clone().setY(0).setLength(Math.cos(maxTilt)).setY(Math.sin(maxTilt));
+      visual = {...worldCue, buttDirWorld:direction, tipWorld:contact.clone().addScaledVector(direction,travel)};
+    }
+    const gripAt = alignHands(root, modelHolder, bones, opts.armMetrics, visual, activeAct.getEffectiveWeight(), dt);
     return {
       gripAt,
-      tipPosRig: root.worldToLocal(_cueTip.copy(worldCue.tipWorld)),
-      buttDirRig: _cueButt.copy(worldCue.buttDirWorld).transformDirection(root.matrixWorld.clone().invert()),
+      tipPosRig: root.worldToLocal(_cueTip.copy(visual.tipWorld)),
+      buttDirRig: _cueButt.copy(visual.buttDirWorld).transformDirection(root.matrixWorld.clone().invert()),
     };
   }
 

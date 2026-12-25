@@ -20,6 +20,10 @@ export const CHAMPION_SALE_DISCOUNT_PCT = 0;
 export const CHAMPION_ORIGINAL_PRICES: Record<ChampionId, number> = {
   redflame: 0,
   streetman: 1599,
+  stallion: 1999,
+  nguuma: 1999,
+  mandan: 1999,
+  mactuoc: 1999,
 };
 
 export const CHAMPION_PRICES: Record<ChampionId, number> = {
@@ -175,10 +179,11 @@ export function normalizeShopCatalog(raw: unknown): ShopCatalogConfig {
       continue;
     }
     const entry = (rawChamps[id] ?? (id === 'streetman' ? rawChamps.banhkha : undefined)) as Record<string, unknown> | undefined;
-    const base =
+    const parsedBase =
       entry && Number.isFinite(Number(entry.basePrice))
         ? Math.max(0, Math.min(500_000, Math.round(Number(entry.basePrice))))
-        : CHAMPION_ORIGINAL_PRICES[id];
+        : 0;
+    const base = parsedBase > 0 ? parsedBase : CHAMPION_ORIGINAL_PRICES[id];
     const discountPct =
       entry && Number.isFinite(Number(entry.discountPct))
         ? Math.max(0, Math.min(100, Math.round(Number(entry.discountPct))))

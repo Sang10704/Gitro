@@ -20,6 +20,7 @@ import {
 } from './ProceduralCueAndBalls';
 import { getMapDefinition, type MapLightingPreset } from '../scene/MapConfig';
 import {
+  prepareLapShape,
   captureArmMetrics,
   captureRestBoneAxes,
   createNativeMixamoAnimator,
@@ -570,6 +571,7 @@ export class AssetLoader {
     root.rotation.set(0, 0, 0);
     root.updateMatrixWorld(true);
 
+    if (isNativeMixamo) prepareLapShape(modelHolder,bones);
     const restFrames = captureRestBoneAxes(root, bones);
     const armMetrics = captureArmMetrics(root, bones);
 
@@ -651,7 +653,6 @@ function restPose(rig:ChampionRig,still:boolean,dt:number,age?:number,reduced=fa
   let p=restStates.get(rig);
   const first=!p;
   if(!p){
-    if(!still)return;
     p={elapsed:0,tip:wardrobeTip.clone(),grounded:0,across:0,weight:1,sword:rig.cueId==='katana'};
     restStates.set(rig,p);
   }
@@ -671,7 +672,7 @@ function restPose(rig:ChampionRig,still:boolean,dt:number,age?:number,reduced=fa
   const step=Math.min(1,Math.max(0,dt)*4);
   // Lift off the floor before letting the walk cycle swing the arm.
   const releasing=!still&&(p.grounded>0||p.across>0);
-  if(!releasing)p.weight=THREE.MathUtils.clamp(p.weight+(still?step:-step),0,1);
+  if(!releasing)p.weight=THREE.MathUtils.clamp(p.weight+(still?step:-step),.78,1);
   const approach=(value:number,target:number)=>{
     if(first)return target;
     const limit=dt*(still?2.1:1.65);
@@ -687,6 +688,30 @@ function restPose(rig:ChampionRig,still:boolean,dt:number,age?:number,reduced=fa
   }else if(p.grounded)p.tip.lerp(new THREE.Vector3(-.035,1,-.04),p.grounded).normalize();
   if(p.across)p.tip.lerp(new THREE.Vector3(-.856,.51,-.072),p.across).normalize();
   return p.weight>0?p:undefined;
+}
+
+// Redirect axial wrist rotation into the forearm. Counter-rotate the hand
+// exactly so IK contact points and attached props stay in world space.
+const wristBases = new WeakMap<THREE.Object3D, THREE.Quaternion>();
+function relaxWrists(rig: ChampionRig) {
+  const b = rig.bones;
+  for (const [arm,hand] of [[b.lElbow,b.lHand],[b.rElbow,b.rHand]]) {
+    if (!arm || !hand || hand.parent !== arm) continue;
+    const rest = rig.restFrames.get(hand);
+    if (!rest) continue;
+    const delta = hand.quaternion.clone().multiply(rest.restQ.clone().invert());
+    const axis = hand.position.clone().normalize();
+    const projection = delta.x*axis.x + delta.y*axis.y + delta.z*axis.z;
+    const roll = 2*Math.atan2(delta.w < 0 ? -projection : projection,Math.abs(delta.w));
+    for (const bone of [arm,hand]) {
+      let base = wristBases.get(bone);
+      if (!base) wristBases.set(bone,base = new THREE.Quaternion());
+      base.copy(bone.quaternion);
+    }
+    const q = new THREE.Quaternion().setFromAxisAngle(axis,roll*.78);
+    arm.quaternion.multiply(q);
+    hand.quaternion.premultiply(q.invert());
+  }
 }
 
 export function poseChampionAvatar(
@@ -728,7 +753,13 @@ export function poseChampionAvatar(
 
   // Keep the reel and thick bamboo butt clear of the jacket and legs.
   const raisedGrip = opts.wardrobe || (showCue && (rig.cueId === 'pointer' || rig.cueId === 'phonglon' || rig.cueId === 'angler' || rig.cueId === 'recon' ||
-    ((rig.info.id === 'redflame'||rig.info.id==='streetman') && rig.cueId === 'dongson')) && (mode === 'idle' || mode === 'walk'));
+    rig.cueId === 'dongson') && (mode === 'idle' || mode === 'walk'));
+  for (const bone of [rig.bones.lElbow,rig.bones.lHand,rig.bones.rElbow,rig.bones.rHand]) {
+    if (bone) {
+      const base = wristBases.get(bone);
+      if (base) bone.quaternion.copy(base);
+    }
+  }
   restoreSmokePose(rig);
   const {head,neck} = rig.bones;
   const prior = gaze.get(rig);
@@ -738,7 +769,7 @@ export function poseChampionAvatar(
   }
   const isCueFlex = emote?.id === 'cue_flex';
   const bodyEmote = isCueFlex ? null : emote;
-  const canRest=opts.matchCarry && rig.nativeMixamoAnim && showCue && !emote && !worldCue && (mode==='idle'||mode==='walk');
+  const canRest=opts.matchCarry && rig.nativeMixamoAnim && (showCue || isCueFlex) && !bodyEmote && !worldCue && (mode==='idle'||mode==='walk');
   if(!canRest)restStates.delete(rig);
   const carry=canRest?restPose(rig,mode==='idle'&&walkSpeed<.08,dt,opts.syncedIdleAge,opts.reducedMotion):undefined;
   const aimCue = rig.nativeMixamoAnim
@@ -795,17 +826,19 @@ export function poseChampionAvatar(
     gaze.set(rig,turn);
   } else if (prior) gaze.delete(rig);
   const needsCue = rig.cueId === 'pointer' || rig.cueId === 'katana' || rig.cueId === 'phonglon' || rig.cueId === 'dongson' || rig.cueId === 'angler' || rig.cueId === 'recon';
-  const idle = mode === 'idle' && walkSpeed < .08 && !bodyEmote && !worldCue;
+  const idle = (mode === 'idle' || mode === 'sit') && walkSpeed < .08 && !bodyEmote && !worldCue;
   const forceCueActionTime = isCueFlex && mode !== 'aim' && mode !== 'sit' ? emote!.time : undefined;
   const actionControlsCue = updateIdleSmoke(
     rig,
-    forceCueActionTime !== undefined || (idle && (showCue || !needsCue)) ? (opts.idleClock ?? performance.now() / 1000) : undefined,
+    forceCueActionTime !== undefined || (idle && (mode === 'sit' || showCue || !needsCue)) ? (opts.idleClock ?? performance.now() / 1000) : undefined,
     mode === 'walk' && !bodyEmote && forceCueActionTime === undefined ? dt : undefined,
     opts.syncedIdleAge,
     raisedGrip || !!carry,
     opts.onIdleSound,
-    forceCueActionTime
+    forceCueActionTime,
+    mode === 'sit'
   );
+  if (rig.nativeMixamoAnim) relaxWrists(rig);
   const activeEmoteHidesCue = Boolean(bodyEmote && mode !== 'aim');
   rig.cueAnchor.visible = (showCue || isCueFlex) && !activeEmoteHidesCue && mode !== 'sit';
   if (!rig.cueAnchor.visible || actionControlsCue) return;

@@ -1,3 +1,4 @@
+import { MIN_PLAYER_SEPARATION } from '../physics/TableCollision';
 import { TableBloom } from '../scene/TableBloom';
 import { cueTravel, sampleStroke } from '../scene/CueStroke';
 import * as T from 'three';
@@ -945,6 +946,11 @@ export class HallSession {
       }
     }
 
+    function chairOccupied(index: number) {
+      for (const other of remotes.values()) if (other.seatChair === index) return true;
+      return false;
+    }
+
     function sitOnChair(chairIdx: number) {
       if (seatChairIdx === chairIdx) {
         standUpFromChair();
@@ -952,7 +958,7 @@ export class HallSession {
         return;
       }
       const ch = hallChairs[chairIdx];
-      if (!ch) return;
+      if (!ch || chairOccupied(chairIdx)) return;
       seatChairIdx = chairIdx;
       pos.x = ch.x;
       pos.z = ch.z;
@@ -2636,11 +2642,22 @@ export class HallSession {
         const s = Math.sin(camYaw);
         const vx = (r * c - f * s) * step;
         const vz = (-f * c - r * s) * step;
+        const startX = pos.x, startZ = pos.z;
         move(hall, pos, vx, vz);
-        walkSpeed = speed;
-        const targetYaw = Math.atan2(-vx, -vz);
-        const diff = Math.atan2(Math.sin(targetYaw - avatarYaw), Math.cos(targetYaw - avatarYaw));
-        avatarYaw += diff * Math.min(1, 14 * dt);
+        // Slide along neighbouring players, respecting the hall walls and furniture.
+        for (const other of remotes.values()) {
+          const seat = hallChairs[other.seatChair];
+          const dx = pos.x - (seat?.x ?? other.curX), dz = pos.z - (seat?.z ?? other.curZ);
+          const distance = Math.hypot(dx,dz);
+          if (distance < MIN_PLAYER_SEPARATION && distance > .0001) {
+            const push = Math.min(step, MIN_PLAYER_SEPARATION-distance)/distance;
+            move(hall,pos,dx*push,dz*push);
+          }
+        }
+        walkSpeed = Math.min(speed, Math.hypot(pos.x-startX,pos.z-startZ)/dt);
+        // Keep the torso looking along the camera while sidestepping/backpedalling.
+        const diff = Math.atan2(Math.sin(camYaw-avatarYaw),Math.cos(camYaw-avatarYaw));
+        avatarYaw += diff * (1-Math.exp(-12*dt));
       } else {
         walkSpeed = 0;
       }
@@ -2672,7 +2689,7 @@ export class HallSession {
       let bestCh = 1.4;
       for (let i = 0; i < chairs.length; i++) {
         const d = Math.hypot(pos.x - chairs[i].x, pos.z - chairs[i].z);
-        if (d < bestCh) {
+        if (d < bestCh && !chairOccupied(i)) {
           bestCh = d;
           nearChairIdx = i;
         }

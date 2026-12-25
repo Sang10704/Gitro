@@ -16,7 +16,7 @@ const clean = (value, fallback = 'Cơ thủ', allowAdmin = false) => {
 };
 const champion = id => {
   const s = id === 'banhkha' ? 'streetman' : id;
-  return ['redflame', 'streetman'].includes(s) ? s : 'redflame';
+  return ['redflame', 'streetman', 'stallion', 'nguuma', 'mandan', 'mactuoc'].includes(s) ? s : 'redflame';
 };
 const cue = id => ['classic','carbon','pvc','bamboo','mop','tube','ruler','katana','phonglon','pointer', 'angler','dongson','recon','flux','silverbolt','goldpearl','platcrystal','diamondice','mastercrimson'].includes(id) ? id : 'classic';
 export const VALID_MAPS = ['club', 'football', 'square', 'modern', 'intersection'];

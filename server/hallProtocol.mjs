@@ -5,7 +5,7 @@ export const HALL_MAX_PLAYERS = 12;
 export const HALL_UNLOCK_THRESHOLD = 6; // 50% of 12
 export const HALL_CLOSE_HYSTERESIS = 4; // Keep secondary hall open until empty & previous <= 4
 
-const VALID_HALL_CHAMPS = new Set(['redflame', 'streetman']);
+const VALID_HALL_CHAMPS = new Set(['redflame', 'streetman', 'stallion', 'nguuma', 'mandan', 'mactuoc']);
 const VALID_HALL_CUES = new Set([
   'classic', 'carbon', 'pvc', 'bamboo', 'mop', 'tube', 'ruler', 'katana',
   'phonglon', 'pointer', 'angler', 'dongson', 'recon', 'flux',

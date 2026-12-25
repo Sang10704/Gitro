@@ -1,5 +1,7 @@
 import { Euler, MathUtils, Quaternion, Vector3 } from 'three';
-import type { BallState, CueId, MatchState, ShotParams } from '../types/game';
+import { getTableOuterBounds } from '../physics/TableCollision';
+import { railTopY } from '../physics/TableDimensions';
+import type { BallState, CueId, MatchState, ShotParams, TableSpec } from '../types/game';
 
 export function captureStroke(ball: Pick<BallState, 'pos' | 'radius'>, params: ShotParams) {
   return { anchor: { pos: { ...ball.pos }, radius: ball.radius }, params: { ...params } };
@@ -54,7 +56,19 @@ export function sampleStroke(time: number, power: number) {
   return { pullback, thrust, hit, done };
 }
 
+export function poseTable(spec: TableSpec, x=0, z=0, scale=1, alongZ=false) {
+  const bounds = getTableOuterBounds(spec);
+  return {
+    x,z, bed:spec.bedY, rail:railTopY(spec.isCarom),
+    rx:scale*(alongZ ? bounds.outerHalfZ : bounds.outerHalfX),
+    rz:scale*(alongZ ? bounds.outerHalfX : bounds.outerHalfZ),
+    clothX:scale*(alongZ ? spec.halfWidth : spec.halfLength),
+    clothZ:scale*(alongZ ? spec.halfLength : spec.halfWidth),
+  };
+}
+
 export interface WorldCueLine {
+  table?: ReturnType<typeof poseTable>;
   ballCenter: Vector3;
   contact: Vector3;
   tipWorld: Vector3;

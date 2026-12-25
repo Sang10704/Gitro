@@ -1,7 +1,8 @@
 {
   "champions": {
     "redflame": "./assets/mixamo-champions/redflame.glb?v=4",
-    "streetman": "./assets/mixamo-champions/streetman.glb?v=4"
+    "streetman": "./assets/mixamo-champions/streetman.glb?v=4",
+    "stallion": "./assets/mixamo-champions/stallion.glb?v=1"
   },
   "animsBundle": "./assets/mixamo-anims/gitro_anims.glb?v=1",
   "anims": {}

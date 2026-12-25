@@ -26,7 +26,7 @@ import {
   isChalkMechanismEnabled,
   rollShotChalkMiscue,
 } from '../rules/GameRules';
-import { cueTravel, orientCue, sampleStroke, type WorldCueLine } from '../scene/CueStroke';
+import { cueTravel, orientCue, sampleStroke, poseTable, type WorldCueLine } from '../scene/CueStroke';
 import type {
   BallState,
   ChalkSpot,
@@ -1354,7 +1354,10 @@ export class HallTablePlay {
       ballCenter.y + vertical,
       ballCenter.z - wDir.z * depth + wDir.x * lateral
     );
+    const table = this.hall.tables[tableIndex];
+    const spec = this.activeTableIndex === tableIndex && this.spec ? this.spec : createTableSpec(mode);
     return {
+      table: poseTable(spec,table.x,table.z,scale,this.hall.alongZ),
       ballCenter,
       contact,
       buttDirWorld,
